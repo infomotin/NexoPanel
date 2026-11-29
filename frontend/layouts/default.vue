@@ -48,11 +48,44 @@
             Load: {{ telemetry.load_average.join(' / ') }}
           </span>
           <span v-if="telemetry" class="text-slate-500">
-            Uptime: {{ Math.floor(telemetry.uptime_seconds / 3600) }}h
+            Uptime: {{ formatUptime(telemetry.uptime_seconds) }}
+          </span>
+          <span
+            v-if="telemetry"
+            class="px-2 py-0.5 rounded border font-mono"
+            :class="telemetry.cpu_percent >= 80 ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-50 text-slate-600 border-slate-200'"
+            title="CPU utilisation"
+          >
+            CPU {{ telemetry.cpu_percent }}%
+          </span>
+          <span
+            v-if="telemetry"
+            class="px-2 py-0.5 rounded border font-mono"
+            :class="telemetry.memory?.percent >= 85 ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-50 text-slate-600 border-slate-200'"
+            title="Memory utilisation"
+          >
+            RAM {{ telemetry.memory?.percent }}%
+          </span>
+          <span
+            v-if="telemetry"
+            class="px-2 py-0.5 rounded border font-mono"
+            :class="telemetry.disk?.percent >= 85 ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-slate-50 text-slate-600 border-slate-200'"
+            title="Root disk utilisation"
+          >
+            Disk {{ telemetry.disk?.percent }}%
           </span>
         </div>
 
         <div class="flex items-center gap-3">
+          <NuxtLink
+            v-if="canSeeProcesses"
+            to="/processes"
+            class="np-btn-secondary"
+            title="Open the Task & Process Manager"
+          >
+            <Cpu class="w-3.5 h-3.5" />
+            <span>Processes</span>
+          </NuxtLink>
           <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
             {{ auth.user?.username || 'admin' }} ({{ auth.user?.role || 'Administrator' }})
           </span>
@@ -131,6 +164,18 @@ const visibleNav = computed(() =>
   // falling back to "show every entry" (!auth.user used to bypass the filter).
   navItems.filter((item) => auth.user && auth.can(item.perm))
 )
+
+const canSeeProcesses = computed(() => auth.can('processes:read'))
+
+function formatUptime(seconds?: number | null) {
+  if (!seconds || seconds < 0) return '—'
+  const days = Math.floor(seconds / 86400)
+  const hours = Math.floor((seconds % 86400) / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  if (days) return `${days}d ${hours}h`
+  if (hours) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
 
 async function loadHeaderState() {
   if (!auth.isAuthenticated) {

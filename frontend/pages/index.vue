@@ -91,15 +91,40 @@
       <button @click="loadUpdateStatus(true)" class="text-emerald-600 hover:underline font-medium">Retry</button>
     </div>
 
+    <!-- Host identity banner -->
+    <div class="np-card px-4 py-3 flex flex-wrap items-center gap-x-6 gap-y-2">
+      <div class="flex items-center gap-2">
+        <Server class="w-4 h-4 text-emerald-600" />
+        <span class="text-sm font-bold text-slate-900">{{ telemetry?.hostname || 'localhost' }}</span>
+      </div>
+      <span class="text-[11px] text-slate-500">
+        <span class="font-semibold text-slate-600">OS</span> {{ telemetry?.os || '—' }} · {{ telemetry?.arch || '—' }}
+      </span>
+      <span class="text-[11px] text-slate-500">
+        <span class="font-semibold text-slate-600">Uptime</span> {{ formatUptime(telemetry?.uptime_seconds) }}
+      </span>
+      <span class="text-[11px] text-slate-500">
+        <span class="font-semibold text-slate-600">Load</span>
+        {{ (telemetry?.load_average || []).join(' / ') || '—' }}
+      </span>
+      <span class="text-[11px] text-slate-500">
+        <span class="font-semibold text-slate-600">Booted</span>
+        {{ bootTime }}
+      </span>
+      <NuxtLink to="/processes" class="ml-auto text-[11px] text-emerald-600 hover:underline font-medium">
+        Open Process Manager →
+      </NuxtLink>
+    </div>
+
     <!-- Radial Gauges Row -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
       <div v-for="gauge in gauges" :key="gauge.label" class="np-card p-4 flex items-center justify-between">
-        <div>
+        <div class="min-w-0">
           <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{{ gauge.label }}</p>
           <p class="text-xl font-bold text-slate-900 mt-1">{{ gauge.display }}</p>
-          <p class="text-[11px] text-slate-500 mt-0.5">{{ gauge.sub }}</p>
+          <p class="text-[11px] text-slate-500 mt-0.5 truncate" :title="gauge.sub">{{ gauge.sub }}</p>
         </div>
-        <svg class="w-14 h-14 -rotate-90" viewBox="0 0 36 36">
+        <svg class="w-14 h-14 -rotate-90 shrink-0" viewBox="0 0 36 36">
           <circle cx="18" cy="18" r="15.5" fill="none" stroke="#e2e8f0" stroke-width="3" />
           <circle
             cx="18"
@@ -116,36 +141,32 @@
       </div>
     </div>
 
-    <!-- Services & Network Sparkline -->
+    <!-- Resource overview cards -->
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <!-- Managed resource counts -->
       <div class="np-card p-4 lg:col-span-2">
         <div class="flex items-center justify-between mb-3">
-          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600">System Services (Delegated)</h2>
-          <button @click="loadDashboard" class="np-btn-secondary">Refresh</button>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Managed Resources</h2>
+          <span class="text-[10px] text-slate-400">Click a card to open its module</span>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          <div v-for="svc in services" :key="svc.name" class="p-2.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between">
-            <div>
-              <p class="text-xs font-semibold text-slate-800">{{ svc.name }}</p>
-              <span
-                :class="svc.status === 'active' ? 'text-emerald-600' : 'text-amber-600'"
-                class="text-[11px] font-medium"
-              >
-                ● {{ svc.status }}
-              </span>
-            </div>
-            <div class="flex gap-1">
-              <button @click="controlSvc(svc.name, 'restart')" class="px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded hover:bg-slate-100">
-                Restart
-              </button>
-              <button @click="controlSvc(svc.name, svc.status === 'active' ? 'stop' : 'start')" class="px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded hover:bg-slate-100">
-                {{ svc.status === 'active' ? 'Stop' : 'Start' }}
-              </button>
-            </div>
-          </div>
+        <div v-if="!resourceCards.length" class="text-[11px] text-slate-400 py-4">
+          No resource modules are readable with your current permissions.
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+          <NuxtLink
+            v-for="card in resourceCards"
+            :key="card.label"
+            :to="card.to"
+            class="p-2.5 rounded border border-slate-200 bg-slate-50 hover:border-emerald-300 hover:bg-emerald-50/40 transition-colors"
+          >
+            <p class="text-[10px] uppercase tracking-wider text-slate-500 truncate">{{ card.label }}</p>
+            <p class="text-lg font-bold text-slate-900 leading-tight">{{ card.value }}</p>
+            <p class="text-[10px] text-emerald-600 font-medium">{{ card.hint }}</p>
+          </NuxtLink>
         </div>
       </div>
 
+      <!-- Network I/O -->
       <div class="np-card p-4">
         <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600 mb-3">Network I/O (Live)</h2>
         <div class="space-y-2 text-xs">
@@ -157,10 +178,110 @@
             <span class="text-slate-500">Total Received</span>
             <span class="font-mono font-semibold">{{ formatBytes(telemetry?.network?.bytes_recv || 0) }}</span>
           </div>
+          <div class="flex justify-between border-t border-slate-100 pt-2">
+            <span class="text-slate-500">Current throughput</span>
+            <span class="font-mono font-semibold text-emerald-600">{{ throughput }}</span>
+          </div>
         </div>
         <svg class="w-full h-24 mt-3 bg-slate-50 rounded border border-slate-200" viewBox="0 0 200 60" preserveAspectRatio="none">
           <polyline fill="none" stroke="#10b981" stroke-width="2" :points="sparklinePoints" />
         </svg>
+        <p class="text-[10px] text-slate-400 mt-1">CPU load trend over the last samples</p>
+      </div>
+    </div>
+
+    <!-- Process & services -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <!-- Top processes -->
+      <div class="np-card overflow-hidden">
+        <div class="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Top Processes (CPU)</h2>
+          <NuxtLink to="/processes" class="text-[11px] text-emerald-600 hover:underline font-medium">
+            Manage all {{ dashboard?.processes?.total ?? 0 }} →
+          </NuxtLink>
+        </div>
+        <table class="np-table">
+          <thead>
+            <tr><th>PID</th><th>Process</th><th>User</th><th class="text-right">CPU</th><th class="text-right">RAM</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in dashboard?.processes?.top_cpu || []" :key="p.pid" class="hover:bg-slate-50/80">
+              <td class="font-mono">
+                <NuxtLink :to="`/processes?q=${encodeURIComponent(p.name)}`" class="text-emerald-600 hover:underline">
+                  {{ p.pid }}
+                </NuxtLink>
+              </td>
+              <td class="font-semibold">{{ p.name }}</td>
+              <td>{{ p.username }}</td>
+              <td class="text-right font-mono" :class="p.cpu_percent >= 20 ? 'text-amber-600 font-semibold' : ''">
+                {{ p.cpu_percent }}%
+              </td>
+              <td class="text-right font-mono">{{ formatBytes(p.rss_bytes) }}</td>
+            </tr>
+            <tr v-if="!(dashboard?.processes?.top_cpu || []).length">
+              <td colspan="5" class="text-center text-slate-400 py-6">No process data available.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="px-4 py-2 border-t border-slate-200 bg-slate-50 flex items-center gap-4 text-[11px] text-slate-600">
+          <span><span class="font-semibold">{{ dashboard?.processes?.total ?? 0 }}</span> processes</span>
+          <span><span class="font-semibold">{{ dashboard?.processes?.threads ?? 0 }}</span> threads</span>
+          <NuxtLink :to="`/processes?user=${encodeURIComponent(topUser)}`" class="text-emerald-600 hover:underline" v-if="topUser">
+            Heaviest user: {{ topUser }} →
+          </NuxtLink>
+        </div>
+      </div>
+
+      <!-- Services -->
+      <div class="np-card overflow-hidden">
+        <div class="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600">System Services (Delegated)</h2>
+          <div class="flex items-center gap-2">
+            <span class="text-[10px] text-slate-400">
+              {{ activeServiceCount }}/{{ services.length }} active
+            </span>
+            <button @click="loadDashboard" class="np-btn-secondary">Refresh</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3">
+          <div
+            v-for="svc in services"
+            :key="svc.name"
+            class="p-2.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"
+          >
+            <div class="min-w-0">
+              <p class="text-xs font-semibold text-slate-800 truncate">{{ svc.name }}</p>
+              <span
+                :class="svc.status === 'active' ? 'text-emerald-600' : 'text-amber-600'"
+                class="text-[11px] font-medium"
+              >
+                ● {{ svc.status }}
+              </span>
+            </div>
+            <div class="flex gap-1 shrink-0">
+              <NuxtLink
+                :to="`/processes?q=${encodeURIComponent(svc.name)}`"
+                title="Show related processes"
+                class="px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded hover:bg-slate-100"
+              >
+                Procs
+              </NuxtLink>
+              <button
+                @click="controlSvc(svc.name, 'restart')"
+                class="px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded hover:bg-slate-100"
+              >
+                Restart
+              </button>
+              <button
+                @click="controlSvc(svc.name, svc.status === 'active' ? 'stop' : 'start')"
+                class="px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded hover:bg-slate-100"
+              >
+                {{ svc.status === 'active' ? 'Stop' : 'Start' }}
+              </button>
+            </div>
+          </div>
+          <div v-if="!services.length" class="text-[11px] text-slate-400 p-2">No service data available.</div>
+        </div>
       </div>
     </div>
 
@@ -170,40 +291,51 @@
         <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-600">Recent Audit Events</h2>
         <NuxtLink to="/security" class="text-xs text-emerald-600 hover:underline">View All</NuxtLink>
       </div>
-      <table class="np-table">
-        <thead>
-          <tr>
-            <th>Timestamp</th>
-            <th>Actor</th>
-            <th>Action</th>
-            <th>Target</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="log in auditLogs" :key="log.id">
-            <td class="font-mono text-[11px]">{{ new Date(log.timestamp).toLocaleString() }}</td>
-            <td>{{ log.actor_username }}</td>
-            <td class="font-medium">{{ log.action }}</td>
-            <td class="font-mono text-[11px]">{{ log.target_resource }}</td>
-            <td>
-              <span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700">{{ log.status }}</span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="overflow-x-auto">
+        <table class="np-table">
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="log in auditLogs" :key="log.id" class="hover:bg-slate-50/80">
+              <td class="font-mono text-[11px]">{{ new Date(log.timestamp).toLocaleString() }}</td>
+              <td>{{ log.actor_username }}</td>
+              <td class="font-medium">{{ log.action }}</td>
+              <td class="font-mono text-[11px]">{{ log.target_resource }}</td>
+              <td>
+                <span
+                  class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                  :class="log.status === 'success' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'"
+                >
+                  {{ log.status }}
+                </span>
+              </td>
+            </tr>
+            <tr v-if="!auditLogs.length">
+              <td colspan="5" class="text-center text-slate-400 py-6">No audit events recorded yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ArrowUpCircle, Terminal } from 'lucide-vue-next'
+import { ArrowUpCircle, Server, Terminal } from 'lucide-vue-next'
 import { useAuthStore } from '~/stores/auth'
 
 const { apiFetch, wsBase } = useApi()
 const auth = useAuthStore()
 
 const telemetry = ref<any>(null)
+const dashboard = ref<any>(null)
 const services = ref<any[]>([])
 const auditLogs = ref<any[]>([])
 const cpuHistory = ref<number[]>([15, 22, 18, 25, 20, 30, 24, 19])
@@ -212,20 +344,64 @@ const updateDismissed = ref(false)
 const checkingUpdate = ref(false)
 const copied = ref(false)
 let ws: WebSocket | null = null
+let lastNetworkSample: { ts: number; sent: number; recv: number } | null = null
+const throughput = ref('—')
 
 const gauges = computed(() => {
   const t = telemetry.value
   const cpu = t?.cpu_percent ?? 0
   const mem = t?.memory?.percent ?? 0
+  const swap = t?.swap?.percent ?? 0
   const disk = t?.disk?.percent ?? 0
   const load = t?.load_average?.[0] ?? 0
   const cores = t?.cpu_cores ?? 1
   return [
     { label: 'CPU Usage', display: `${cpu}%`, sub: `${cores} vCPU Cores`, percent: cpu, color: '#10b981' },
     { label: 'Memory (RAM)', display: `${mem}%`, sub: `${formatBytes(t?.memory?.used || 0)} / ${formatBytes(t?.memory?.total || 0)}`, percent: mem, color: '#3b82f6' },
+    { label: 'Swap', display: `${swap}%`, sub: `${formatBytes(t?.swap?.used || 0)} / ${formatBytes(t?.swap?.total || 0)}`, percent: swap, color: '#f59e0b' },
     { label: 'Disk (/)', display: `${disk}%`, sub: `${formatBytes(t?.disk?.used || 0)} / ${formatBytes(t?.disk?.total || 0)}`, percent: disk, color: '#8b5cf6' },
-    { label: 'Load Avg (1m)', display: `${load}`, sub: `Capacity: ${cores}.00`, percent: Math.min((load / cores) * 100, 100), color: '#f59e0b' },
+    { label: 'Load Avg (1m)', display: `${load}`, sub: `Capacity: ${cores}.00`, percent: Math.min((load / cores) * 100, 100), color: '#ef4444' },
   ]
+})
+
+const resourceCards = computed(() => {
+  const counts = dashboard.value?.counts || {}
+  const cards: { label: string; value: number; to: string; hint: string }[] = []
+  const map: [string, string, string][] = [
+    ['websites', 'Websites', '/websites'],
+    ['subdomains', 'Subdomains', '/websites'],
+    ['databases', 'Databases', '/databases'],
+    ['mail_domains', 'Mail Domains', '/mail'],
+    ['mailboxes', 'Mailboxes', '/mail'],
+    ['ftp_accounts', 'FTP Accounts', '/ftp'],
+    ['cron_jobs', 'Cron Jobs', '/cron'],
+    ['ssl_certificates', 'SSL Certs', '/ssl'],
+    ['dns_zones', 'DNS Zones', '/dns'],
+    ['firewall_rules', 'Firewall Rules', '/firewall'],
+    ['backup_jobs', 'Backup Jobs', '/backups'],
+    ['installed_apps', 'Installed Apps', '/apps'],
+  ]
+  for (const [key, label, to] of map) {
+    if (counts[key] === undefined) continue
+    cards.push({ label, value: counts[key], to, hint: 'Open module →' })
+  }
+  return cards
+})
+
+const activeServiceCount = computed(() => services.value.filter((s) => s.status === 'active').length)
+
+const topUser = computed(() => {
+  const procs = dashboard.value?.processes?.top_memory || []
+  if (!procs.length) return ''
+  const tally: Record<string, number> = {}
+  for (const p of procs) tally[p.username] = (tally[p.username] || 0) + (p.rss_bytes || 0)
+  return Object.entries(tally).sort((a, b) => b[1] - a[1])[0]?.[0] || ''
+})
+
+const bootTime = computed(() => {
+  const uptime = telemetry.value?.uptime_seconds
+  if (!uptime) return '—'
+  return new Date(Date.now() - uptime * 1000).toLocaleString()
 })
 
 const sparklinePoints = computed(() => {
@@ -237,17 +413,43 @@ const sparklinePoints = computed(() => {
 function formatBytes(bytes: number) {
   if (!bytes) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`
 }
 
+function formatUptime(seconds?: number | null) {
+  if (!seconds || seconds < 0) return '—'
+  const days = Math.floor(seconds / 86400)
+  const hours = Math.floor((seconds % 86400) / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  if (days) return `${days}d ${hours}h ${mins}m`
+  if (hours) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
+
+function sampleThroughput() {
+  const net = telemetry.value?.network
+  if (!net) return
+  const now = Date.now()
+  if (lastNetworkSample) {
+    const dt = (now - lastNetworkSample.ts) / 1000
+    if (dt > 0) {
+      const sent = Math.max(0, net.bytes_sent - lastNetworkSample.sent) / dt
+      const recv = Math.max(0, net.bytes_recv - lastNetworkSample.recv) / dt
+      throughput.value = `↓ ${formatBytes(recv)}/s · ↑ ${formatBytes(sent)}/s`
+    }
+  }
+  lastNetworkSample = { ts: now, sent: net.bytes_sent, recv: net.bytes_recv }
+}
+
 async function loadDashboard() {
-  const [t, s, a] = await Promise.all([
-    apiFetch('/system/telemetry'),
+  const [d, s, a] = await Promise.all([
+    apiFetch<any>('/system/dashboard'),
     apiFetch<any[]>('/system/services'),
     apiFetch<any[]>('/system/audit-logs?limit=8'),
   ])
-  telemetry.value = t
+  dashboard.value = d
+  telemetry.value = d.telemetry
   services.value = s
   auditLogs.value = a
 }
@@ -294,6 +496,7 @@ async function copyUpdateCommand() {
 onMounted(async () => {
   loadUpdateStatus()
   await loadDashboard()
+  sampleThroughput()
   if (auth.isAuthenticated) {
     // Cookie-authenticated socket: the JWT is never placed in the URL.
     ws = new WebSocket(`${wsBase}/system/telemetry/ws`)
@@ -301,6 +504,7 @@ onMounted(async () => {
       const data = JSON.parse(evt.data)
       telemetry.value = data
       cpuHistory.value = [...cpuHistory.value.slice(-19), data.cpu_percent]
+      sampleThroughput()
     }
   }
 })

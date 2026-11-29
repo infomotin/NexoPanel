@@ -32,6 +32,7 @@ NexoPanel manages a single Linux host (`localhost`) in this release. Every domai
 * **Privilege Separation:** The FastAPI worker runs as unprivileged `nexopanel`, delegating privileged file writes and service reloads to `nexopanel_daemon.py` over a `0600` Unix domain socket.
 * **Secrets at Rest:** Third-party credentials (DKIM private keys, SMTP relay passwords, DNS-01 API tokens, TOTP secrets) are encrypted with **Fernet** (`AES-128-CBC + HMAC-SHA256`) using `/etc/nexopanel/master.key` (`0600`) and masked (`********`) in API responses and audit logs.
 * **Authentication & RBAC:** Argon2id password hashing, optional RFC 6238 TOTP 2FA with single-use recovery codes, sliding-window rate limiting, Double-Submit CSRF protection, immutable append-only Audit Logs, and endpoint-level `Depends(require_permission("..."))`.
+* **Cross-Linked Observability:** The dashboard (`GET /api/v1/system/dashboard`) aggregates resource counts, service health, telemetry and process hotspots in one payload, while the Task & Process Manager (`/api/v1/processes`) exposes per-process detail, filtering, sorting and a socket→owner map. The dashboard and the process manager cross-link each other (service cards and PIDs deep-link into pre-filtered process views).
 
 ---
 

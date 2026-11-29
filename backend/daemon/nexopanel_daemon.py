@@ -57,6 +57,7 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/sbin/ufw",
     "/usr/bin/fail2ban-client",
     "/usr/bin/docker",
+    "/usr/bin/ss",
     "/bin/cp",
     "/usr/bin/cp",
     "/usr/bin/apt-cache",
@@ -238,6 +239,17 @@ DOCKER_VALUE_FLAGS = {
     "--project-name",
     "-d",
     "--driver",
+}
+
+# `ss` is used read-only to attribute listening sockets to their owning
+# process. The unprivileged worker cannot read other users' /proc/<pid>/fd,
+# so psutil alone reports "pid: null" for most sockets. Only the exact
+# read-only flag combinations below are accepted; no filter expression,
+# no shell, and no state-changing option is permitted.
+SS_ALLOWED_ARGS = {
+    ("-H", "-ltnp"),
+    ("-H", "-ltnup"),
+    ("-H", "-tulnp"),
 }
 
 UFW_ACTIONS = {"status", "allow", "delete", "enable", "disable", "reload", "show"}
@@ -517,6 +529,13 @@ def _validate_docker(args: list[str]) -> str | None:
     return None
 
 
+def _validate_ss(args: list[str]) -> str | None:
+    """ss is only permitted for read-only socket inventory with a fixed argv."""
+    if tuple(args) not in SS_ALLOWED_ARGS:
+        return "Unsupported ss invocation"
+    return None
+
+
 def _validate_cp(args: list[str]) -> str | None:
     """cp is only used to migrate FTP home directories inside panel-owned roots."""
     paths: list[str] = []
@@ -675,6 +694,7 @@ _EXEC_VALIDATORS = {
     "/usr/sbin/ufw": _validate_ufw,
     "/usr/bin/fail2ban-client": _validate_fail2ban,
     "/usr/bin/docker": _validate_docker,
+    "/usr/bin/ss": _validate_ss,
     "/bin/cp": _validate_cp,
     "/usr/bin/cp": _validate_cp,
     "/usr/bin/apt-cache": _validate_apt_cache,

@@ -20,7 +20,7 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_event
@@ -28,10 +28,27 @@ from app.core.config import settings
 from app.core.rbac import require_permission
 from app.core.security import decode_token
 from app.core.validators import validate_package_name
-from app.db.models import AuditLog, PanelSetting, User, Website
+from app.db.models import (
+    AuditLog,
+    BackupJob,
+    CronJob,
+    DnsZone,
+    FirewallRule,
+    FtpAccount,
+    InstalledApp,
+    MailDomain,
+    Mailbox,
+    ManagedDatabase,
+    PanelSetting,
+    SslCertificate,
+    Subdomain,
+    User,
+    Website,
+)
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.services.executor import get_node_executor
+from app.services.procinfo import collect_listening_ports_privileged, collect_processes
 from app.services.updater import check_for_updates
 
 router = APIRouter(prefix="/system", tags=["Telemetry, Packages, Logs & Settings"])
@@ -127,6 +144,94 @@ def _collect_telemetry() -> dict:
 @router.get("/telemetry")
 async def get_telemetry(_: User = Depends(require_permission("telemetry:read"))) -> dict:
     return _collect_telemetry()
+
+
+@router.get("/dashboard")
+async def get_dashboard_summary(
+    user: User = Depends(require_permission("dashboard:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Aggregated panel overview: resource counts, service health and process hotspots.
+
+    Every section is permission-gated independently. A role may hold
+    `dashboard:read` without holding `databases:read` (or any other module
+    permission), so the corresponding counts are omitted instead of leaking
+    data the caller is not allowed to see.
+    """
+    perms = set(user.role.permissions or [])
+    if "*" in perms:
+        perms = {"*"}
+
+    def allowed(permission: str) -> bool:
+        return "*" in perms or permission in perms
+
+    async def count(model) -> int:
+        return int((await db.execute(select(func.count()).select_from(model))).scalar_one())
+
+    counts: dict[str, int] = {}
+    if allowed("websites:read"):
+        counts["websites"] = await count(Website)
+    if allowed("subdomains:read"):
+        counts["subdomains"] = await count(Subdomain)
+    if allowed("databases:read"):
+        counts["databases"] = await count(ManagedDatabase)
+    if allowed("mail:read"):
+        counts["mail_domains"] = await count(MailDomain)
+        counts["mailboxes"] = await count(Mailbox)
+    if allowed("ftp:read"):
+        counts["ftp_accounts"] = await count(FtpAccount)
+    if allowed("cron:read"):
+        counts["cron_jobs"] = await count(CronJob)
+    if allowed("ssl:read"):
+        counts["ssl_certificates"] = await count(SslCertificate)
+    if allowed("dns:read"):
+        counts["dns_zones"] = await count(DnsZone)
+    if allowed("firewall:read"):
+        counts["firewall_rules"] = await count(FirewallRule)
+    if allowed("backups:read"):
+        counts["backup_jobs"] = await count(BackupJob)
+    if allowed("apps:read"):
+        counts["installed_apps"] = await count(InstalledApp)
+
+    process_summary: dict = {}
+    if allowed("processes:read"):
+        procs = collect_processes()
+        listening = await collect_listening_ports_privileged(get_node_executor())
+        by_cpu = sorted(procs, key=lambda p: (p["cpu_percent"], p["memory_percent"]), reverse=True)[:5]
+        by_memory = sorted(procs, key=lambda p: (p["memory_percent"], p["rss_bytes"]), reverse=True)[:5]
+        process_summary = {
+            "total": len(procs),
+            "threads": sum(p["num_threads"] for p in procs),
+            "listening_ports": len(listening),
+            "top_cpu": [
+                {
+                    "pid": p["pid"],
+                    "name": p["name"],
+                    "username": p["username"],
+                    "cpu_percent": p["cpu_percent"],
+                    "memory_percent": p["memory_percent"],
+                    "rss_bytes": p["rss_bytes"],
+                }
+                for p in by_cpu
+            ],
+            "top_memory": [
+                {
+                    "pid": p["pid"],
+                    "name": p["name"],
+                    "username": p["username"],
+                    "cpu_percent": p["cpu_percent"],
+                    "memory_percent": p["memory_percent"],
+                    "rss_bytes": p["rss_bytes"],
+                }
+                for p in by_memory
+            ],
+        }
+
+    return {
+        "counts": counts,
+        "processes": process_summary,
+        "telemetry": _collect_telemetry(),
+    }
 
 
 @router.get("/updates")
