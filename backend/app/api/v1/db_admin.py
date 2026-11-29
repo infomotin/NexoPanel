@@ -546,7 +546,7 @@ async def update_database_permission(
         if not res.ok:
             raise HTTPException(status_code=500, detail=f"Permission update failed: {res.stderr}")
         if new_host != rec.db_host:
-            await executor.run_command(["/usr/bin/mariadb", "-e", _mariadb_sql(f"DROP USER IF EXISTS '{rec.db_user}'@'{rec.db_host}'; FLUSH PRIVILEGES;"]))
+            await executor.run_command(["/usr/bin/mariadb", "-e", _mariadb_sql(f"DROP USER IF EXISTS '{rec.db_user}'@'{rec.db_host}'; FLUSH PRIVILEGES;")])
 
     else:
         # PostgreSQL has no host-based grants; only record the requested host.
