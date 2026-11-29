@@ -134,18 +134,39 @@ class SecretManager:
 secret_manager = SecretManager()
 
 
-def _get_persistent_jwt_key_file() -> Path | None:
-    for candidate in [
+def _jwt_key_candidates() -> list[Path]:
+    """Every location that may hold the persistent JWT signing key.
+
+    Kept as a function (rather than an inline list) so the lookup order can
+    be exercised in isolation by the test suite.
+    """
+    return [
         settings.DATABASE_PATH.parent / "jwt.key",
         settings.MASTER_KEY_PATH.parent / "jwt.key",
         Path("/var/lib/nexopanel/jwt.key"),
         Path.home() / ".nexopanel" / "jwt.key",
         Path(tempfile.gettempdir()) / "nexopanel_jwt.key",
-    ]:
+    ]
+
+
+def _get_persistent_jwt_key_file() -> Path | None:
+    """Return the first persistent JWT key file this process can actually read.
+
+    Existence alone is not enough. The file is created with 0600 permissions
+    by whichever user first initialises it, while the API worker runs
+    unprivileged. A root-owned file would be picked here but fail to open
+    further down, silently forcing this process onto a different
+    (master-key-derived) signing key than every other process that can read
+    it - which invalidates every token minted by either side.
+    """
+    for candidate in _jwt_key_candidates():
         try:
-            if candidate.exists() and candidate.stat().st_size > 0:
-                return candidate
-        except Exception:
+            if not candidate.exists() or candidate.stat().st_size == 0:
+                continue
+            with candidate.open("r", encoding="utf-8") as fh:
+                if len(fh.read().strip()) >= 16:
+                    return candidate
+        except OSError:
             continue
     return None
 
@@ -167,16 +188,25 @@ def _get_jwt_signing_key() -> str:
     key_bytes = secret_manager._load_or_create_key()
     derived = hashlib.sha256(key_bytes + b":jwt").hexdigest()
 
-    # Try to write to persistent jwt.key alongside panel.db
+    # Try to write to persistent jwt.key alongside panel.db.
+    #
+    # An existing file is never overwritten - the key must stay stable across
+    # restarts. But if it exists and cannot be read (e.g. it was initialised
+    # by root while the worker runs unprivileged), we deliberately skip it and
+    # persist the derived key somewhere this process can actually use, rather
+    # than returning a key that no other process can reproduce.
     for target in [settings.DATABASE_PATH.parent / "jwt.key", Path("/var/lib/nexopanel/jwt.key")]:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                try:
-                    os.write(fd, derived.encode("utf-8"))
-                finally:
-                    os.close(fd)
+            if target.exists():
+                if os.access(target, os.R_OK):
+                    break
+                continue
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, derived.encode("utf-8"))
+            finally:
+                os.close(fd)
             break
         except Exception:
             continue

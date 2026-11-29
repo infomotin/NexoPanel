@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,10 +19,33 @@ os.environ["NEXOPANEL_MASTER_KEY"] = "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1P
 os.environ["NEXOPANEL_DNS_LIVE_CHECK_ENABLED"] = "false"
 os.environ["NEXOPANEL_UPDATE_CHECK_ENABLED"] = "false"
 
+# Point every filesystem-backed path at a throwaway directory.
+#
+# Without this, importing the app during a test run created
+# `/var/lib/nexopanel/jwt.key` (because `settings.DATABASE_PATH.parent` is
+# used to locate the persistent JWT signing key) containing a key derived
+# from the *test* master key above. The service, running as the unprivileged
+# `nexopanel` user, could not read that root-owned file and therefore fell
+# back to a master-key-derived signing key - so every session token minted
+# against the two different keys was rejected with a 401.
+#
+# Isolating the state directory keeps the test suite from mutating the
+# live panel's data or key directories at all.
+_TEST_STATE_DIR = Path(tempfile.mkdtemp(prefix="nexopanel-test-state-"))
+os.environ["NEXOPANEL_DATABASE_PATH"] = str(_TEST_STATE_DIR / "panel.db")
+os.environ["NEXOPANEL_MASTER_KEY_PATH"] = str(_TEST_STATE_DIR / "master.key")
+
 from app.core.config import settings
 from app.db.bootstrap import seed_defaults
 from app.db.session import Base, create_engine_and_session, get_db
 from app.main import app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cleanup_test_state_dir():
+    """Remove the throwaway state directory once the session is over."""
+    yield
+    shutil.rmtree(_TEST_STATE_DIR, ignore_errors=True)
 
 
 @pytest_asyncio.fixture
