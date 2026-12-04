@@ -275,7 +275,7 @@ async def _sync_mail_maps(db: AsyncSession) -> None:
     # Every managed account receives a complete, private Maildir tree. The
     # executor performs these operations as the dedicated mailbox identity.
     for mailbox in mailboxes:
-        domain, local_part = mailbox.email.split("@", 1)
+        local_part, domain = mailbox.email.split("@", 1)
         await _ensure_maildir(domain, local_part)
 
     domain_lines = _render_lines([f"{domain.domain} OK" for domain in domains])
