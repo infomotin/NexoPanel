@@ -42,7 +42,7 @@ SERVICE_STATES = {"active", "inactive", "failed", "activating", "deactivating", 
 
 router = APIRouter(prefix="/mail", tags=["Mail Server & Routing"])
 
-DOVECOT_NEXOPANEL_CONFIG = "/etc/dovecot/99-nexopanel-mail.conf"
+DOVECOT_NEXOPANEL_CONFIG = "/etc/dovecot/conf.d/99-nexopanel-mail.conf"
 POSTFIX_MANAGED_BLOCK = "NexoPanel Virtual Mail"
 MAILDIR_FOLDERS = {
     "INBOX": "",
@@ -177,6 +177,10 @@ mail_inbox_path = ~/Maildir
 mail_uid = vmail
 mail_gid = vmail
 
+protocols {
+  lmtp = yes
+}
+
 passdb passwd-file {
   default_password_scheme = crypt
   auth_username_format = %{user}
@@ -187,16 +191,31 @@ userdb passwd-file {
   auth_username_format = %{user}
   passwd_file_path = /etc/dovecot/users
 }
+
+protocol lmtp {
+  auth_username_format = %{user}
+}
+
+service lmtp {
+  unix_listener lmtp {
+    path = /var/spool/postfix/private/dovecot-lmtp
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
 """
 
 
-def _postfix_managed_block_content() -> str:
-    return """virtual_mailbox_domains = hash:/etc/postfix/virtual_mailbox_domains
+def _postfix_managed_block_content(uid: int | None = None, gid: int | None = None) -> str:
+    if uid is None or gid is None:
+        uid, gid = _mail_identity()
+    return f"""virtual_mailbox_domains = hash:/etc/postfix/virtual_mailbox_domains
 virtual_mailbox_maps = hash:/etc/postfix/virtual_mailbox_maps
 virtual_alias_maps = hash:/etc/postfix/virtual_alias_maps
 virtual_mailbox_base = /var/mail/vhosts
-virtual_mailbox_uid = vmail
-virtual_mailbox_gid = vmail
+virtual_uid_maps = static:{uid}
+virtual_gid_maps = static:{gid}
 virtual_transport = lmtp:unix:private/dovecot-lmtp"""
 
 
@@ -296,8 +315,8 @@ async def _sync_mail_maps(db: AsyncSession) -> None:
     dovecot_lines = _render_lines(
         [
             (
-                f"{m.email}:{m.password_crypt}:{uid}:{gid}:"
-                f"{_maildir_base(m.email.split('@')[1], m.email.split('@')[0])}:"
+                f"{m.email}:{m.password_crypt}:{uid}:{gid}::"
+                f"{_maildir_base(m.email.split('@')[1], m.email.split('@')[0])}::"
                 f"userdb_quota_rule=*:storage={m.quota_mb}M"
             )
             for m in mailboxes
@@ -328,7 +347,7 @@ async def _sync_mail_maps(db: AsyncSession) -> None:
     updated_main_cf = _upsert_managed_block(
         current_main_cf,
         POSTFIX_MANAGED_BLOCK,
-        _postfix_managed_block_content(),
+        _postfix_managed_block_content(uid, gid),
     )
     await write_checked(distro.paths.postfix_main_cf, updated_main_cf, mode=0o644)
 
@@ -357,6 +376,7 @@ async def _sync_mail_maps(db: AsyncSession) -> None:
     )
 
     for map_path in (
+        distro.paths.postfix_virtual_mailbox_domains,
         distro.paths.postfix_virtual_mailbox_maps,
         distro.paths.postfix_virtual_alias_maps,
         distro.paths.postfix_sender_relay_maps,

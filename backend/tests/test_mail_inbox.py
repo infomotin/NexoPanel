@@ -244,3 +244,25 @@ def test_daemon_mail_config_read_is_restricted_to_main_cf() -> None:
     from daemon.nexopanel_daemon import MAIL_CONFIG_FILES
 
     assert MAIL_CONFIG_FILES == ("/etc/postfix/main.cf",)
+
+
+def test_managed_dovecot_config_enables_postfix_lmtp_delivery() -> None:
+    from app.api.v1.mail import _dovecot_config_content
+
+    config = _dovecot_config_content()
+
+    assert "lmtp = yes" in config
+    assert "path = /var/spool/postfix/private/dovecot-lmtp" in config
+    assert "passwd_file_path = /etc/dovecot/users" in config
+    assert "protocol lmtp {\n  auth_username_format = %{user}\n}" in config
+
+
+def test_managed_postfix_block_uses_numeric_virtual_identity_maps() -> None:
+    from app.api.v1.mail import _postfix_managed_block_content
+
+    block = _postfix_managed_block_content(1234, 5678)
+
+    assert "virtual_uid_maps = static:1234" in block
+    assert "virtual_gid_maps = static:5678" in block
+    assert "virtual_mailbox_uid" not in block
+    assert "virtual_mailbox_gid" not in block

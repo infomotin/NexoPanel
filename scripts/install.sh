@@ -90,7 +90,7 @@ log "Installing delegated OS services & runtime dependencies..."
 apt-get install -y -q \
   ca-certificates curl git tar unzip gnupg lsb-release \
   nginx php-fpm \
-  postfix postfix-pcre dovecot-core dovecot-imapd dovecot-pop3d opendkim opendkim-tools \
+  postfix postfix-pcre dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd opendkim opendkim-tools \
   bind9 bind9-utils dnsutils \
   mariadb-server postgresql \
   pure-ftpd \
