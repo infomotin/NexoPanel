@@ -305,9 +305,30 @@ class InstalledApp(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class RustComponent(Base):
+    """A compiled Rust binary supervised for a website (e.g. a Laravel sidecar)."""
+
+    __tablename__ = "rust_components"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    website_id: Mapped[int] = mapped_column(ForeignKey("websites.id", ondelete="CASCADE"), nullable=False)
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    crate_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    binary_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    unit_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    package_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    profile: Mapped[str] = mapped_column(String(16), default="release", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="built", nullable=False)
+    last_build_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_build_log: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    website: Mapped[Website] = relationship("Website")
+
+
 class FirewallRule(Base):
     __tablename__ = "firewall_rules"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
     port: Mapped[str] = mapped_column(String(32), nullable=False)  # e.g. "80", "443", "8000:8100", "any"
@@ -326,6 +347,24 @@ class CountryBlock(Base):
     country_code: Mapped[str] = mapped_column(String(8), unique=True, nullable=False, index=True)
     country_name: Mapped[str] = mapped_column(String(128), nullable=False)
     action: Mapped[str] = mapped_column(String(16), default="deny", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class TrustedIp(Base):
+    """Operator-trusted source addresses that intrusion protection must never block.
+
+    These are the addresses the administrator manages from the panel itself.
+    They are exempt from fail2ban bans and are surfaced in the security
+    overview so it is obvious why an address is not being blocked.
+    """
+
+    __tablename__ = "trusted_ips"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    ip: Mapped[str] = mapped_column(String(64), nullable=False, index=True, unique=True)
+    label: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    comment: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

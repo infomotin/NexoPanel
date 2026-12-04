@@ -26,6 +26,8 @@ import pwd
 import re
 import shutil
 import stat
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -49,6 +51,8 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/sbin/postsuper",
     "/usr/sbin/postqueue",
     "/usr/sbin/postmap",
+    "/usr/sbin/postfix",
+    "/usr/bin/doveconf",
     "/usr/bin/mariadb",
     "/usr/bin/mariadb-dump",
     "/usr/bin/psql",
@@ -56,6 +60,8 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/certbot",
     "/usr/sbin/ufw",
     "/usr/bin/fail2ban-client",
+    "/usr/sbin/sshd",
+    "/usr/bin/sshd",
     "/usr/bin/docker",
     "/usr/bin/ss",
     "/bin/cp",
@@ -74,6 +80,16 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/sync",
     "/bin/journalctl",
     "/usr/bin/journalctl",
+    # Rust toolchain (system-wide rustup installation under /usr/local).
+    "/usr/local/bin/cargo",
+    "/usr/bin/cargo",
+    "/usr/local/bin/rustc",
+    "/usr/bin/rustc",
+    "/usr/local/bin/rustup",
+    "/usr/bin/rustup",
+    # Privilege-dropping wrapper used to compile Rust crates as the site user
+    # instead of as root (cargo build executes arbitrary build.rs code).
+    "/usr/bin/setpriv",
 }
 
 ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
@@ -83,9 +99,25 @@ ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     "/etc/dovecot/",
     "/etc/opendkim/",
     "/etc/letsencrypt/",
+    "/etc/systemd/system/",
     "/var/www/",
     "/var/mail/vhosts/",
     "/var/backups/nexopanel/",
+)
+
+# SSH daemon configuration. Deliberately narrower than ALLOWED_WRITE_PREFIXES:
+# only the main config and the drop-in directory may be touched, so the SSH
+# hardening module cannot be used to reach unrelated files under /etc/ssh
+# (private host keys, authorized_keys, known_hosts).
+SSH_CONFIG_PREFIXES: tuple[str, ...] = (
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d/",
+)
+# Directories that may contain the files above. These are used to validate the
+# parent of a file before a privileged write, so that a symlinked parent
+# directory cannot redirect the write outside the intended tree.
+SSH_CONFIG_DIRS: tuple[str, ...] = (
+    "/etc/ssh/",
 )
 
 ALLOWED_LOG_PREFIXES: tuple[str, ...] = (
@@ -103,6 +135,33 @@ ALLOWED_LOG_PREFIXES: tuple[str, ...] = (
 # archive handling in-process (tarfile) and downloads through the API worker.
 
 # Roots the file manager may mutate through the privileged daemon. This is
+# Managed mailbox storage. Mailbox contents are readable only by root, so
+# the API worker delegates listing, reading, moving and deleting messages to
+# these operations. The scope is the Maildir tree only - never the whole
+# /var/mail directory.
+MAILBOX_PREFIXES: tuple[str, ...] = (
+    "/var/mail/vhosts/",
+)
+
+# Mail configuration files that the control plane may read in order to update
+# a managed block without destroying administrator-owned settings. This is an
+# exact allowlist, separate from the general file-manager read operation.
+MAIL_CONFIG_FILES: tuple[str, ...] = (
+    "/etc/postfix/main.cf",
+)
+
+# UFW's raw iptables rule files. ufw has no CLI support for blocking every
+# ICMP type (its `proto` keyword only knows tcp/udp/igmp/...), so the panel
+# manages a clearly delimited block inside these files instead.
+UFW_RULES_PREFIXES: tuple[str, ...] = (
+    "/etc/ufw/before.rules",
+    "/etc/ufw/before6.rules",
+)
+# Directory that may contain the files above; used for the parent check.
+UFW_RULES_DIRS: tuple[str, ...] = (
+    "/etc/ufw/",
+)
+
 # intentionally narrower than ALLOWED_WRITE_PREFIXES: the file manager must
 # never be able to touch system configuration such as /etc/nginx/nginx.conf.
 FILE_MANAGER_PREFIXES: tuple[str, ...] = (
@@ -252,12 +311,16 @@ SS_ALLOWED_ARGS = {
     ("-H", "-tulnp"),
 }
 
-UFW_ACTIONS = {"status", "allow", "delete", "enable", "disable", "reload", "show"}
+UFW_ACTIONS = {"status", "allow", "deny", "reject", "delete", "enable", "disable", "reload", "show", "default", "rule"}
+# Protocols that may follow a `proto` keyword in a ufw argument vector.
+UFW_PROTOCOLS = {"tcp", "udp", "icmp", "icmpv6", "esp", "ah", "gre", "sctp", "any"}
+UFW_DEFAULT_POLICIES = {"allow", "deny", "reject"}
+UFW_DIRECTIONS = {"incoming", "outgoing", "routed"}
 CERTBOT_ACTIONS = {"certonly", "renew"}
 CERTBOT_VALUE_FLAGS = {"-d", "--domain", "-n", "--cert-name", "-w", "--webroot-path", "-m", "--email"}
 CERTBOT_FLAGS = {"--non-interactive", "--agree-tos", "--force-renewal", "--quiet", "-q", "--keep-until-expiring", "--standalone", "--nginx", "--apache", "--webroot"}
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[A-Za-z0-9.-]{1,190}$")
-FAIL2BAN_ACTIONS = {"status", "set"}
+FAIL2BAN_ACTIONS = {"status", "set", "get"}
 FAIL2BAN_JAIL_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 QUEUE_ID_RE = re.compile(r"^[A-F0-9]{6,20}$")
 
@@ -320,7 +383,42 @@ def _is_flag(arg: str) -> bool:
     return arg.startswith("-")
 
 
+def _is_ufw_port(value: str) -> bool:
+    """True when *value* is a port, a port range or the keyword 'any'."""
+    raw = value.strip().lower()
+    if raw == "any":
+        return True
+    if PORT_SPEC_RE.match(raw):
+        return True
+    for part in raw.split(":", 1):
+        if not part.isdigit():
+            return False
+        number = int(part)
+        if not 1 <= number <= 65535:
+            return False
+    return True
+
+
+def _is_ufw_source(value: str) -> bool:
+    """True when *value* is 'any', an IP address or a CIDR network."""
+    raw = value.strip().lower()
+    if raw == "any":
+        return True
+    try:
+        if "/" in raw:
+            network = ipaddress.ip_network(raw, strict=False)
+            return network.num_addresses > 0
+        ipaddress.ip_address(raw)
+        return True
+    except ValueError:
+        return False
+
+
 def _validate_systemctl(args: list[str]) -> str | None:
+    # `daemon-reload` is the only unit-less invocation the panel needs: it is
+    # required after a systemd unit file has been written or changed.
+    if args in (["daemon-reload"], ["daemon-reload", "--system"]):
+        return None
     if len(args) != 2:
         return "systemctl expects exactly <action> <unit>"
     action, unit = args
@@ -385,6 +483,18 @@ def _validate_postmap(args: list[str]) -> str | None:
     if len(args) != 1 or not _is_allowed_path(args[0]):
         return "postmap expects a single permitted map file"
     return None
+
+
+def _validate_postfix(args: list[str]) -> str | None:
+    if args == ["check"]:
+        return None
+    return "Unsupported postfix invocation"
+
+
+def _validate_doveconf(args: list[str]) -> str | None:
+    if args == ["-n"]:
+        return None
+    return "Unsupported doveconf invocation"
 
 
 def _validate_postqueue(args: list[str]) -> str | None:
@@ -479,15 +589,128 @@ def _validate_certbot(args: list[str]) -> str | None:
 
 
 def _validate_ufw(args: list[str]) -> str | None:
-    if not args or args[0] not in UFW_ACTIONS:
+    """Validate a ufw argument vector.
+
+    Accepted shapes (an optional leading ``--force`` suppresses ufw's
+    interactive confirmation and is the only flag permitted):
+
+        ufw [--force] status [verbose]
+        ufw [--force] enable | disable | reload | show
+        ufw [--force] default <policy> <direction>
+        ufw [--force] rule <allow|deny|reject> [proto <name>]
+                [from <ip>] [to any] [port <spec>]
+        ufw [--force] rule delete <allow|deny|reject> [...same selectors...]
+
+    The explicit ``rule`` keyword is required by ufw itself: ``allow``,
+    ``deny`` and ``reject`` are ambiguous with ufw's ``default`` policy
+    commands, and ufw only auto-inserts the keyword when ``--force`` is not
+    the first argument.
+
+    Every selector value is checked against a fixed grammar, so nothing that
+    reaches ufw is taken verbatim from the caller.
+    """
+    if not args:
+        return "ufw requires an action"
+
+    index = 0
+    if args[index] == "--force":
+        index += 1
+    if index >= len(args):
+        return "ufw requires an action"
+
+    action = args[index]
+    if action not in UFW_ACTIONS:
         return "Unsupported ufw action"
-    for arg in args[1:]:
-        if PORT_SPEC_RE.match(arg) or arg in {"any", "default", "verbose", "numbered", "allow", "deny", "reject", "limit"}:
+    index += 1
+
+    if action == "status":
+        if index < len(args) and args[index] == "verbose":
+            index += 1
+        if index != len(args):
+            return "Invalid ufw argument"
+        return None
+
+    if action in {"enable", "disable", "reload", "show"}:
+        if index != len(args):
+            return "Invalid ufw argument"
+        return None
+
+    if action == "default":
+        if index + 1 >= len(args):
+            return "ufw default requires a policy and a direction"
+        policy, direction = args[index], args[index + 1]
+        if policy not in UFW_DEFAULT_POLICIES:
+            return "Invalid ufw default policy"
+        if direction not in UFW_DIRECTIONS:
+            return "Invalid ufw default direction"
+        index += 2
+        if index != len(args):
+            return "Invalid ufw argument"
+        return None
+
+    # Rule actions. ufw requires the literal `rule` keyword here, otherwise
+    # `allow`/`deny`/`reject` are parsed as `default` policy commands.
+    if action != "rule":
+        return "ufw rule commands must start with the 'rule' keyword"
+    if index >= len(args):
+        return "ufw rule requires an action"
+    action = args[index]
+    index += 1
+
+    # `delete` repeats the rule action so the exact rule that is being
+    # removed can be identified.
+    if action == "delete":
+        if index >= len(args):
+            return "ufw delete requires a rule action"
+        rule_action = args[index]
+        if rule_action not in {"allow", "deny", "reject"}:
+            return "Invalid ufw rule action"
+        index += 1
+    else:
+        rule_action = action
+        if rule_action not in {"allow", "deny", "reject"}:
+            return "Invalid ufw rule action"
+
+    seen: set[str] = set()
+    while index < len(args):
+        arg = args[index]
+        if arg == "proto":
+            if index + 1 >= len(args) or args[index + 1].lower() not in UFW_PROTOCOLS:
+                return "Invalid ufw protocol"
+            seen.add("proto")
+            index += 2
             continue
-        if _is_flag(arg):
-            return f"Unsupported ufw flag: {arg}"
+        if arg in {"from", "to", "port"}:
+            if index + 1 >= len(args):
+                return f"ufw {arg} requires a value"
+            value = args[index + 1]
+            if arg == "port":
+                if not _is_ufw_port(value):
+                    return "Invalid ufw port"
+            elif arg == "to":
+                if value.lower() != "any":
+                    return "Invalid ufw destination"
+            else:
+                if not _is_ufw_source(value):
+                    return "Invalid ufw source"
+            seen.add(arg)
+            index += 2
+            continue
         return f"Invalid ufw argument: {arg}"
+
     return None
+
+
+def _validate_sshd(args: list[str]) -> str | None:
+    """sshd is only permitted for read-only configuration inspection.
+
+    ``-T`` dumps the effective configuration and ``-t`` performs a syntax
+    check. Neither starts a listener or mutates anything; the actual reload
+    is performed through ``systemctl reload sshd``.
+    """
+    if tuple(args) in {("-T",), ("-t",)}:
+        return None
+    return "Unsupported sshd invocation"
 
 
 def _validate_fail2ban(args: list[str]) -> str | None:
@@ -499,13 +722,25 @@ def _validate_fail2ban(args: list[str]) -> str | None:
         if len(args) == 2 and FAIL2BAN_JAIL_RE.match(args[1]):
             return None
         return "Invalid fail2ban jail"
-    # set <jail> unbanip <ip>
-    if len(args) == 4 and args[2] == "unbanip" and FAIL2BAN_JAIL_RE.match(args[1]):
+    # set <jail> banip|unbanip <ip>
+    if len(args) == 4 and args[2] in {"banip", "unbanip"} and FAIL2BAN_JAIL_RE.match(args[1]):
         try:
             ipaddress.ip_address(args[3])
         except ValueError:
             return "Invalid IP address"
         return None
+    # set <jail> ignoreip <ip>   - exempt an address from the jail
+    # get <jail> ignoreip        - report the currently ignored addresses
+    if len(args) == 4 and args[2] == "ignoreip" and FAIL2BAN_JAIL_RE.match(args[1]):
+        try:
+            ipaddress.ip_address(args[3])
+        except ValueError:
+            return "Invalid IP address"
+        return None
+    if len(args) == 3 and args[0] == "get" and args[2] == "ignoreip":
+        if FAIL2BAN_JAIL_RE.match(args[1]):
+            return None
+        return "Invalid fail2ban jail"
     return "Unsupported fail2ban-client invocation"
 
 
@@ -638,6 +873,210 @@ def _validate_journalctl(args: list[str]) -> str | None:
     return None
 
 
+# --- Rust toolchain -------------------------------------------------------
+#
+# The panel compiles Rust crates on behalf of a website. `cargo build` runs
+# arbitrary code (build scripts, proc macros) from the crate, so the command
+# surface is restricted to build/inspection subcommands and the wrapper used
+# to drop root privileges to the site's runtime user.
+
+CARGO_SUBCOMMANDS = {
+    "build",
+    "check",
+    "clippy",
+    "fmt",
+    "metadata",
+    "tree",
+    "--version",
+    "-V",
+    "help",
+}
+
+CARGO_FLAGS = {
+    "--release",
+    "--debug",
+    "--locked",
+    "--offline",
+    "--frozen",
+    "--quiet",
+    "-q",
+    "--verbose",
+    "-v",
+    "--all-features",
+    "--no-default-features",
+    "--all-targets",
+    "--bins",
+    "--lib",
+    "--tests",
+    "--benches",
+    "--examples",
+}
+
+CARGO_VALUE_FLAGS = {
+    "--target-dir",
+    "--manifest-path",
+    "--package",
+    "-p",
+    "--target",
+    "--features",
+    "--jobs",
+    "-j",
+    "--color",
+}
+
+RUSTUP_TOOLCHAINS = {"stable", "beta", "nightly"}
+RUSTUP_TARGET_ACTIONS = {"list", "add", "remove"}
+RUSTUP_COMPONENT_ACTIONS = {"list", "add", "remove"}
+RUSTUP_COMPONENTS = {
+    "rustfmt",
+    "clippy",
+    "rust-src",
+    "rust-docs",
+    "llvm-tools-preview",
+    "rust-std",
+}
+RUSTC_PRINT_VALUES = {"sysroot", "target-list", "cfg", "target-libdir", "host-tuple"}
+RUST_TARGET_RE = re.compile(r"^[a-z0-9_]+-[a-z0-9_]+(-[a-z0-9_]+)?$")
+PRIVILEGE_DROP_TARGETS = {
+    "/usr/local/bin/cargo",
+    "/usr/bin/cargo",
+    "/usr/local/bin/rustc",
+    "/usr/bin/rustc",
+}
+
+
+def _validate_cargo(args: list[str]) -> str | None:
+    if not args:
+        return "cargo requires a subcommand"
+    sub = args[0]
+    if sub not in CARGO_SUBCOMMANDS:
+        return f"Unsupported cargo subcommand: {sub}"
+    expect_value = False
+    for arg in args[1:]:
+        if expect_value:
+            expect_value = False
+            if not re.match(r"^[A-Za-z0-9_./@:+-]{1,512}$", arg):
+                return f"Unsupported cargo argument value: {arg}"
+            continue
+        if arg in CARGO_VALUE_FLAGS:
+            expect_value = True
+            continue
+        if arg in CARGO_FLAGS:
+            continue
+        if arg.startswith("--") and "=" in arg:
+            flag = arg.split("=", 1)[0]
+            if flag in CARGO_VALUE_FLAGS or flag in CARGO_FLAGS:
+                continue
+            return f"Unsupported cargo flag: {arg}"
+        if re.match(r"^[A-Za-z0-9_.-]{1,128}$", arg):
+            continue  # package name
+        return f"Unsupported cargo argument: {arg}"
+    if expect_value:
+        return "cargo flag is missing its value"
+    return None
+
+
+def _validate_rustc(args: list[str]) -> str | None:
+    if args in (["--version"], ["-V"], ["-vV"], ["--version", "--verbose"]):
+        return None
+    if len(args) == 2 and args[0] == "--print" and args[1] in RUSTC_PRINT_VALUES:
+        return None
+    return "Unsupported rustc invocation"
+
+
+def _validate_rustup(args: list[str]) -> str | None:
+    if not args:
+        return "rustup requires a subcommand"
+    sub = args[0]
+    if sub in {"--version", "-V", "help"}:
+        return None
+    if sub == "show":
+        if not args[1:]:
+            return None
+        if args[1] in {"active-toolchain", "home", "version", "installed-toolchains"}:
+            return None
+        return f"Unsupported rustup show argument: {args[1]}"
+    if sub == "toolchain":
+        if len(args) == 1:
+            return None
+        if args[1] == "list":
+            return None
+        if len(args) == 2 and args[1] in RUSTUP_TOOLCHAINS:
+            return None
+        return "Unsupported rustup toolchain invocation"
+    if sub == "target":
+        if len(args) < 2 or args[1] not in RUSTUP_TARGET_ACTIONS:
+            return "Unsupported rustup target invocation"
+        if args[1] == "list":
+            return None
+        if len(args) == 3 and RUST_TARGET_RE.match(args[2]):
+            return None
+        return "Unsupported rustup target argument"
+    if sub == "component":
+        if len(args) < 2 or args[1] not in RUSTUP_COMPONENT_ACTIONS:
+            return "Unsupported rustup component invocation"
+        if args[1] == "list":
+            return None
+        for component in args[2:]:
+            if component not in RUSTUP_COMPONENTS:
+                return f"Unsupported rustup component: {component}"
+        return None
+    if sub == "update":
+        if not args[1:]:
+            return None
+        if len(args) == 2 and args[1] in RUSTUP_TOOLCHAINS:
+            return None
+        return "Unsupported rustup update argument"
+    if sub == "default":
+        if len(args) == 2 and args[1] in RUSTUP_TOOLCHAINS:
+            return None
+        return "Unsupported rustup default argument"
+    if sub == "self":
+        return "rustup self management is not permitted"
+    return f"Unsupported rustup subcommand: {sub}"
+
+
+def _validate_setpriv(args: list[str]) -> str | None:
+    """Validate a privilege-dropping wrapper invocation.
+
+    The daemon runs as root, but a Rust build must never execute crate code
+    (build.rs, proc macros) as root. `setpriv` is therefore used to run the
+    compiler as the site's runtime user. Only the exact wrapper shape below is
+    accepted and the wrapped binary must itself be allowlisted.
+    """
+    if "--" not in args:
+        return "setpriv requires '--' before the wrapped command"
+    split = args.index("--")
+    wrapper_args = args[:split]
+    target_args = args[split + 1 :]
+    if not target_args:
+        return "setpriv requires a wrapped command"
+    uid = group = None
+    for arg in wrapper_args:
+        if arg.startswith("--reuid="):
+            uid = arg.split("=", 1)[1]
+        elif arg.startswith("--regid="):
+            group = arg.split("=", 1)[1]
+        elif arg == "--init-groups":
+            continue
+        else:
+            return f"Unsupported setpriv argument: {arg}"
+    if not uid or not group:
+        return "setpriv requires both --reuid and --regid"
+    if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", uid) or not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", group):
+        return "Invalid setpriv user or group"
+    target = target_args[0]
+    if target not in PRIVILEGE_DROP_TARGETS:
+        return f"setpriv may not wrap {target}"
+    validator = _EXEC_VALIDATORS.get(target)
+    if validator is None:
+        return f"No argument schema for {target}"
+    error = validator(target_args[1:])
+    if error:
+        return error
+    return None
+
+
 def _tail_log_file(p: Path, max_lines: int = 100, filter_text: str | None = None) -> list[str]:
     """Read last N lines from a file efficiently."""
     chunk_size = 64 * 1024
@@ -684,6 +1123,8 @@ _EXEC_VALIDATORS = {
     "/usr/sbin/named-checkconf": _validate_named_checkconf,
     "/usr/bin/named-checkconf": _validate_named_checkconf,
     "/usr/sbin/postmap": _validate_postmap,
+    "/usr/sbin/postfix": _validate_postfix,
+    "/usr/bin/doveconf": _validate_doveconf,
     "/usr/sbin/postqueue": _validate_postqueue,
     "/usr/sbin/postsuper": _validate_postsuper,
     "/usr/bin/mariadb": _validate_db_client,
@@ -693,6 +1134,8 @@ _EXEC_VALIDATORS = {
     "/usr/bin/certbot": _validate_certbot,
     "/usr/sbin/ufw": _validate_ufw,
     "/usr/bin/fail2ban-client": _validate_fail2ban,
+    "/usr/sbin/sshd": _validate_sshd,
+    "/usr/bin/sshd": _validate_sshd,
     "/usr/bin/docker": _validate_docker,
     "/usr/bin/ss": _validate_ss,
     "/bin/cp": _validate_cp,
@@ -711,6 +1154,13 @@ _EXEC_VALIDATORS = {
     "/usr/bin/sync": lambda args: None,
     "/bin/journalctl": _validate_journalctl,
     "/usr/bin/journalctl": _validate_journalctl,
+    "/usr/local/bin/cargo": _validate_cargo,
+    "/usr/bin/cargo": _validate_cargo,
+    "/usr/local/bin/rustc": _validate_rustc,
+    "/usr/bin/rustc": _validate_rustc,
+    "/usr/local/bin/rustup": _validate_rustup,
+    "/usr/bin/rustup": _validate_rustup,
+    "/usr/bin/setpriv": _validate_setpriv,
 }
 
 
@@ -724,6 +1174,46 @@ def _validate_exec_args(args: list[str]) -> str | None:
 
 # Maximum amount of data the daemon will read back for the API worker.
 MAX_PRIVILEGED_READ_BYTES = 32 * 1024 * 1024
+
+# Environment variables the privileged executor may override for a command.
+# The daemon always runs as root, so the set is intentionally narrow: the
+# caller may point a toolchain at a workspace directory but may never rewrite
+# PATH (which would redirect helper binaries to an attacker-controlled path).
+EXEC_ENV_KEYS = {
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_NET_OFFLINE",
+    "RUSTUP_HOME",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+}
+
+# Environment variables whose value must point inside a panel-owned root.
+EXEC_ENV_PATH_KEYS = {"CARGO_HOME", "CARGO_TARGET_DIR", "HOME", "TMPDIR"}
+EXEC_ENV_PATH_PREFIXES = ("/var/www/", "/var/backups/nexopanel/", "/run/nexopanel/")
+EXEC_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@=+-]{1,512}$")
+
+
+def _build_exec_env(env_overrides: Any) -> tuple[dict[str, str] | None, str | None]:
+    """Validate and merge caller-supplied environment overrides."""
+    if env_overrides is None:
+        return None, None
+    if not isinstance(env_overrides, dict):
+        return None, "Invalid environment payload"
+    proc_env = os.environ.copy()
+    for key, value in env_overrides.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            return None, "Invalid environment payload"
+        if key not in EXEC_ENV_KEYS:
+            return None, f"Environment variable not permitted: {key}"
+        if not EXEC_ENV_VALUE_RE.match(value):
+            return None, f"Invalid environment value for {key}"
+        if key in EXEC_ENV_PATH_KEYS and not any(value.startswith(p) for p in EXEC_ENV_PATH_PREFIXES):
+            return None, f"Environment path not permitted for {key}: {value}"
+        proc_env[key] = value
+    return proc_env, None
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -762,6 +1252,43 @@ def _chown_path(target: Path, owner: str | None, group: str | None) -> None:
         os.chown(target, uid, gid)
     except OSError:
         pass
+
+
+def _validate_iptables_rules(path: Path, content: str) -> str | None:
+    """Check a ufw rule file with the matching iptables-restore.
+
+    Returns an error message when the file would be rejected, or None when
+    the file is valid (or when no validator is available on this host).
+    """
+    binary = "/usr/sbin/ip6tables-restore" if path.name.endswith("6.rules") else "/usr/sbin/iptables-restore"
+    if not os.path.exists(binary):
+        return None
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".rules", prefix="nexopanel-", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(content)
+            tmp_path = handle.name
+        proc = subprocess.run(
+            [binary, "--test", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return (proc.stderr or proc.stdout).strip()
+    except subprocess.TimeoutExpired:
+        return "iptables-restore timed out while validating the rules"
+    except OSError as exc:
+        return f"iptables-restore could not be run: {exc}"
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
 
 
 def _read_regular_file(path: Path, max_bytes: int = MAX_PRIVILEGED_READ_BYTES) -> bytes:
@@ -867,12 +1394,21 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         stdin_data = payload.get("stdin")
         if stdin_data is not None and not isinstance(stdin_data, str):
             return {"returncode": 1, "stdout": "", "stderr": "Invalid stdin payload"}
+        cwd = payload.get("cwd")
+        if cwd is not None:
+            if not isinstance(cwd, str) or not _is_allowed_path(cwd):
+                return {"returncode": 126, "stdout": "", "stderr": f"Working directory not permitted: {cwd}"}
+        proc_env, env_error = _build_exec_env(payload.get("env"))
+        if env_error:
+            return {"returncode": 126, "stdout": "", "stderr": env_error}
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdin=asyncio.subprocess.PIPE if stdin_data is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=proc_env,
             )
         except FileNotFoundError:
             return {"returncode": 127, "stdout": "", "stderr": f"Binary not found on system: {args[0]}"}
@@ -895,6 +1431,10 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         path_str = str(payload.get("path", ""))
         content = str(payload.get("content", ""))
         mode = int(payload.get("mode", 0o644))
+        owner = payload.get("owner")
+        group = payload.get("group")
+        if mode & 0o7000:
+            return {"returncode": 1, "stdout": "", "stderr": "setuid/setgid bits are not permitted"}
         if not _is_allowed_path(path_str):
             return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
         target = Path(path_str)
@@ -906,12 +1446,172 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
             fd = _open_regular_file_for_write(target, mode)
             try:
-                os.write(fd, content.encode("utf-8"))
+                os.fchmod(fd, mode)
+                _write_all(fd, content.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _chown_path(target, str(owner) if owner else None, str(group) if group else None)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Write failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "read_ssh_config":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, SSH_CONFIG_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        try:
+            data = _read_regular_file(Path(path_str))
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Read failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": base64.b64encode(data).decode("ascii"), "stderr": ""}
+
+    if op == "write_ssh_config":
+        path_str = str(payload.get("path", ""))
+        content = str(payload.get("content", ""))
+        mode = int(payload.get("mode", 0o600))
+        if mode & 0o7000:
+            return {"returncode": 1, "stdout": "", "stderr": "setuid/setgid bits are not permitted"}
+        if not _is_allowed_path(path_str, SSH_CONFIG_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Re-validate the parent after creating it: a symlinked parent must
+            # not be able to redirect the privileged write outside the roots.
+            if not _is_allowed_path(str(target.parent), SSH_CONFIG_DIRS):
+                return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+            fd = _open_regular_file_for_write(target, mode)
+            try:
+                os.fchmod(fd, mode)
+                _write_all(fd, content.encode("utf-8"))
             finally:
                 os.close(fd)
         except OSError as exc:
             return {"returncode": 1, "stdout": "", "stderr": f"Write failed: {exc.strerror or exc}"}
         return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "read_ufw_rules":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, UFW_RULES_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        if not target.exists():
+            return {"returncode": 0, "stdout": base64.b64encode(b"").decode("ascii"), "stderr": ""}
+        try:
+            data = _read_regular_file(target)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Read failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": base64.b64encode(data).decode("ascii"), "stderr": ""}
+
+    if op == "write_ufw_rules":
+        path_str = str(payload.get("path", ""))
+        content = str(payload.get("content", ""))
+        mode = int(payload.get("mode", 0o640))
+        if mode & 0o7000:
+            return {"returncode": 1, "stdout": "", "stderr": "setuid/setgid bits are not permitted"}
+        if not _is_allowed_path(path_str, UFW_RULES_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        # Never write a rules file that iptables would reject: a broken file
+        # would make `ufw reload` fail and leave the host without a firewall.
+        invalid = _validate_iptables_rules(target, content)
+        if invalid:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Rules rejected by iptables-restore: {invalid}",
+            }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not _is_allowed_path(str(target.parent), UFW_RULES_DIRS):
+                return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+            fd = _open_regular_file_for_write(target, mode)
+            try:
+                os.fchmod(fd, mode)
+                _write_all(fd, content.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Write failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "list_maildir":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, MAILBOX_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        if not target.is_dir():
+            return {"returncode": 0, "stdout": json.dumps([]), "stderr": ""}
+        entries: list[dict[str, Any]] = []
+        try:
+            # A Maildir folder stores live messages in ``cur`` and ``new``.
+            # ``tmp`` is deliberately ignored because it contains deliveries
+            # that have not been committed yet.
+            for bucket in ("cur", "new"):
+                bucket_dir = target / bucket
+                if not bucket_dir.is_dir() or bucket_dir.is_symlink():
+                    continue
+                for child in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+                    if child.is_symlink() or not child.is_file():
+                        continue
+                    info = child.stat()
+                    entries.append(
+                        {
+                            "bucket": bucket,
+                            "filename": child.name,
+                            "name": child.name,
+                            "size": info.st_size,
+                            "modified_at": info.st_mtime,
+                            "mtime": info.st_mtime,
+                        }
+                    )
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"List failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": json.dumps(entries), "stderr": ""}
+
+    if op == "read_maildir":
+        path_str = str(payload.get("path", ""))
+        max_bytes = min(int(payload.get("max_bytes", 5 * 1024 * 1024)), 10 * 1024 * 1024)
+        if not _is_allowed_path(path_str, MAILBOX_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        try:
+            data = _read_regular_file(Path(path_str), max_bytes=max_bytes)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Read failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": base64.b64encode(data).decode("ascii"), "stderr": ""}
+
+    if op == "move_maildir":
+        source = str(payload.get("source", ""))
+        destination = str(payload.get("destination", ""))
+        if not _is_allowed_path(source, MAILBOX_PREFIXES) or not _is_allowed_path(
+            destination, MAILBOX_PREFIXES
+        ):
+            return {"returncode": 1, "stdout": "", "stderr": "Path not permitted"}
+        src = Path(source)
+        dst = Path(destination)
+        if not src.exists() or src.is_symlink() or not src.is_file():
+            return {"returncode": 1, "stdout": "", "stderr": f"Source not found: {source}"}
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not _is_allowed_path(str(dst.parent), MAILBOX_PREFIXES):
+                return {"returncode": 1, "stdout": "", "stderr": "Path not permitted"}
+            shutil.move(str(src), str(dst))
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Move failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": "moved", "stderr": ""}
+
+    if op == "remove_maildir":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, MAILBOX_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        if not target.exists() or target.is_symlink() or not target.is_file():
+            return {"returncode": 1, "stdout": "", "stderr": f"Message not found: {path_str}"}
+        try:
+            target.unlink()
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Remove failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": "removed", "stderr": ""}
 
     if op == "symlink":
         target_str = str(payload.get("target", ""))
@@ -998,6 +1698,19 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         except OSError as exc:
             return {"returncode": 1, "stdout": "", "stderr": f"Write failed: {exc.strerror or exc}"}
         return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "read_mail_config":
+        path_str = str(payload.get("path", ""))
+        if path_str not in MAIL_CONFIG_FILES:
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        try:
+            data = _read_regular_file(target)
+        except FileNotFoundError:
+            return {"returncode": 0, "stdout": base64.b64encode(b"").decode("ascii"), "stderr": ""}
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Read failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": base64.b64encode(data).decode("ascii"), "stderr": ""}
 
     if op == "read_file":
         path_str = str(payload.get("path", ""))

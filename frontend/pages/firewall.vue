@@ -59,6 +59,33 @@
           <Power class="w-3 h-3" />
           <span>{{ fwStatus.active ? 'Disable Firewall' : 'Enable Firewall' }}</span>
         </button>
+
+        <div class="rounded border border-slate-200 bg-white p-2.5 shadow-2xs">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="text-[10px] font-semibold text-slate-700">Block ICMP</div>
+              <div class="text-[9px] text-slate-500">Reject ping and traceroute probes</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="!!fwStatus.icmp_blocked"
+              :disabled="busy === 'toggle_icmp'"
+              @click="toggleIcmp(!fwStatus.icmp_blocked)"
+              :class="fwStatus.icmp_blocked ? 'bg-rose-600' : 'bg-slate-300'"
+              class="relative h-5 w-9 shrink-0 rounded-full transition-colors disabled:opacity-50"
+              title="Toggle ICMP filtering"
+            >
+              <span
+                :class="fwStatus.icmp_blocked ? 'translate-x-4' : 'translate-x-0.5'"
+                class="absolute left-0 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform"
+              />
+            </button>
+          </div>
+          <div class="mt-1.5 text-[9px] font-medium" :class="fwStatus.icmp_blocked ? 'text-rose-600' : 'text-emerald-600'">
+            {{ fwStatus.icmp_blocked ? 'ICMP traffic is blocked' : 'ICMP traffic is allowed' }}
+          </div>
+        </div>
       </div>
     </aside>
 
@@ -90,7 +117,7 @@
           </button>
 
           <!-- Contextual Action Buttons -->
-          <button v-if="activeSection === 'rules'" @click="showAddRuleModal = true" class="np-btn-primary">
+          <button v-if="activeSection === 'rules'" @click="openAddRuleModal" class="np-btn-primary">
             <Plus class="w-3.5 h-3.5" />
             <span>Add Port Rule</span>
           </button>
@@ -122,13 +149,35 @@
       <!-- 1. OVERVIEW & HEALTH SECTION -->
       <div v-if="activeSection === 'overview'" class="space-y-4">
         <!-- Metric Overview Cards -->
-        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
           <div class="rounded border border-slate-200 bg-white p-3 shadow-2xs">
             <div class="text-[10px] uppercase tracking-wider text-slate-500 font-medium">UFW Engine</div>
             <div class="mt-1 text-lg font-bold" :class="fwStatus.active ? 'text-emerald-600' : 'text-rose-600'">
               {{ fwStatus.active ? 'Active & Running' : 'Disabled' }}
             </div>
             <div class="text-[10px] text-slate-500 mt-0.5">Logging: {{ fwStatus.logging || 'low' }}</div>
+          </div>
+
+          <div class="rounded border border-slate-200 bg-white p-3 shadow-2xs">
+            <div class="text-[10px] uppercase tracking-wider text-slate-500 font-medium">ICMP Policy</div>
+            <div class="mt-1 text-lg font-bold" :class="fwStatus.icmp_blocked ? 'text-rose-600' : 'text-emerald-600'">
+              {{ fwStatus.icmp_blocked ? 'Blocked' : 'Allowed' }}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="!!fwStatus.icmp_blocked"
+              :disabled="busy === 'toggle_icmp'"
+              @click="toggleIcmp(!fwStatus.icmp_blocked)"
+              :class="fwStatus.icmp_blocked ? 'bg-rose-600' : 'bg-emerald-600'"
+              class="mt-1.5 inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50"
+              title="Toggle ICMP filtering"
+            >
+              <span
+                :class="fwStatus.icmp_blocked ? 'translate-x-4' : 'translate-x-0.5'"
+                class="h-4 w-4 rounded-full bg-white shadow transition-transform"
+              />
+            </button>
           </div>
 
           <div class="rounded border border-slate-200 bg-white p-3 shadow-2xs cursor-pointer hover:border-slate-300 transition-colors" @click="activeSection = 'ports'">
@@ -382,19 +431,60 @@
       <!-- 4. INGRESS RULES SECTION -->
       <div v-if="activeSection === 'rules'" class="space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="relative w-64">
-            <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input v-model="rulesSearch" placeholder="Search port, IP or comment..." class="np-input pl-8" />
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative w-64">
+              <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input v-model="rulesSearch" placeholder="Search port, IP or comment..." class="np-input pl-8" />
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-for="f in ['all', 'allow', 'deny']"
+                :key="f"
+                @click="rulesActionFilter = f"
+                :class="rulesActionFilter === f ? 'bg-slate-800 text-white font-medium' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+                class="px-2.5 py-1 rounded text-[11px] uppercase transition-colors"
+              >
+                {{ f }}
+              </button>
+              <button
+                @click="clearRuleFilters"
+                :disabled="!rulesSearch && rulesActionFilter === 'all'"
+                class="px-2.5 py-1 rounded text-[11px] text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+                title="Clear rule search and filters"
+              >
+                Clear filters
+              </button>
+            </div>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="flex items-center gap-2">
+            <input ref="importFileInput" type="file" accept="application/json,.json" class="hidden" @change="importRulesFile" />
+            <button @click="importFileInput?.click()" :disabled="busy === 'import_rules'" class="np-btn-secondary">
+              <Upload class="w-3.5 h-3.5" />
+              <span>Import Rules</span>
+            </button>
+            <button @click="exportRules" :disabled="busy === 'export_rules' || !rules.length" class="np-btn-secondary">
+              <Download class="w-3.5 h-3.5" />
+              <span>Export Rules</span>
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="selectedRuleIds.length"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-800"
+        >
+          <span class="font-semibold">{{ selectedRuleIds.length }} rule{{ selectedRuleIds.length === 1 ? '' : 's' }} selected</span>
+          <div class="flex items-center gap-2">
+            <button @click="selectedRuleIds = []" class="px-2 py-1 rounded border border-sky-200 bg-white text-slate-600 hover:bg-sky-100">
+              Clear selection
+            </button>
             <button
-              v-for="f in ['all', 'allow', 'deny']"
-              :key="f"
-              @click="rulesActionFilter = f"
-              :class="rulesActionFilter === f ? 'bg-slate-800 text-white font-medium' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
-              class="px-2.5 py-1 rounded text-[11px] uppercase transition-colors"
+              @click="batchDeleteRules"
+              :disabled="busy === 'batch_delete_rules'"
+              class="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2.5 py-1 font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
             >
-              {{ f }}
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>{{ busy === 'batch_delete_rules' ? 'Deleting...' : 'Delete selected' }}</span>
             </button>
           </div>
         </div>
@@ -403,17 +493,37 @@
           <table class="np-table">
             <thead>
               <tr>
+                <th class="w-9">
+                  <input
+                    type="checkbox"
+                    :checked="allVisibleRulesSelected"
+                    :indeterminate="someVisibleRulesSelected"
+                    @change="toggleAllVisibleRules(($event.target as HTMLInputElement).checked)"
+                    aria-label="Select visible firewall rules"
+                    class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                </th>
                 <th>Action</th>
                 <th>Port / Range</th>
                 <th>Protocol</th>
                 <th>Source IP / Subnet</th>
+                <th>Live Service</th>
                 <th>Description / Comment</th>
                 <th>Created</th>
                 <th class="text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="r in filteredRules" :key="r.id" class="hover:bg-slate-50/70">
+              <tr v-for="r in paginatedRules" :key="r.id" class="hover:bg-slate-50/70">
+                <td>
+                  <input
+                    type="checkbox"
+                    :checked="isRuleSelected(r.id)"
+                    @change="toggleRuleSelection(r.id, ($event.target as HTMLInputElement).checked)"
+                    :aria-label="`Select rule ${r.id}`"
+                    class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                </td>
                 <td>
                   <span
                     :class="r.action === 'allow' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'"
@@ -425,19 +535,64 @@
                 <td class="font-mono font-bold text-slate-900">{{ r.port }}</td>
                 <td class="uppercase font-mono text-slate-600">{{ r.protocol }}</td>
                 <td class="font-mono text-slate-700">{{ r.source_ip }}</td>
+                <td>
+                  <div v-if="ruleListeningStatus(r).listening" class="flex items-center gap-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                    <span class="text-[10px] font-semibold text-emerald-700">Listening</span>
+                    <span class="text-[10px] text-slate-500">{{ ruleListeningStatus(r).processes }}</span>
+                  </div>
+                  <span v-else class="text-[10px] text-slate-400">No listener</span>
+                </td>
                 <td class="text-slate-600">{{ r.comment || '—' }}</td>
                 <td class="text-slate-400 text-[10px]">{{ formatDate(r.created_at) }}</td>
                 <td class="text-right">
-                  <button @click="deleteRule(r.id)" class="text-rose-600 hover:text-rose-800 hover:underline">
-                    Delete
-                  </button>
+                  <div class="flex items-center justify-end gap-2">
+                    <button @click="openEditRule(r)" class="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 hover:underline">
+                      <Pencil class="w-3 h-3" /> Edit
+                    </button>
+                    <button @click="duplicateRule(r)" class="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline">
+                      <Copy class="w-3 h-3" /> Duplicate
+                    </button>
+                    <button @click="deleteRule(r.id)" class="inline-flex items-center gap-1 text-rose-600 hover:text-rose-800 hover:underline">
+                      <Trash2 class="w-3 h-3" /> Delete
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="!filteredRules.length">
-                <td colspan="7" class="text-center py-6 text-slate-400">No firewall rules found. Click "+ Add Port Rule" to create one.</td>
+                <td colspan="9" class="text-center py-6 text-slate-400">No firewall rules found. Click "Add Port Rule" to create one.</td>
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>
+            Showing {{ filteredRules.length ? (rulesPage - 1) * rulesPageSize + 1 : 0 }}–{{ Math.min(rulesPage * rulesPageSize, filteredRules.length) }}
+            of {{ filteredRules.length }} rules
+          </span>
+          <div class="flex items-center gap-2">
+            <select v-model.number="rulesPageSize" @change="rulesPage = 1" class="np-input w-24">
+              <option :value="10">10 / page</option>
+              <option :value="20">20 / page</option>
+              <option :value="50">50 / page</option>
+            </select>
+            <button
+              @click="rulesPage = Math.max(1, rulesPage - 1)"
+              :disabled="rulesPage <= 1"
+              class="rounded border border-slate-200 bg-white px-2.5 py-1.5 disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <span class="min-w-16 text-center">Page {{ rulesPage }} / {{ totalRulePages }}</span>
+            <button
+              @click="rulesPage = Math.min(totalRulePages, rulesPage + 1)"
+              :disabled="rulesPage >= totalRulePages"
+              class="rounded border border-slate-200 bg-white px-2.5 py-1.5 disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
 
@@ -709,7 +864,7 @@
     <div v-if="showAddRuleModal" class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
       <div class="bg-white rounded-lg p-5 w-full max-w-md space-y-4 shadow-xl">
         <div class="flex items-center justify-between border-b border-slate-200 pb-2">
-          <h3 class="text-sm font-bold text-slate-900">Add Firewall Ingress Rule</h3>
+          <h3 class="text-sm font-bold text-slate-900">{{ editingRuleId ? 'Edit Firewall Ingress Rule' : 'Add Firewall Ingress Rule' }}</h3>
           <button @click="showAddRuleModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
         </div>
 
@@ -752,9 +907,53 @@
 
         <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
           <button @click="showAddRuleModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="createRule" :disabled="busy === 'create_rule'" class="np-btn-primary">
-            {{ busy === 'create_rule' ? 'Adding...' : 'Create Rule' }}
+          <button @click="saveRule" :disabled="busy === 'save_rule'" class="np-btn-primary">
+            {{ busy === 'save_rule' ? 'Saving...' : (editingRuleId ? 'Save Changes' : 'Create Rule') }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: IMPORT RESULT -->
+    <div v-if="showImportResultModal" class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
+      <div class="bg-white rounded-lg p-5 w-full max-w-lg space-y-4 shadow-xl">
+        <div class="flex items-center justify-between border-b border-slate-200 pb-2">
+          <h3 class="text-sm font-bold text-slate-900">Firewall Rule Import</h3>
+          <button @click="showImportResultModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div v-if="importResult" class="space-y-3">
+          <div class="grid grid-cols-3 gap-2 text-center">
+            <div class="rounded border border-emerald-200 bg-emerald-50 p-2">
+              <div class="text-lg font-bold text-emerald-700">{{ importResult.imported || 0 }}</div>
+              <div class="text-[10px] font-semibold text-emerald-700">Imported</div>
+            </div>
+            <div class="rounded border border-amber-200 bg-amber-50 p-2">
+              <div class="text-lg font-bold text-amber-700">{{ importResult.skipped || 0 }}</div>
+              <div class="text-[10px] font-semibold text-amber-700">Skipped</div>
+            </div>
+            <div class="rounded border border-rose-200 bg-rose-50 p-2">
+              <div class="text-lg font-bold text-rose-700">{{ importResult.errors || 0 }}</div>
+              <div class="text-[10px] font-semibold text-rose-700">Errors</div>
+            </div>
+          </div>
+          <div v-if="importResult.skipped_details?.length" class="rounded border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-800">
+            <div class="font-bold mb-1">Skipped rules</div>
+            <div v-for="(item, index) in importResult.skipped_details" :key="`skip-${index}`" class="font-mono break-words">
+              #{{ item.index + 1 }}: {{ item.reason }}
+            </div>
+          </div>
+          <div v-if="importResult.error_details?.length" class="rounded border border-rose-200 bg-rose-50 p-2.5 text-[11px] text-rose-800">
+            <div class="font-bold mb-1">Import errors</div>
+            <div v-for="(item, index) in importResult.error_details" :key="`error-${index}`" class="break-words">
+              #{{ item.index + 1 }}: {{ item.error }}
+            </div>
+          </div>
+          <p v-if="!importResult.skipped_details?.length && !importResult.error_details?.length" class="text-xs text-slate-500">
+            Every rule in the file was imported successfully.
+          </p>
+        </div>
+        <div class="flex justify-end border-t border-slate-100 pt-3">
+          <button @click="showImportResultModal = false" class="np-btn-primary">Done</button>
         </div>
       </div>
     </div>
@@ -887,8 +1086,11 @@ import {
   AlertTriangle,
   Ban,
   CheckCircle2,
+  Copy,
+  Download,
   Globe,
   Lock,
+  Pencil,
   Plus,
   Power,
   Radio,
@@ -899,6 +1101,8 @@ import {
   ShieldCheck,
   Sliders,
   Terminal,
+  Trash2,
+  Upload,
   X,
 } from 'lucide-vue-next'
 
@@ -924,6 +1128,10 @@ const logsLoading = ref(false)
 
 // Modals
 const showAddRuleModal = ref(false)
+const editingRuleId = ref<number | null>(null)
+const showImportResultModal = ref(false)
+const importResult = ref<any>(null)
+const importFileInput = ref<HTMLInputElement | null>(null)
 const showAddIpModal = ref(false)
 const showAddCountryModal = ref(false)
 const showBanIpModal = ref(false)
@@ -932,6 +1140,9 @@ const showBanIpModal = ref(false)
 const portSearch = ref('')
 const rulesSearch = ref('')
 const rulesActionFilter = ref('all')
+const rulesPage = ref(1)
+const rulesPageSize = ref(10)
+const selectedRuleIds = ref<number[]>([])
 const serviceFilter = ref('All')
 const logSearch = ref('')
 const logActionFilter = ref('ALL')
@@ -1053,6 +1264,19 @@ const filteredRules = computed(() => {
   })
 })
 
+const totalRulePages = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / rulesPageSize.value)))
+const paginatedRules = computed(() => {
+  const start = (rulesPage.value - 1) * rulesPageSize.value
+  return filteredRules.value.slice(start, start + rulesPageSize.value)
+})
+const allVisibleRulesSelected = computed(() => {
+  return paginatedRules.value.length > 0 && paginatedRules.value.every((rule) => selectedRuleIds.value.includes(rule.id))
+})
+const someVisibleRulesSelected = computed(() => {
+  const count = paginatedRules.value.filter((rule) => selectedRuleIds.value.includes(rule.id)).length
+  return count > 0 && count < paginatedRules.value.length
+})
+
 const filteredListeningPorts = computed(() => {
   if (!portSearch.value) return listeningPorts.value
   const q = portSearch.value.toLowerCase()
@@ -1142,6 +1366,9 @@ async function load() {
     ])
     fwStatus.value = statusData || {}
     rules.value = rulesData || []
+    const existingRuleIds = new Set(rules.value.map((rule: any) => rule.id))
+    selectedRuleIds.value = selectedRuleIds.value.filter((id) => existingRuleIds.has(id))
+    rulesPage.value = Math.min(rulesPage.value, totalRulePages.value)
     listeningPorts.value = portsData || []
     services.value = servicesData || []
     countryBlocks.value = countriesData || []
@@ -1177,6 +1404,28 @@ async function toggleUfw(enable: boolean) {
   }
 }
 
+async function toggleIcmp(enabled: boolean) {
+  busy.value = 'toggle_icmp'
+  try {
+    const result = await apiFetch<any>('/firewall/icmp', {
+      method: 'POST',
+      body: { enabled },
+    } as any)
+    await load()
+    // Mock/dev executors do not expose a mutable UFW status stream. Preserve
+    // the confirmed endpoint result so the switch does not immediately flip.
+    fwStatus.value = {
+      ...fwStatus.value,
+      icmp_blocked: result?.icmp_blocked ?? enabled,
+    }
+    notify(`ICMP traffic ${enabled ? 'blocked' : 'allowed'}`)
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
 async function reloadFirewall() {
   busy.value = 'reload'
   try {
@@ -1195,7 +1444,7 @@ async function updateDefaultPolicy(direction: string, policy: string) {
     await apiFetch('/firewall/default-policy', {
       method: 'POST',
       body: { direction, policy },
-    })
+    } as any)
     notify(`Default ${direction} policy set to ${policy.toUpperCase()}`)
     await load()
   } catch (e: any) {
@@ -1209,7 +1458,7 @@ async function toggleService(serviceKey: string, enable: boolean) {
     await apiFetch('/firewall/services/toggle', {
       method: 'POST',
       body: { service_key: serviceKey, enable, source_ip: 'any' },
-    })
+    } as any)
     notify(`Service port ${enable ? 'opened' : 'closed'} successfully`)
     await load()
   } catch (e: any) {
@@ -1230,7 +1479,7 @@ async function quickAllowPort(port: string, protocol: string, processName: strin
         source_ip: 'any',
         comment: processName ? `Allow ${processName}` : `Port ${port}`,
       },
-    })
+    } as any)
     notify(`Port ${port}/${protocol} opened in firewall`)
     await load()
   } catch (e: any) {
@@ -1249,7 +1498,7 @@ async function quickBlockPort(port: string, protocol: string, processName: strin
         source_ip: 'any',
         comment: processName ? `Block ${processName}` : `Block port ${port}`,
       },
-    })
+    } as any)
     notify(`Port ${port}/${protocol} blocked in firewall`)
     await load()
   } catch (e: any) {
@@ -1257,13 +1506,189 @@ async function quickBlockPort(port: string, protocol: string, processName: strin
   }
 }
 
-async function createRule() {
-  busy.value = 'create_rule'
+function resetRuleForm() {
+  ruleForm.port = '443'
+  ruleForm.protocol = 'tcp'
+  ruleForm.action = 'allow'
+  ruleForm.source_ip = 'any'
+  ruleForm.comment = ''
+}
+
+function openAddRuleModal() {
+  editingRuleId.value = null
+  resetRuleForm()
+  showAddRuleModal.value = true
+}
+
+function openEditRule(rule: any) {
+  editingRuleId.value = rule.id
+  ruleForm.port = rule.port
+  ruleForm.protocol = rule.protocol
+  ruleForm.action = rule.action
+  ruleForm.source_ip = rule.source_ip
+  ruleForm.comment = rule.comment || ''
+  showAddRuleModal.value = true
+}
+
+async function saveRule() {
+  busy.value = 'save_rule'
   try {
-    await apiFetch('/firewall/rules', { method: 'POST', body: ruleForm })
+    if (editingRuleId.value) {
+      await apiFetch(`/firewall/rules/${editingRuleId.value}`, {
+        method: 'PUT',
+        body: { ...ruleForm },
+      } as any)
+      notify(`Rule for port ${ruleForm.port} updated`)
+    } else {
+      await apiFetch('/firewall/rules', { method: 'POST', body: { ...ruleForm } } as any)
+      notify(`Rule for port ${ruleForm.port} created`)
+    }
     showAddRuleModal.value = false
-    notify(`Rule for port ${ruleForm.port} created`)
+    editingRuleId.value = null
     await load()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function duplicateRule(rule: any) {
+  busy.value = `duplicate-${rule.id}`
+  try {
+    await apiFetch('/firewall/rules', {
+      method: 'POST',
+      body: {
+        port: rule.port,
+        protocol: rule.protocol,
+        action: rule.action,
+        source_ip: rule.source_ip,
+        comment: rule.comment ? `${rule.comment} (copy)` : 'Duplicated rule',
+      },
+    } as any)
+    notify(`Rule for port ${rule.port} duplicated`)
+    await load()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+function isRuleSelected(id: number) {
+  return selectedRuleIds.value.includes(id)
+}
+
+function toggleRuleSelection(id: number, checked: boolean) {
+  if (checked && !selectedRuleIds.value.includes(id)) {
+    selectedRuleIds.value = [...selectedRuleIds.value, id]
+  } else if (!checked) {
+    selectedRuleIds.value = selectedRuleIds.value.filter((ruleId) => ruleId !== id)
+  }
+}
+
+function toggleAllVisibleRules(checked: boolean) {
+  const visibleIds = paginatedRules.value.map((rule) => rule.id)
+  if (checked) {
+    selectedRuleIds.value = Array.from(new Set([...selectedRuleIds.value, ...visibleIds]))
+  } else {
+    selectedRuleIds.value = selectedRuleIds.value.filter((id) => !visibleIds.includes(id))
+  }
+}
+
+function clearRuleFilters() {
+  rulesSearch.value = ''
+  rulesActionFilter.value = 'all'
+  rulesPage.value = 1
+}
+
+async function batchDeleteRules() {
+  if (!selectedRuleIds.value.length) return
+  const count = selectedRuleIds.value.length
+  if (!window.confirm(`Delete ${count} selected firewall rule${count === 1 ? '' : 's'}? This cannot be undone.`)) return
+  busy.value = 'batch_delete_rules'
+  try {
+    const result = await apiFetch<any>('/firewall/rules/batch-delete', {
+      method: 'POST',
+      body: { ids: selectedRuleIds.value },
+    } as any)
+    const deleted = result?.deleted || 0
+    const failed = result?.failed || 0
+    selectedRuleIds.value = []
+    notify(
+      failed
+        ? `${deleted} rules deleted; ${failed} could not be deleted.`
+        : `${deleted} firewall rules deleted`,
+    )
+    await load()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+function ruleListeningStatus(rule: any) {
+  const matches = listeningPorts.value.filter((socket: any) => {
+    if (rule.protocol !== 'any' && socket.protocol !== rule.protocol) return false
+    if (rule.port === 'any') return true
+    if (socket.port === rule.port) return true
+    if (rule.port.includes(':')) {
+      const [start, end] = rule.port.split(':').map((value: string) => Number(value))
+      const port = Number(socket.port)
+      return Number.isFinite(start) && Number.isFinite(end) && port >= start && port <= end
+    }
+    return false
+  })
+  if (!matches.length) return { listening: false, processes: '' }
+  const processes = Array.from(new Set(matches.map((socket: any) => socket.process || socket.port)))
+  return { listening: true, processes: processes.join(', ') }
+}
+
+async function importRulesFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  busy.value = 'import_rules'
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text)
+    let body: any
+    if (Array.isArray(parsed)) {
+      body = parsed
+    } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.rules)) {
+      body = parsed
+    } else if (parsed && typeof parsed === 'object') {
+      body = { rules: [parsed] }
+    } else {
+      throw new Error('The selected file is not a valid firewall rules JSON document')
+    }
+    importResult.value = await apiFetch<any>('/firewall/rules/import', {
+      method: 'POST',
+      body,
+    } as any)
+    showImportResultModal.value = true
+    await load()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+    input.value = ''
+  }
+}
+
+async function exportRules() {
+  busy.value = 'export_rules'
+  try {
+    const payload = await apiFetch<any>('/firewall/rules/export')
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `nexopanel-firewall-rules-${new Date().toISOString().slice(0, 10)}.json`
+    anchor.click()
+    URL.revokeObjectURL(url)
+    notify('Firewall rules exported')
   } catch (e: any) {
     fail(e)
   } finally {
@@ -1275,7 +1700,7 @@ async function createIpRule() {
   if (!ipForm.source_ip) return
   busy.value = 'create_ip'
   try {
-    await apiFetch('/firewall/rules', { method: 'POST', body: ipForm })
+    await apiFetch('/firewall/rules', { method: 'POST', body: ipForm } as any)
     showAddIpModal.value = false
     notify(`Rule for ${ipForm.source_ip} applied`)
     ipForm.source_ip = ''
@@ -1302,7 +1727,7 @@ async function deleteRule(id: number) {
 async function createCountryBlock() {
   busy.value = 'create_country'
   try {
-    await apiFetch('/firewall/countries', { method: 'POST', body: countryForm })
+    await apiFetch('/firewall/countries', { method: 'POST', body: countryForm } as any)
     showAddCountryModal.value = false
     notify(`Country ${countryForm.country_name} (${countryForm.country_code}) blocked`)
     selectedCountryCode.value = ''
@@ -1325,7 +1750,7 @@ async function toggleQuickCountry(c: { code: string; name: string }) {
       await apiFetch('/firewall/countries', {
         method: 'POST',
         body: { country_code: c.code, country_name: c.name, action: 'deny' },
-      })
+      } as any)
       notify(`Country ${c.name} blocked`)
       await load()
     } catch (e: any) {
@@ -1350,7 +1775,7 @@ async function unbanIp(ip: string) {
     await apiFetch('/firewall/fail2ban/unban', {
       method: 'POST',
       body: { jail: fail2ban.value?.jail || 'sshd', ip },
-    })
+    } as any)
     notify(`IP ${ip} unbanned successfully`)
     await load()
   } catch (e: any) {
@@ -1367,7 +1792,7 @@ async function banIpManually() {
     await apiFetch('/firewall/fail2ban/ban', {
       method: 'POST',
       body: banIpForm,
-    })
+    } as any)
     showBanIpModal.value = false
     notify(`IP ${banIpForm.ip} banned in ${banIpForm.jail}`)
     banIpForm.ip = ''
@@ -1390,6 +1815,10 @@ async function loadLogs() {
     logsLoading.value = false
   }
 }
+
+watch([rulesSearch, rulesActionFilter], () => {
+  rulesPage.value = 1
+})
 
 watch(activeSection, (sec) => {
   if (sec === 'logs' && !logs.value.length) {

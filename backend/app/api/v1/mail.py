@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import pwd
 import re
 import socket
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +25,33 @@ from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.drivers.mail import OutboundMailRouter, OutboundRouteConfig, generate_dkim_keypair
 from app.services.executor import get_node_executor
+from app.services.maildir import (
+    FOLDER_ORDER,
+    MAX_MESSAGE_BYTES,
+    folder_path,
+    is_seen,
+    mailbox_home,
+    message_id,
+    normalize_folder,
+    parse_message,
+    seen_filename,
+    unflagged_filename,
+)
 
 SERVICE_STATES = {"active", "inactive", "failed", "activating", "deactivating", "unknown"}
 
 router = APIRouter(prefix="/mail", tags=["Mail Server & Routing"])
+
+DOVECOT_NEXOPANEL_CONFIG = "/etc/dovecot/99-nexopanel-mail.conf"
+POSTFIX_MANAGED_BLOCK = "NexoPanel Virtual Mail"
+MAILDIR_FOLDERS = {
+    "INBOX": "",
+    "SENT": ".Sent",
+    "DRAFTS": ".Drafts",
+    "TRASH": ".Trash",
+    "JUNK": ".Junk",
+    "ARCHIVE": ".Archive",
+}
 
 
 class MailDomainCreate(BaseModel):
@@ -123,6 +148,58 @@ def _detect_server_ip() -> str:
         return "127.0.0.1"
 
 
+def _mail_identity() -> tuple[int, int]:
+    """Return the numeric identity used by the managed Dovecot user database."""
+    try:
+        account = pwd.getpwnam("vmail")
+        return account.pw_uid, account.pw_gid
+    except KeyError:
+        return 5000, 5000
+
+
+def _upsert_managed_block(content: str, name: str, block: str) -> str:
+    """Replace or append a named managed block in a system config file."""
+    pattern = re.compile(
+        rf"(?ms)^# BEGIN {re.escape(name)}\s*$.*?^# END {re.escape(name)}\s*$\n?"
+    )
+    rendered = f"# BEGIN {name}\n{block.rstrip()}\n# END {name}\n"
+    if pattern.search(content):
+        return pattern.sub(rendered, content, count=1)
+    separator = "" if content.endswith("\n") or not content else "\n"
+    return f"{content}{separator}\n{rendered}"
+
+
+def _dovecot_config_content() -> str:
+    return """# Managed by NexoPanel. Virtual mailbox authentication and Maildir storage.
+mail_driver = maildir
+mail_path = ~/Maildir
+mail_inbox_path = ~/Maildir
+mail_uid = vmail
+mail_gid = vmail
+
+passdb passwd-file {
+  default_password_scheme = crypt
+  auth_username_format = %{user}
+  passwd_file_path = /etc/dovecot/users
+}
+
+userdb passwd-file {
+  auth_username_format = %{user}
+  passwd_file_path = /etc/dovecot/users
+}
+"""
+
+
+def _postfix_managed_block_content() -> str:
+    return """virtual_mailbox_domains = hash:/etc/postfix/virtual_mailbox_domains
+virtual_mailbox_maps = hash:/etc/postfix/virtual_mailbox_maps
+virtual_alias_maps = hash:/etc/postfix/virtual_alias_maps
+virtual_mailbox_base = /var/mail/vhosts
+virtual_mailbox_uid = vmail
+virtual_mailbox_gid = vmail
+virtual_transport = lmtp:unix:private/dovecot-lmtp"""
+
+
 def _mail_hostname() -> str:
     host = (socket.getfqdn() or "").strip().rstrip(".")
     if "." in host and not host.endswith("localdomain") and not host.endswith("localhost"):
@@ -150,10 +227,20 @@ async def _ensure_maildir(domain: str, local_part: str) -> None:
     distro = get_distro_driver()
     executor = get_node_executor()
     base = _maildir_base(domain, local_part)
-    for path in (base, base / "Maildir", base / "Maildir" / "cur", base / "Maildir" / "new", base / "Maildir" / "tmp"):
-        await executor.ensure_directory(
+    maildir = base / "Maildir"
+    paths = [base, maildir]
+    for subfolder in MAILDIR_FOLDERS.values():
+        folder_root = maildir / subfolder if subfolder else maildir
+        paths.extend((folder_root, folder_root / "cur", folder_root / "new", folder_root / "tmp"))
+    for path in paths:
+        result = await executor.ensure_directory(
             str(path), owner=distro.paths.mail_user, group=distro.paths.mail_group, mode=0o700
         )
+        if not result.ok and not executor.use_mock:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Unable to create mailbox storage: {result.stderr or result.stdout}",
+            )
 
 
 def _render_lines(lines: list[str]) -> str:
@@ -161,58 +248,279 @@ def _render_lines(lines: list[str]) -> str:
 
 
 async def _sync_mail_maps(db: AsyncSession) -> None:
+    """Synchronize Postfix maps, Dovecot users and the managed mail stack config."""
     distro = get_distro_driver()
     executor = get_node_executor()
-    domains = (await db.execute(select(MailDomain))).scalars().all()
-    mailboxes = (await db.execute(select(Mailbox))).scalars().all()
-    aliases = (await db.execute(select(MailAlias))).scalars().all()
+    domains = (await db.execute(select(MailDomain).order_by(MailDomain.domain))).scalars().all()
+    mailboxes = (await db.execute(select(Mailbox).order_by(Mailbox.email))).scalars().all()
+    aliases = (await db.execute(select(MailAlias).order_by(MailAlias.id))).scalars().all()
 
-    domain_lines = _render_lines([f"{d.domain} OK" for d in domains])
-    await executor.write_privileged_file(distro.paths.postfix_virtual_mailbox_domains, domain_lines)
+    async def write_checked(
+        path: str,
+        content: str,
+        mode: int = 0o644,
+        *,
+        owner: str | None = None,
+        group: str | None = None,
+    ) -> None:
+        result = await executor.write_privileged_file(
+            path, content, mode=mode, owner=owner, group=group
+        )
+        if not result.ok and not executor.use_mock:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Unable to update mail configuration {path}: {result.stderr or result.stdout}",
+            )
+
+    # Every managed account receives a complete, private Maildir tree. The
+    # executor performs these operations as the dedicated mailbox identity.
+    for mailbox in mailboxes:
+        domain, local_part = mailbox.email.split("@", 1)
+        await _ensure_maildir(domain, local_part)
+
+    domain_lines = _render_lines([f"{domain.domain} OK" for domain in domains])
+    await write_checked(distro.paths.postfix_virtual_mailbox_domains, domain_lines)
 
     mbox_lines = _render_lines(
         [f"{m.email} {m.email.split('@')[1]}/{m.email.split('@')[0]}/" for m in mailboxes]
     )
-    await executor.write_privileged_file(distro.paths.postfix_virtual_mailbox_maps, mbox_lines)
+    await write_checked(distro.paths.postfix_virtual_mailbox_maps, mbox_lines)
 
     alias_lines = [f"{a.source_email} {a.destination_email}" for a in aliases]
-    for d in domains:
-        if d.catchall_address:
-            alias_lines.append(f"@{d.domain} {d.catchall_address}")
-    await executor.write_privileged_file(distro.paths.postfix_virtual_alias_maps, _render_lines(alias_lines))
+    for domain in domains:
+        if domain.catchall_address:
+            alias_lines.append(f"@{domain.domain} {domain.catchall_address}")
+    await write_checked(distro.paths.postfix_virtual_alias_maps, _render_lines(alias_lines))
 
+    uid, gid = _mail_identity()
     dovecot_lines = _render_lines(
         [
-            f"{m.email}:{m.password_crypt}:5000:5000::{_maildir_base(m.email.split('@')[1], m.email.split('@')[0])}::userdb_quota_rule=*:storage={m.quota_mb}M"
+            (
+                f"{m.email}:{m.password_crypt}:{uid}:{gid}:"
+                f"{_maildir_base(m.email.split('@')[1], m.email.split('@')[0])}:"
+                f"userdb_quota_rule=*:storage={m.quota_mb}M"
+            )
             for m in mailboxes
             if m.is_active
         ]
     )
-    await executor.write_privileged_file(distro.paths.dovecot_passwd_file, dovecot_lines, mode=0o640)
+    await write_checked(
+        distro.paths.dovecot_passwd_file,
+        dovecot_lines,
+        mode=0o640,
+        owner="dovecot",
+        group="dovecot",
+    )
+    await write_checked(DOVECOT_NEXOPANEL_CONFIG, _dovecot_config_content(), mode=0o644)
+
+    # Keep administrator-owned Postfix settings intact while managing only the
+    # virtual-mail block required by this module. main.cf must be read through
+    # the narrowly scoped privileged contract; reading it as the unprivileged
+    # API worker could fail and accidentally replace the entire file.
+    try:
+        raw_main_cf = await executor.read_mail_config_file(distro.paths.postfix_main_cf)
+        current_main_cf = raw_main_cf.decode("utf-8", errors="replace")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unable to read the existing Postfix configuration: {exc}",
+        ) from exc
+    updated_main_cf = _upsert_managed_block(
+        current_main_cf,
+        POSTFIX_MANAGED_BLOCK,
+        _postfix_managed_block_content(),
+    )
+    await write_checked(distro.paths.postfix_main_cf, updated_main_cf, mode=0o644)
 
     routes: list[OutboundRouteConfig] = []
-    for d in domains:
-        pw = secret_manager.decrypt(d.relay_password_encrypted) if d.relay_password_encrypted else None
+    for domain in domains:
+        relay_password = (
+            secret_manager.decrypt(domain.relay_password_encrypted)
+            if domain.relay_password_encrypted
+            else None
+        )
         routes.append(
             OutboundRouteConfig(
-                domain=d.domain,
-                mode=d.outbound_mode,  # type: ignore[arg-type]
-                relay_host=d.relay_host,
-                relay_port=d.relay_port or 587,
-                relay_username=d.relay_username,
-                relay_password=pw,
+                domain=domain.domain,
+                mode=domain.outbound_mode,  # type: ignore[arg-type]
+                relay_host=domain.relay_host,
+                relay_port=domain.relay_port or 587,
+                relay_username=domain.relay_username,
+                relay_password=relay_password,
             )
         )
-    await executor.write_privileged_file(
+    await write_checked(
         distro.paths.postfix_sender_relay_maps, OutboundMailRouter.render_sender_relay_maps(routes)
     )
-    await executor.write_privileged_file(
+    await write_checked(
         distro.paths.postfix_sasl_passwd, OutboundMailRouter.render_sasl_passwd(routes), mode=0o600
     )
-    await executor.run_command(["/usr/sbin/postmap", distro.paths.postfix_virtual_mailbox_maps])
-    await executor.run_command(["/usr/sbin/postmap", distro.paths.postfix_virtual_alias_maps])
-    await executor.run_command(["/usr/sbin/postmap", distro.paths.postfix_sender_relay_maps])
-    await executor.run_command(["/usr/sbin/postmap", distro.paths.postfix_sasl_passwd])
+
+    for map_path in (
+        distro.paths.postfix_virtual_mailbox_maps,
+        distro.paths.postfix_virtual_alias_maps,
+        distro.paths.postfix_sender_relay_maps,
+        distro.paths.postfix_sasl_passwd,
+    ):
+        postmap_result = await executor.run_command(["/usr/sbin/postmap", map_path])
+        if not postmap_result.ok and not executor.use_mock:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Unable to compile Postfix map {map_path}: "
+                    f"{postmap_result.stderr or postmap_result.stdout}"
+                ),
+            )
+
+    if not executor.use_mock:
+        postfix_check = await executor.run_command(["/usr/sbin/postfix", "check"])
+        if not postfix_check.ok:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Postfix configuration validation failed: "
+                    f"{postfix_check.stderr or postfix_check.stdout}"
+                ),
+            )
+        doveconf_check = await executor.run_command(["/usr/bin/doveconf", "-n"])
+        if not doveconf_check.ok:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Dovecot configuration validation failed: "
+                    f"{doveconf_check.stderr or doveconf_check.stdout}"
+                ),
+            )
+        for service in ("postfix", "dovecot"):
+            reload_result = await executor.run_command(
+                distro.build_service_control_cmd(service, "reload")
+            )
+            if not reload_result.ok:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"Unable to reload {service}: "
+                        f"{reload_result.stderr or reload_result.stdout}"
+                    ),
+                )
+
+
+async def _get_mailbox(db: AsyncSession, mailbox_id: int) -> Mailbox:
+    mailbox = (
+        await db.execute(select(Mailbox).where(Mailbox.id == mailbox_id))
+    ).scalar_one_or_none()
+    if not mailbox:
+        raise HTTPException(status_code=404, detail="Mailbox not found")
+    return mailbox
+
+
+async def _list_maildir_entries(mailbox: Mailbox, folder: str) -> list[dict[str, Any]]:
+    """Return normalized metadata for one mailbox folder."""
+    executor = get_node_executor()
+    root = folder_path(mailbox_home(mailbox.email), folder)
+    try:
+        raw_entries = await executor.list_maildir_files(str(root))
+    except Exception:
+        raw_entries = []
+
+    entries: list[dict[str, Any]] = []
+    for entry in raw_entries if isinstance(raw_entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        bucket = str(entry.get("bucket") or "")
+        filename = str(entry.get("filename") or entry.get("name") or "")
+        if bucket not in {"cur", "new"} or not filename:
+            continue
+        entries.append(
+            {
+                "bucket": bucket,
+                "filename": filename,
+                "size": int(entry.get("size") or 0),
+                "mtime": float(entry.get("mtime") or entry.get("modified_at") or 0),
+            }
+        )
+    entries.sort(key=lambda item: item["mtime"], reverse=True)
+    return entries
+
+
+def _entry_path(root: Path, entry: dict[str, Any]) -> Path:
+    return root / str(entry["bucket"]) / str(entry["filename"])
+
+
+def _message_summary(
+    folder: str,
+    entry: dict[str, Any],
+    parsed: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "id": message_id(folder, str(entry["filename"])),
+        "subject": parsed.get("subject") or "(no subject)",
+        "from": parsed.get("from") or "(unknown sender)",
+        "to": parsed.get("to") or "",
+        "date": parsed.get("date"),
+        "size": int(entry.get("size") or parsed.get("size") or 0),
+        "is_read": is_seen(str(entry["bucket"]), str(entry["filename"])),
+        "preview": parsed.get("preview") or "",
+        "has_attachments": bool(parsed.get("has_attachments")),
+    }
+
+
+async def _find_message_entry(
+    mailbox: Mailbox,
+    identifier: str,
+    folder: str | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Find a message by its opaque identifier in one or all folders."""
+    folders = (folder,) if folder else FOLDER_ORDER
+    for candidate in folders:
+        for entry in await _list_maildir_entries(mailbox, candidate):
+            if message_id(candidate, str(entry["filename"])) == identifier:
+                return candidate, entry
+    return None
+
+
+@router.get("/overview")
+async def get_mail_overview(
+    _: User = Depends(require_permission("mail:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return the high-level mail server and mailbox inventory."""
+    executor = get_node_executor()
+    distro = get_distro_driver()
+
+    domains_count = int((await db.execute(select(func.count(MailDomain.id)))).scalar() or 0)
+    mailboxes_count = int((await db.execute(select(func.count(Mailbox.id)))).scalar() or 0)
+    aliases_count = int((await db.execute(select(func.count(MailAlias.id)))).scalar() or 0)
+
+    queue_result = await executor.run_command(["/usr/sbin/postqueue", "-j"])
+    queued_messages = 0
+    if queue_result.ok and queue_result.stdout.strip():
+        for line in queue_result.stdout.splitlines():
+            try:
+                json.loads(line)
+                queued_messages += 1
+            except json.JSONDecodeError:
+                continue
+
+    services: dict[str, str] = {}
+    for service in ("postfix", "dovecot"):
+        result = await executor.run_command(
+            distro.build_service_control_cmd(service, "is-active")
+        )
+        raw_state = (result.stdout or "").strip()
+        services[service] = (
+            raw_state
+            if raw_state in SERVICE_STATES
+            else ("active" if result.ok else "inactive")
+        )
+
+    return {
+        "domains_count": domains_count,
+        "mailboxes_count": mailboxes_count,
+        "aliases_count": aliases_count,
+        "queued_messages": queued_messages,
+        "services": services,
+    }
 
 
 @router.get("/status")
@@ -553,7 +861,6 @@ async def create_mailbox(
     )
     db.add(mbox)
     await db.flush()
-    await _ensure_maildir(md.domain, body.local_part.lower())
     await _sync_mail_maps(db)
     await record_audit_event(
         db, actor=actor, request=request, permission="mail:write", action="create_mailbox", target_resource=f"mailbox:{email}"
@@ -620,6 +927,269 @@ async def delete_mailbox(
     )
     await db.commit()
     return {"deleted": True}
+
+
+@router.get("/mailboxes/{mailbox_id}/folders")
+async def list_mailbox_folders(
+    mailbox_id: int,
+    _: User = Depends(require_permission("mail:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    folders: list[dict[str, Any]] = []
+    for name in FOLDER_ORDER:
+        entries = await _list_maildir_entries(mailbox, name)
+        unread = sum(
+            1
+            for entry in entries
+            if not is_seen(str(entry["bucket"]), str(entry["filename"]))
+        )
+        folders.append({"name": name, "count": len(entries), "unread": unread})
+    return folders
+
+
+@router.get("/mailboxes/{mailbox_id}/messages")
+async def list_mailbox_messages(
+    mailbox_id: int,
+    folder: str = Query(default="INBOX", max_length=64),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    search: str = Query(default="", max_length=200),
+    _: User = Depends(require_permission("mail:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    try:
+        canonical_folder = normalize_folder(folder)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    entries = await _list_maildir_entries(mailbox, canonical_folder)
+    unread_count = sum(
+        1
+        for entry in entries
+        if not is_seen(str(entry["bucket"]), str(entry["filename"]))
+    )
+    executor = get_node_executor()
+    root = folder_path(mailbox_home(mailbox.email), canonical_folder)
+    query = search.strip().lower()
+    summaries: list[dict[str, Any]] = []
+
+    # Maildirs can contain many thousands of messages. Search and preview data
+    # are limited to the newest 500 entries to keep API latency bounded.
+    for entry in entries[:500]:
+        try:
+            raw = await executor.read_maildir_file(
+                str(_entry_path(root, entry)), MAX_MESSAGE_BYTES
+            )
+            parsed = parse_message(raw)
+        except Exception:
+            parsed = {
+                "subject": "(unavailable message)",
+                "from": "(unknown sender)",
+                "preview": "This message could not be read.",
+                "has_attachments": False,
+            }
+        summary = _message_summary(canonical_folder, entry, parsed)
+        if query:
+            haystack = " ".join(
+                [
+                    str(summary.get("subject") or ""),
+                    str(summary.get("from") or ""),
+                    str(summary.get("to") or ""),
+                    str(summary.get("preview") or ""),
+                ]
+            ).lower()
+            if query not in haystack:
+                continue
+        summaries.append(summary)
+
+    total = len(summaries)
+    start = (page - 1) * page_size
+    return {
+        "items": summaries[start : start + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "unread_count": unread_count,
+        "folder": canonical_folder,
+        "scanned": min(len(entries), 500),
+    }
+
+
+@router.get("/mailboxes/{mailbox_id}/messages/{message_identifier}")
+async def get_mailbox_message(
+    mailbox_id: int,
+    message_identifier: str,
+    folder: str | None = Query(default=None, max_length=64),
+    _: User = Depends(require_permission("mail:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    canonical_folder: str | None = None
+    if folder:
+        try:
+            canonical_folder = normalize_folder(folder)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    found = await _find_message_entry(mailbox, message_identifier, canonical_folder)
+    if not found:
+        raise HTTPException(status_code=404, detail="Mail message not found")
+    found_folder, entry = found
+    root = folder_path(mailbox_home(mailbox.email), found_folder)
+    executor = get_node_executor()
+    try:
+        raw = await executor.read_maildir_file(
+            str(_entry_path(root, entry)), MAX_MESSAGE_BYTES
+        )
+        parsed = parse_message(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Mail message could not be read") from exc
+    return {
+        **parsed,
+        "id": message_identifier,
+        "folder": found_folder,
+        "is_read": is_seen(str(entry["bucket"]), str(entry["filename"])),
+        "size": int(entry.get("size") or parsed.get("size") or 0),
+    }
+
+
+@router.post("/mailboxes/{mailbox_id}/messages/{message_identifier}/read")
+async def mark_mailbox_message_read(
+    mailbox_id: int,
+    message_identifier: str,
+    folder: str | None = Query(default=None, max_length=64),
+    request: Request = None,
+    actor: User = Depends(require_permission("mail:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    canonical_folder: str | None = None
+    if folder:
+        try:
+            canonical_folder = normalize_folder(folder)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    found = await _find_message_entry(mailbox, message_identifier, canonical_folder)
+    if not found:
+        raise HTTPException(status_code=404, detail="Mail message not found")
+    found_folder, entry = found
+    root = folder_path(mailbox_home(mailbox.email), found_folder)
+    executor = get_node_executor()
+    source = _entry_path(root, entry)
+    destination = root / "cur" / seen_filename(str(entry["filename"]))
+    if source != destination:
+        move_result = await executor.move_maildir_file(str(source), str(destination))
+        if not move_result.ok:
+            raise HTTPException(status_code=500, detail="Unable to mark message as read")
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="mail:write",
+        action="mark_mail_message_read",
+        target_resource=f"mailbox:{mailbox.email}:{message_identifier}",
+    )
+    await db.commit()
+    return {
+        "updated": True,
+        "id": message_identifier,
+        "is_read": True,
+        "new_id": message_id(found_folder, destination.name),
+    }
+
+
+@router.delete("/mailboxes/{mailbox_id}/messages/{message_identifier}")
+async def move_mailbox_message_to_trash(
+    mailbox_id: int,
+    message_identifier: str,
+    folder: str | None = Query(default=None, max_length=64),
+    request: Request = None,
+    actor: User = Depends(require_permission("mail:delete")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    canonical_folder: str | None = None
+    if folder:
+        try:
+            canonical_folder = normalize_folder(folder)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    found = await _find_message_entry(mailbox, message_identifier, canonical_folder)
+    if not found:
+        raise HTTPException(status_code=404, detail="Mail message not found")
+    found_folder, entry = found
+    if found_folder == "TRASH":
+        raise HTTPException(status_code=400, detail="Message is already in Trash")
+
+    source_root = folder_path(mailbox_home(mailbox.email), found_folder)
+    trash_root = folder_path(mailbox_home(mailbox.email), "TRASH")
+    executor = get_node_executor()
+    source = _entry_path(source_root, entry)
+    unique_name = f"{unflagged_filename(str(entry['filename']))}.{uuid.uuid4().hex}"
+    destination = trash_root / "cur" / f"{unique_name}:2,S"
+    move_result = await executor.move_maildir_file(str(source), str(destination))
+    if not move_result.ok:
+        raise HTTPException(status_code=500, detail="Unable to move message to Trash")
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="mail:delete",
+        action="move_mail_message_to_trash",
+        target_resource=f"mailbox:{mailbox.email}:{message_identifier}",
+    )
+    await db.commit()
+    return {
+        "deleted": True,
+        "moved_to": "TRASH",
+        "id": message_identifier,
+        "new_id": message_id("TRASH", destination.name),
+    }
+
+
+@router.post("/mailboxes/{mailbox_id}/messages/{message_identifier}/restore")
+async def restore_mailbox_message(
+    mailbox_id: int,
+    message_identifier: str,
+    request: Request = None,
+    actor: User = Depends(require_permission("mail:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    mailbox = await _get_mailbox(db, mailbox_id)
+    found = await _find_message_entry(mailbox, message_identifier, "TRASH")
+    if not found:
+        raise HTTPException(status_code=404, detail="Trash message not found")
+    _, entry = found
+    trash_root = folder_path(mailbox_home(mailbox.email), "TRASH")
+    inbox_root = folder_path(mailbox_home(mailbox.email), "INBOX")
+    executor = get_node_executor()
+    source = _entry_path(trash_root, entry)
+    destination = inbox_root / "new" / unflagged_filename(str(entry["filename"]))
+    move_result = await executor.move_maildir_file(str(source), str(destination))
+    if not move_result.ok:
+        raise HTTPException(status_code=500, detail="Unable to restore message")
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="mail:write",
+        action="restore_mail_message",
+        target_resource=f"mailbox:{mailbox.email}:{message_identifier}",
+    )
+    await db.commit()
+    return {
+        "restored": True,
+        "folder": "INBOX",
+        "id": message_identifier,
+        "new_id": message_id("INBOX", destination.name),
+    }
 
 
 @router.get("/aliases")
@@ -782,6 +1352,7 @@ async def update_catchall(
     if not md:
         raise HTTPException(status_code=404, detail="Mail domain not found")
     md.catchall_address = body.catchall_address
+    await _sync_mail_maps(db)
     await record_audit_event(
         db, actor=actor, request=request, permission="mail:write", action="update_catchall", target_resource=f"mail:{md.domain}"
     )

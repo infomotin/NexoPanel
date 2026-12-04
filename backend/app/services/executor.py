@@ -5,6 +5,8 @@ import asyncio
 import base64
 import json
 import os
+import pwd
+import grp
 import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -33,11 +35,28 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def run_command(
-        self, args: list[str], timeout: int = 120, stdin: str | None = None
+        self,
+        args: list[str],
+        timeout: int = 120,
+        stdin: str | None = None,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecutionResult: ...
 
     @abstractmethod
-    async def write_privileged_file(self, path: str, content: str, mode: int = 0o644) -> ExecutionResult: ...
+    async def write_privileged_file(
+        self,
+        path: str,
+        content: str,
+        mode: int = 0o644,
+        *,
+        owner: str | None = None,
+        group: str | None = None,
+    ) -> ExecutionResult: ...
+
+    @abstractmethod
+    async def read_mail_config_file(self, path: str) -> bytes: ...
 
     @abstractmethod
     async def create_symlink(self, target: str, link_path: str) -> ExecutionResult: ...
@@ -83,6 +102,18 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def install_tree(self, source: str, destination: str, *, owner: str | None = None, group: str | None = None) -> ExecutionResult: ...
+
+    @abstractmethod
+    async def list_maildir_files(self, path: str) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    async def read_maildir_file(self, path: str, max_bytes: int = 5 * 1024 * 1024) -> bytes: ...
+
+    @abstractmethod
+    async def move_maildir_file(self, source: str, destination: str) -> ExecutionResult: ...
+
+    @abstractmethod
+    async def delete_maildir_file(self, path: str) -> ExecutionResult: ...
 
     @abstractmethod
     async def read_log_file(self, path: str, lines: int = 100, filter_text: str | None = None) -> ExecutionResult: ...
@@ -134,12 +165,17 @@ class LocalNodeExecutor(NodeExecutor):
         if payload.get("op") == "exec":
             args: list[str] = payload["args"]
             stdin_data = payload.get("stdin")
+            proc_env = os.environ.copy()
+            for key, value in (payload.get("env") or {}).items():
+                proc_env[str(key)] = str(value)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdin=asyncio.subprocess.PIPE if stdin_data is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    cwd=payload.get("cwd"),
+                    env=proc_env,
                 )
                 out_b, err_b = await asyncio.wait_for(
                     proc.communicate(input=stdin_data.encode("utf-8") if stdin_data is not None else None),
@@ -165,22 +201,106 @@ class LocalNodeExecutor(NodeExecutor):
         return ExecutionResult(returncode=1, stdout="", stderr="Privileged daemon socket unavailable")
 
     async def run_command(
-        self, args: list[str], timeout: int = 120, stdin: str | None = None
+        self,
+        args: list[str],
+        timeout: int = 120,
+        stdin: str | None = None,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecutionResult:
         payload: dict[str, Any] = {"op": "exec", "args": args, "timeout": timeout}
         if stdin is not None:
             payload["stdin"] = stdin
+        if cwd is not None:
+            payload["cwd"] = cwd
+        if env is not None:
+            payload["env"] = env
         return await self._send_daemon_request(payload, timeout=timeout)
 
-    async def write_privileged_file(self, path: str, content: str, mode: int = 0o644) -> ExecutionResult:
+    async def write_privileged_file(
+        self,
+        path: str,
+        content: str,
+        mode: int = 0o644,
+        *,
+        owner: str | None = None,
+        group: str | None = None,
+    ) -> ExecutionResult:
         if self.use_mock:
             return ExecutionResult(returncode=0, stdout="", stderr="")
         if not self.socket_path.exists():
-            p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            target.chmod(mode)
+            if owner or group:
+                try:
+                    uid = pwd.getpwnam(owner).pw_uid if owner else -1
+                    gid = grp.getgrnam(group).gr_gid if group else -1
+                    target.chown(uid, gid)
+                except (KeyError, OSError):
+                    pass
             return ExecutionResult(returncode=0, stdout="", stderr="")
-        return await self._send_daemon_request({"op": "write_file", "path": path, "content": content, "mode": mode})
+        return await self._send_daemon_request(
+            {
+                "op": "write_file",
+                "path": path,
+                "content": content,
+                "mode": mode,
+                "owner": owner,
+                "group": group,
+            }
+        )
+
+    async def read_mail_config_file(self, path: str) -> bytes:
+        """Read a narrowly allowlisted mail configuration file as root.
+
+        The general file-manager read operation intentionally excludes system
+        configuration. This dedicated contract is limited by the daemon to
+        Postfix's main configuration file so the unprivileged mail worker can
+        preserve administrator-owned settings when updating its managed block.
+        """
+        if self.use_mock:
+            return b""
+        if not self.socket_path.exists():
+            return Path(path).read_bytes()
+        res = await self._send_daemon_request({"op": "read_mail_config", "path": path})
+        if not res.ok:
+            raise RuntimeError(res.stderr or "privileged mail configuration read failed")
+        try:
+            return base64.b64decode(res.stdout.encode("ascii"), validate=True)
+        except Exception as exc:  # pragma: no cover - defensive
+            raise RuntimeError("invalid privileged mail configuration payload") from exc
+
+    async def read_ssh_config(self, path: str) -> ExecutionResult:
+        """Read an SSH daemon configuration file through the privileged daemon.
+
+        The daemon restricts this to /etc/ssh/sshd_config and the
+        sshd_config.d drop-in directory, so it cannot be used to exfiltrate
+        private host keys or authorized_keys.
+        """
+        return await self._send_daemon_request({"op": "read_ssh_config", "path": path})
+
+    async def write_ssh_config(self, path: str, content: str, mode: int = 0o600) -> ExecutionResult:
+        """Write an SSH daemon configuration file through the privileged daemon."""
+        return await self._send_daemon_request(
+            {"op": "write_ssh_config", "path": path, "content": content, "mode": mode}
+        )
+
+    async def read_ufw_rules(self, path: str) -> ExecutionResult:
+        """Read one of ufw's raw rule files through the privileged daemon.
+
+        The daemon restricts this to /etc/ufw/before.rules and
+        /etc/ufw/before6.rules.
+        """
+        return await self._send_daemon_request({"op": "read_ufw_rules", "path": path})
+
+    async def write_ufw_rules(self, path: str, content: str, mode: int = 0o640) -> ExecutionResult:
+        """Write one of ufw's raw rule files through the privileged daemon."""
+        return await self._send_daemon_request(
+            {"op": "write_ufw_rules", "path": path, "content": content, "mode": mode}
+        )
 
     async def create_symlink(self, target: str, link_path: str) -> ExecutionResult:
         return await self._send_daemon_request({"op": "symlink", "target": target, "link_path": link_path})
@@ -333,6 +453,59 @@ class LocalNodeExecutor(NodeExecutor):
         return await self._send_daemon_request(
             {"op": "install_tree", "source": source, "destination": destination, "owner": owner, "group": group}
         )
+
+    async def list_maildir_files(self, path: str) -> list[dict[str, Any]]:
+        """List the messages in a Maildir bucket.
+
+        Mailbox contents live under a root-owned tree, so the listing is
+        performed by the privileged daemon and returned as plain metadata.
+        """
+        if self.use_mock:
+            return []
+        if not self.socket_path.exists():
+            return []
+        res = await self._send_daemon_request({"op": "list_maildir", "path": path})
+        if not res.ok:
+            return []
+        try:
+            entries = json.loads(res.stdout or "[]")
+        except (json.JSONDecodeError, TypeError):
+            return []
+        return entries if isinstance(entries, list) else []
+
+    async def read_maildir_file(self, path: str, max_bytes: int = 5 * 1024 * 1024) -> bytes:
+        """Read one Maildir message, capped at *max_bytes*."""
+        if self.use_mock:
+            return b""
+        if not self.socket_path.exists():
+            raise FileNotFoundError(path)
+        res = await self._send_daemon_request(
+            {"op": "read_maildir", "path": path, "max_bytes": max_bytes}
+        )
+        if not res.ok:
+            raise FileNotFoundError(path)
+        try:
+            return base64.b64decode(res.stdout or "", validate=True)
+        except Exception:
+            return b""
+
+    async def move_maildir_file(self, source: str, destination: str) -> ExecutionResult:
+        """Move a Maildir message between folders (e.g. to Trash)."""
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="moved", stderr="")
+        if not self.socket_path.exists():
+            return ExecutionResult(returncode=1, stdout="", stderr="Privileged daemon socket unavailable")
+        return await self._send_daemon_request(
+            {"op": "move_maildir", "source": source, "destination": destination}
+        )
+
+    async def delete_maildir_file(self, path: str) -> ExecutionResult:
+        """Delete a Maildir message."""
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="removed", stderr="")
+        if not self.socket_path.exists():
+            return ExecutionResult(returncode=1, stdout="", stderr="Privileged daemon socket unavailable")
+        return await self._send_daemon_request({"op": "remove_maildir", "path": path})
 
     async def read_log_file(self, path: str, lines: int = 100, filter_text: str | None = None) -> ExecutionResult:
         if self.use_mock:

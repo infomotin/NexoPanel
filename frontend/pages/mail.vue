@@ -4,9 +4,9 @@
     <aside class="w-48 shrink-0 border-r border-slate-200 bg-slate-50/70 py-3 flex flex-col justify-between">
       <div>
         <div class="px-4 pb-3 mb-2 border-b border-slate-200">
-          <div class="flex items-center gap-2 font-bold text-slate-900 text-sm">
-            <Mail class="w-4 h-4 text-emerald-600" />
-            <span>Mail Server</span>
+          <div class="flex items-start gap-2 font-bold text-slate-900 text-xs">
+            <Mail class="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+            <span class="leading-4">Mail Server<br class="sm:hidden" /> Configuration</span>
           </div>
           <p class="text-[10px] text-slate-500 mt-0.5 font-medium">SMTP · IMAP · Inboxes · Webmail</p>
         </div>
@@ -22,6 +22,7 @@
             <component :is="item.icon" class="w-3.5 h-3.5" />
             <span class="truncate">{{ item.label }}</span>
             <span v-if="item.key === 'queue' && queue.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 text-[10px] font-semibold">{{ queue.length }}</span>
+            <span v-else-if="item.key === 'inbox' && inboxFolderUnread" class="ml-auto px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-semibold">{{ inboxFolderUnread }}</span>
             <span v-else-if="item.key === 'mailboxes' && mailboxes.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-slate-200/80 text-slate-700 text-[10px] font-medium">{{ mailboxes.length }}</span>
           </button>
         </nav>
@@ -124,7 +125,7 @@
         </div>
 
         <!-- Metric Counter Cards -->
-        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
           <div v-for="stat in statCards" :key="stat.label" class="rounded border border-slate-200 bg-white p-3 shadow-2xs">
             <div class="text-[10px] uppercase tracking-wider text-slate-500 font-medium">{{ stat.label }}</div>
             <div class="mt-1 text-xl font-bold text-slate-900">{{ stat.value }}</div>
@@ -196,7 +197,223 @@
         </div>
       </div>
 
-      <!-- 2. INBOXES & MAILBOXES SECTION -->
+      <!-- 2. REAL INBOX WORKFLOW -->
+      <div v-else-if="activeSection === 'inbox'" class="flex-1 min-h-[34rem]">
+        <div v-if="!mailboxes.length" class="rounded border border-slate-200 bg-white shadow-2xs py-16 px-5 text-center">
+          <MailOpen class="w-9 h-9 mx-auto mb-2 text-slate-300" />
+          <div class="font-semibold text-slate-800">No mailbox is available</div>
+          <div class="mt-1 text-[11px] text-slate-500">Create a mailbox before opening its Maildir inbox.</div>
+          <button @click="openCreateMailbox()" :disabled="!domains.length" class="np-btn-primary mt-4">
+            <MailPlus class="w-3.5 h-3.5" />
+            <span>Create Mailbox</span>
+          </button>
+        </div>
+
+        <div v-else class="grid gap-3 md:grid-cols-[11rem_minmax(0,1fr)] 2xl:grid-cols-[12rem_minmax(15rem,0.85fr)_minmax(22rem,1.4fr)]">
+          <!-- Mailbox selector -->
+          <div class="rounded border border-slate-200 bg-white shadow-2xs overflow-hidden self-start">
+            <div class="px-3 py-2 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between">
+              <span class="font-semibold text-slate-800">Mailboxes</span>
+              <span class="text-[10px] text-slate-500">{{ mailboxes.length }}</span>
+            </div>
+            <div class="max-h-[32rem] overflow-y-auto p-1.5 space-y-0.5">
+              <button
+                v-for="mailbox in mailboxes"
+                :key="mailbox.id"
+                @click="selectInboxMailbox(mailbox.id)"
+                class="w-full rounded px-2.5 py-2 text-left transition-colors"
+                :class="inboxMailboxId === mailbox.id ? 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200' : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'"
+              >
+                <div class="flex items-center gap-1.5">
+                  <Mail class="w-3 h-3 shrink-0" :class="inboxMailboxId === mailbox.id ? 'text-emerald-600' : 'text-slate-400'" />
+                  <span class="truncate text-[11px] font-medium">{{ mailbox.email }}</span>
+                </div>
+                <div class="mt-0.5 pl-[18px] text-[10px] text-slate-400">
+                  {{ mailbox.is_active ? 'Active' : 'Disabled' }} · {{ formatSize((mailbox.used_mb || 0) * 1024 * 1024) }}
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <!-- Folder navigation and message list -->
+          <div class="rounded border border-slate-200 bg-white shadow-2xs overflow-hidden min-w-0">
+            <div class="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-semibold text-slate-800 truncate">{{ selectedInboxMailbox?.email || 'Select a mailbox' }}</div>
+                <div class="text-[10px] text-slate-500">{{ messageTotal }} message{{ messageTotal === 1 ? '' : 's' }} in {{ selectedFolder }} · {{ selectedFolderInfo?.unread || 0 }} unread</div>
+              </div>
+              <button @click="refreshInbox" :disabled="inboxLoading || foldersLoading" class="np-btn-secondary !px-2.5 !py-1" title="Refresh folders and messages">
+                <RefreshCw :class="{ 'animate-spin': inboxLoading || foldersLoading }" class="w-3 h-3" />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <div class="border-b border-slate-200 bg-slate-50/50 px-2 py-2">
+              <div class="grid grid-cols-3 sm:grid-cols-6 gap-1">
+                <button
+                  v-for="folder in inboxFolders"
+                  :key="folder.name"
+                  @click="selectInboxFolder(folder.name)"
+                  class="rounded border px-1.5 py-1.5 text-left transition-colors min-w-0"
+                  :class="selectedFolder === folder.name ? 'border-emerald-300 bg-white text-emerald-800 shadow-sm' : 'border-transparent text-slate-500 hover:bg-white hover:text-slate-800'"
+                  :title="`${folder.name}: ${folder.count} messages, ${folder.unread} unread`"
+                >
+                  <div class="flex items-center gap-1 truncate text-[10px] font-semibold">
+                    <Folder class="w-3 h-3 shrink-0" />
+                    <span class="truncate">{{ folderLabel(folder.name) }}</span>
+                  </div>
+                  <div class="mt-0.5 flex items-center gap-1 text-[9px]">
+                    <span>{{ folder.count }}</span>
+                    <span v-if="folder.unread" class="font-semibold text-emerald-700">{{ folder.unread }} unread</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <form @submit.prevent="submitMessageSearch" class="px-3 py-2 border-b border-slate-200 flex items-center gap-2">
+              <div class="relative flex-1 min-w-0">
+                <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                <input v-model="messageSearch" placeholder="Search sender, subject, recipient, or preview..." class="np-input w-full pl-8" />
+              </div>
+              <button type="submit" class="np-btn-secondary" :disabled="inboxLoading">Search</button>
+              <select v-model.number="messagePageSize" @change="changeMessagePageSize" class="np-input w-20" title="Messages per page">
+                <option :value="25">25</option>
+                <option :value="50">50</option>
+                <option :value="100">100</option>
+              </select>
+            </form>
+
+            <div v-if="inboxError" class="mx-3 mt-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
+              {{ inboxError }}
+            </div>
+
+            <div class="min-h-[18rem] max-h-[32rem] overflow-y-auto">
+              <div v-if="inboxLoading" class="py-12 text-center text-[11px] text-slate-500">
+                <RefreshCw class="w-4 h-4 mx-auto mb-1.5 animate-spin text-emerald-600" />
+                Loading messages…
+              </div>
+              <button
+                v-else-if="!inboxMessages.length"
+                class="w-full py-12 px-4 text-center text-slate-500 hover:bg-slate-50/70"
+                @click="loadInboxMessages"
+              >
+                <MailOpen class="w-7 h-7 mx-auto mb-1.5 text-slate-300" />
+                <div class="font-medium text-slate-700">No messages in {{ selectedFolder }}</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">This folder is empty or no messages match the current search.</div>
+              </button>
+              <template v-else>
+                <button
+                  v-for="message in inboxMessages"
+                  :key="message.id"
+                  @click="openInboxMessage(message.id)"
+                  class="w-full block border-b border-slate-100 px-3 py-2.5 text-left transition-colors hover:bg-slate-50"
+                  :class="selectedMessage?.id === message.id ? 'bg-emerald-50/50' : ''"
+                >
+                  <div class="flex items-start gap-2">
+                    <span class="mt-1.5 w-2 h-2 rounded-full shrink-0" :class="message.is_read ? 'bg-slate-200' : 'bg-emerald-500'"></span>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-semibold text-[11px] text-slate-800 truncate" :class="message.is_read ? 'font-medium' : 'font-bold'">{{ message.subject }}</span>
+                        <span class="text-[9px] text-slate-400 shrink-0">{{ formatMessageDate(message.date) }}</span>
+                      </div>
+                      <div class="mt-0.5 text-[10px] text-slate-600 truncate">{{ message.from }}</div>
+                      <div class="mt-1 text-[10px] text-slate-400 truncate">{{ message.preview || 'No preview available' }}</div>
+                    </div>
+                  </div>
+                </button>
+              </template>
+            </div>
+
+            <div v-if="messageTotal > messagePageSize" class="px-3 py-2 border-t border-slate-200 flex items-center justify-between gap-2">
+              <span class="text-[10px] text-slate-500">
+                Showing {{ ((messagePage - 1) * messagePageSize) + 1 }}–{{ Math.min(messagePage * messagePageSize, messageTotal) }} of {{ messageTotal }}
+              </span>
+              <div class="flex items-center gap-1">
+                <button @click="goToInboxPage(messagePage - 1)" :disabled="messagePage <= 1 || inboxLoading" class="np-btn-secondary !px-2 !py-1" title="Previous page">
+                  <ChevronLeft class="w-3 h-3" />
+                </button>
+                <span class="px-2 text-[10px] font-medium text-slate-600">{{ messagePage }} / {{ inboxPageCount }}</span>
+                <button @click="goToInboxPage(messagePage + 1)" :disabled="messagePage >= inboxPageCount || inboxLoading" class="np-btn-secondary !px-2 !py-1" title="Next page">
+                  <ChevronRight class="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Message reader -->
+          <div class="rounded border border-slate-200 bg-white shadow-2xs overflow-hidden min-w-0 md:col-span-2 2xl:col-span-1">
+            <div v-if="messageLoading" class="min-h-[34rem] py-20 text-center text-[11px] text-slate-500">
+              <RefreshCw class="w-4 h-4 mx-auto mb-1.5 animate-spin text-emerald-600" />
+              Opening message…
+            </div>
+            <div v-else-if="!selectedMessage" class="min-h-[34rem] py-20 px-6 text-center text-slate-500">
+              <MailOpen class="w-9 h-9 mx-auto mb-2 text-slate-300" />
+              <div class="font-medium text-slate-700">Select a message to read it</div>
+              <div class="mt-1 text-[11px] text-slate-400">Message content is loaded securely from the selected Maildir folder.</div>
+            </div>
+            <template v-else>
+              <div class="px-4 py-3 border-b border-slate-200">
+                <div class="flex items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <h2 class="font-bold text-sm text-slate-900 break-words">{{ selectedMessage.subject || '(no subject)' }}</h2>
+                    <div class="mt-1 text-[11px] text-slate-600 break-words"><span class="text-slate-400">From:</span> {{ selectedMessage.from || '(unknown sender)' }}</div>
+                    <div class="text-[11px] text-slate-600 break-words"><span class="text-slate-400">To:</span> {{ selectedMessage.to || '—' }}</div>
+                    <div v-if="selectedMessage.cc" class="text-[11px] text-slate-600 break-words"><span class="text-slate-400">Cc:</span> {{ selectedMessage.cc }}</div>
+                    <div v-if="selectedMessage.reply_to" class="text-[11px] text-slate-600 break-words"><span class="text-slate-400">Reply-To:</span> {{ selectedMessage.reply_to }}</div>
+                    <div class="mt-1 text-[10px] text-slate-400">{{ formatMessageDate(selectedMessage.date) }} · {{ formatSize(selectedMessage.size) }}</div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      v-if="!selectedMessage.is_read"
+                      @click="markInboxMessageRead(selectedMessage)"
+                      :disabled="messageBusy === 'message-read'"
+                      class="np-btn-secondary !px-2 !py-1"
+                      title="Mark as read"
+                    >
+                      <MailOpen class="w-3 h-3" />
+                    </button>
+                    <button
+                      v-if="(selectedMessage.folder || selectedFolder) !== 'TRASH'"
+                      @click="deleteInboxMessage(selectedMessage)"
+                      :disabled="messageBusy === 'message-delete'"
+                      class="np-btn-secondary !px-2 !py-1 text-rose-600 hover:!bg-rose-50"
+                      title="Move message to Trash"
+                    >
+                      <Trash2 class="w-3 h-3" />
+                    </button>
+                    <button
+                      v-if="(selectedMessage.folder || selectedFolder) === 'TRASH'"
+                      @click="restoreInboxMessage(selectedMessage)"
+                      :disabled="messageBusy === 'message-restore'"
+                      class="np-btn-secondary !px-2 !py-1 text-emerald-700"
+                      title="Restore message to Inbox"
+                    >
+                      <ArchiveRestore class="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="selectedMessage.attachments?.length" class="px-4 py-2 border-b border-slate-200 bg-slate-50/60">
+                <div class="flex items-center gap-1.5 text-[10px] font-semibold text-slate-700">
+                  <Paperclip class="w-3 h-3" />
+                  <span>Attachments</span>
+                </div>
+                <div class="mt-1 space-y-0.5">
+                  <div v-for="(attachment, index) in selectedMessage.attachments" :key="`${attachment.filename}-${index}`" class="text-[10px] text-slate-600">
+                    {{ attachment.filename }} · {{ formatSize(attachment.size) }} · {{ attachment.content_type }}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Message bodies are always rendered as plain text, never as HTML. -->
+              <pre class="max-h-[32rem] min-h-[20rem] overflow-auto whitespace-pre-wrap break-words px-4 py-4 font-sans text-[12px] leading-relaxed text-slate-800">{{ selectedMessage.body || 'This message has no text body.' }}</pre>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. INBOXES & MAILBOXES SECTION -->
       <div v-else-if="activeSection === 'mailboxes'" class="space-y-3 flex-1 flex flex-col">
         <!-- Controls & Filters -->
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1087,21 +1304,27 @@
 import {
   Activity,
   AlertTriangle,
+  ArchiveRestore,
   ArrowRight,
   AtSign,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
   FileText,
+  Folder,
   Gauge,
   Inbox,
   Info,
   ListChecks,
   Mail,
+  MailOpen,
   MailPlus,
+  Paperclip,
   Plus,
   RefreshCw,
   RotateCw,
@@ -1113,18 +1336,22 @@ import {
   Sliders,
   Smartphone,
   Terminal,
+  Trash2,
   Wrench,
   X,
   XCircle,
   Zap,
 } from 'lucide-vue-next'
 
-type Section = 'overview' | 'mailboxes' | 'domains' | 'aliases' | 'config' | 'test' | 'queue' | 'logs'
+type Section = 'overview' | 'inbox' | 'mailboxes' | 'domains' | 'aliases' | 'config' | 'test' | 'queue' | 'logs'
 
 const { apiFetch } = useApi()
 
+useHead({ title: 'Mail Server Configuration' })
+
 const sections: { key: Section; label: string; icon: any }[] = [
   { key: 'overview', label: 'Overview', icon: Gauge },
+  { key: 'inbox', label: 'Inbox', icon: MailOpen },
   { key: 'mailboxes', label: 'Inboxes & Mailboxes', icon: Inbox },
   { key: 'domains', label: 'Domains & DNS', icon: Server },
   { key: 'aliases', label: 'Aliases & Forwarding', icon: AtSign },
@@ -1151,10 +1378,31 @@ const busy = ref('')
 const copiedKey = ref('')
 
 const status = ref<any>(null)
+const mailOverview = ref<any>(null)
 const domains = ref<any[]>([])
 const mailboxes = ref<any[]>([])
 const aliases = ref<any[]>([])
 const serverConfig = ref<any>(null)
+
+const inboxMailboxId = ref<number | null>(null)
+const inboxFolders = ref<any[]>([])
+const selectedFolder = ref('INBOX')
+const inboxMessages = ref<any[]>([])
+const messageTotal = ref(0)
+const messagePage = ref(1)
+const messagePageSize = ref(25)
+const messageSearch = ref('')
+const selectedMessage = ref<any>(null)
+const inboxLoading = ref(false)
+const foldersLoading = ref(false)
+const messageLoading = ref(false)
+const messageBusy = ref('')
+const inboxError = ref('')
+
+let inboxFoldersRequest = 0
+let inboxMessagesRequest = 0
+let inboxMessageRequest = 0
+
 const queue = ref<any[]>([])
 const queueError = ref('')
 const queueLoading = ref(false)
@@ -1224,10 +1472,28 @@ const domainById = computed(() => {
 
 const mailHost = computed(() => status.value?.hostname || egress.value?.hostname || 'mail server')
 
+const selectedInboxMailbox = computed(() =>
+  mailboxes.value.find((mailbox) => mailbox.id === inboxMailboxId.value) || null,
+)
+
+const selectedFolderInfo = computed(() =>
+  inboxFolders.value.find((folder) => folder.name === selectedFolder.value) || null,
+)
+
+const inboxFolderUnread = computed(() =>
+  Number(inboxFolders.value.find((folder) => folder.name === 'INBOX')?.unread || 0),
+)
+
+const inboxPageCount = computed(() =>
+  Math.max(1, Math.ceil(messageTotal.value / Math.max(1, messagePageSize.value))),
+)
+
 const sectionTitle = computed(() => {
   switch (activeSection.value) {
     case 'overview':
       return 'Mail Server Dashboard & Services'
+    case 'inbox':
+      return 'Mailbox Inbox & Message Reader'
     case 'mailboxes':
       return 'Inboxes & Mailbox Accounts'
     case 'domains':
@@ -1251,6 +1517,8 @@ const sectionSubtitle = computed(() => {
   switch (activeSection.value) {
     case 'overview':
       return 'Live service health, quick metrics and stack readiness diagnostics.'
+    case 'inbox':
+      return 'Read Maildir messages, switch folders, mark mail as read, and manage Trash.'
     case 'mailboxes':
       return 'Create and manage email addresses, monitor disk quota usage, and obtain setup profiles.'
     case 'domains':
@@ -1290,7 +1558,7 @@ const filteredLogs = computed(() => {
 })
 
 const serviceCards = computed(() => {
-  const s = status.value?.services || {}
+  const s = { ...(mailOverview.value?.services || {}), ...(status.value?.services || {}) }
   return [
     { key: 'postfix', label: 'Postfix · SMTP', state: s.postfix || 'unknown' },
     { key: 'dovecot', label: 'Dovecot · IMAP/POP3', state: s.dovecot || 'unknown' },
@@ -1301,11 +1569,13 @@ const serviceCards = computed(() => {
 
 const statCards = computed(() => {
   const c = status.value?.counts || {}
+  const overview = mailOverview.value || {}
   return [
-    { label: 'Mail Domains', value: c.domains ?? domains.value.length, hint: 'Active mail domains' },
-    { label: 'Mailboxes', value: c.mailboxes ?? mailboxes.value.length, hint: 'Configured inboxes' },
+    { label: 'Mail Domains', value: c.domains ?? overview.domains_count ?? domains.value.length, hint: 'Active mail domains' },
+    { label: 'Mailboxes', value: c.mailboxes ?? overview.mailboxes_count ?? mailboxes.value.length, hint: 'Configured inboxes' },
     { label: 'Active Inboxes', value: c.active_mailboxes ?? mailboxes.value.filter((m) => m.is_active).length, hint: 'Login-enabled accounts' },
-    { label: 'Aliases', value: c.aliases ?? aliases.value.length, hint: 'Forwarding rules' },
+    { label: 'Aliases', value: c.aliases ?? overview.aliases_count ?? aliases.value.length, hint: 'Forwarding rules' },
+    { label: 'Queued Messages', value: overview.queued_messages ?? queue.value.length, hint: 'Postfix queue snapshot' },
   ]
 })
 
@@ -1379,14 +1649,16 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [st, ds, mb, al, cfg] = await Promise.all([
+    const [st, overview, ds, mb, al, cfg] = await Promise.all([
       apiFetch<any>('/mail/status'),
+      apiFetch<any>('/mail/overview').catch(() => null),
       apiFetch<any[]>('/mail/domains'),
       apiFetch<any[]>('/mail/mailboxes'),
       apiFetch<any[]>('/mail/aliases'),
       apiFetch<any>('/mail/config').catch(() => null),
     ])
     status.value = st
+    mailOverview.value = overview
     domains.value = ds
     mailboxes.value = mb
     aliases.value = al
@@ -1399,6 +1671,10 @@ async function load() {
     if (!newMbox.mail_domain_id && ds.length) newMbox.mail_domain_id = ds[0].id
     if (!newAlias.mail_domain_id && ds.length) newAlias.mail_domain_id = ds[0].id
     if (!testEmailForm.sender && mb.length) testEmailForm.sender = mb[0].email
+    if (!inboxMailboxId.value || !mb.some((mailbox) => mailbox.id === inboxMailboxId.value)) {
+      inboxMailboxId.value = mb[0]?.id ?? null
+    }
+    if (activeSection.value === 'inbox') await loadInboxWorkspace()
   } catch (e: any) {
     error.value = e?.message || 'Failed to load mail server data'
   } finally {
@@ -1424,6 +1700,7 @@ async function refreshAll() {
 
 function setSection(section: Section) {
   activeSection.value = section
+  if (section === 'inbox') loadInboxWorkspace()
   if (section === 'queue') loadQueue()
   if (section === 'logs') loadLogs()
   if (section === 'test' && !egress.value) runEgress()
@@ -1503,6 +1780,279 @@ function formatSize(bytes: any) {
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function folderLabel(folder: string) {
+  const labels: Record<string, string> = {
+    INBOX: 'Inbox',
+    SENT: 'Sent',
+    DRAFTS: 'Drafts',
+    TRASH: 'Trash',
+    JUNK: 'Junk',
+    ARCHIVE: 'Archive',
+  }
+  return labels[folder] || folder
+}
+
+function formatMessageDate(value: any) {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return String(value)
+  return parsed.toLocaleString()
+}
+
+async function loadInboxWorkspace() {
+  inboxError.value = ''
+  if (!mailboxes.value.length) {
+    inboxMailboxId.value = null
+    inboxFolders.value = []
+    inboxMessages.value = []
+    selectedMessage.value = null
+    return
+  }
+
+  if (!inboxMailboxId.value || !mailboxes.value.some((mailbox) => mailbox.id === inboxMailboxId.value)) {
+    inboxMailboxId.value = mailboxes.value[0]?.id ?? null
+  }
+
+  const foldersLoaded = await loadInboxFolders()
+  if (foldersLoaded) await loadInboxMessages()
+}
+
+async function loadInboxFolders() {
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId) {
+    inboxFolders.value = []
+    return false
+  }
+
+  const requestId = ++inboxFoldersRequest
+  foldersLoading.value = true
+  try {
+    const folders = await apiFetch<any[]>(`/mail/mailboxes/${mailboxId}/folders`)
+    if (requestId !== inboxFoldersRequest || inboxMailboxId.value !== mailboxId) return false
+    inboxFolders.value = Array.isArray(folders) ? folders : []
+    if (!inboxFolders.value.some((folder) => folder.name === selectedFolder.value)) {
+      selectedFolder.value = 'INBOX'
+    }
+    return true
+  } catch (e: any) {
+    if (requestId === inboxFoldersRequest) inboxError.value = e?.message || 'Failed to load mailbox folders'
+    return false
+  } finally {
+    if (requestId === inboxFoldersRequest) foldersLoading.value = false
+  }
+}
+
+async function loadInboxMessages() {
+  inboxError.value = ''
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId) {
+    inboxMessages.value = []
+    messageTotal.value = 0
+    return
+  }
+
+  const requestId = ++inboxMessagesRequest
+  const params = new URLSearchParams({
+    folder: selectedFolder.value,
+    page: String(messagePage.value),
+    page_size: String(messagePageSize.value),
+  })
+  const query = messageSearch.value.trim()
+  if (query) params.set('search', query)
+
+  inboxLoading.value = true
+  try {
+    const response = await apiFetch<any>(`/mail/mailboxes/${mailboxId}/messages?${params.toString()}`)
+    if (requestId !== inboxMessagesRequest || inboxMailboxId.value !== mailboxId) return
+
+    const total = Number(response.total || 0)
+    const lastPage = Math.max(1, Math.ceil(total / Math.max(1, messagePageSize.value)))
+    if (messagePage.value > lastPage) {
+      messagePage.value = lastPage
+      await loadInboxMessages()
+      return
+    }
+
+    inboxMessages.value = Array.isArray(response.items) ? response.items : []
+    messageTotal.value = total
+    messagePage.value = Number(response.page || messagePage.value)
+  } catch (e: any) {
+    if (requestId === inboxMessagesRequest) {
+      inboxMessages.value = []
+      messageTotal.value = 0
+      inboxError.value = e?.message || 'Failed to load messages'
+    }
+  } finally {
+    if (requestId === inboxMessagesRequest) inboxLoading.value = false
+  }
+}
+
+async function selectInboxMailbox(mailboxId: number) {
+  if (inboxMailboxId.value === mailboxId) {
+    await refreshInbox()
+    return
+  }
+  inboxMailboxId.value = mailboxId
+  selectedFolder.value = 'INBOX'
+  messagePage.value = 1
+  messageSearch.value = ''
+  selectedMessage.value = null
+  inboxFolders.value = []
+  inboxMessages.value = []
+  messageTotal.value = 0
+  await loadInboxWorkspace()
+}
+
+async function selectInboxFolder(folder: string) {
+  if (selectedFolder.value === folder) return
+  selectedFolder.value = folder
+  messagePage.value = 1
+  selectedMessage.value = null
+  await loadInboxMessages()
+}
+
+async function submitMessageSearch() {
+  messagePage.value = 1
+  selectedMessage.value = null
+  await loadInboxMessages()
+}
+
+async function changeMessagePageSize() {
+  messagePage.value = 1
+  selectedMessage.value = null
+  await loadInboxMessages()
+}
+
+async function goToInboxPage(page: number) {
+  const target = Math.min(Math.max(1, page), inboxPageCount.value)
+  if (target === messagePage.value) return
+  messagePage.value = target
+  selectedMessage.value = null
+  await loadInboxMessages()
+}
+
+async function refreshInbox() {
+  await loadInboxWorkspace()
+}
+
+async function openInboxMessage(messageId: string) {
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId) return
+
+  const requestId = ++inboxMessageRequest
+  const folder = selectedFolder.value
+  messageLoading.value = true
+  messageBusy.value = 'message-open'
+  try {
+    const message = await apiFetch<any>(
+      `/mail/mailboxes/${mailboxId}/messages/${encodeURIComponent(messageId)}?folder=${encodeURIComponent(folder)}`,
+    )
+    if (requestId !== inboxMessageRequest || inboxMailboxId.value !== mailboxId) return
+    if (!message.is_read) await markInboxMessageRead(message, false)
+    if (requestId !== inboxMessageRequest) return
+    selectedMessage.value = message
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    if (requestId === inboxMessageRequest) {
+      messageLoading.value = false
+      messageBusy.value = ''
+    }
+  }
+}
+
+async function markInboxMessageRead(message: any, announce = true) {
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId || !message || message.is_read) return false
+
+  const oldId = String(message.id)
+  const folder = message.folder || selectedFolder.value
+  messageBusy.value = 'message-read'
+  try {
+    const result = await apiFetch<any>(
+      `/mail/mailboxes/${mailboxId}/messages/${encodeURIComponent(oldId)}/read?folder=${encodeURIComponent(folder)}`,
+      { method: 'POST' },
+    )
+    message.id = result.new_id || oldId
+    message.is_read = true
+
+    const listItem = inboxMessages.value.find((item) => String(item.id) === oldId)
+    if (listItem) {
+      listItem.id = message.id
+      listItem.is_read = true
+    }
+    if (selectedMessage.value && String(selectedMessage.value.id) === oldId) {
+      selectedMessage.value.id = message.id
+      selectedMessage.value.is_read = true
+    }
+    if (announce) notify('Message marked as read')
+    await Promise.all([loadInboxFolders(), loadInboxMessages()])
+    return true
+  } catch (e: any) {
+    fail(e)
+    return false
+  } finally {
+    if (messageBusy.value === 'message-read') messageBusy.value = ''
+  }
+}
+
+async function deleteInboxMessage(message: any) {
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId || !message) return
+  const folder = message.folder || selectedFolder.value
+  if (folder === 'TRASH') {
+    error.value = 'Messages already in Trash must be restored before they can be moved again.'
+    return
+  }
+  if (!window.confirm(`Move “${message.subject || 'this message'}” to Trash?`)) return
+
+  messageBusy.value = 'message-delete'
+  try {
+    const result = await apiFetch<any>(
+      `/mail/mailboxes/${mailboxId}/messages/${encodeURIComponent(message.id)}?folder=${encodeURIComponent(folder)}`,
+      { method: 'DELETE' },
+    )
+    inboxMessages.value = inboxMessages.value.filter((item) => String(item.id) !== String(message.id))
+    if (selectedMessage.value && String(selectedMessage.value.id) === String(message.id)) {
+      selectedMessage.value = null
+    }
+    await Promise.all([loadInboxFolders(), loadInboxMessages()])
+    notify(result.new_id ? 'Message moved to Trash' : 'Message deleted')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    if (messageBusy.value === 'message-delete') messageBusy.value = ''
+  }
+}
+
+async function restoreInboxMessage(message: any) {
+  const mailboxId = inboxMailboxId.value
+  if (!mailboxId || !message) return
+  const folder = message.folder || selectedFolder.value
+  if (folder !== 'TRASH') {
+    error.value = 'Only messages in Trash can be restored.'
+    return
+  }
+
+  messageBusy.value = 'message-restore'
+  try {
+    await apiFetch<any>(
+      `/mail/mailboxes/${mailboxId}/messages/${encodeURIComponent(message.id)}/restore?folder=TRASH`,
+      { method: 'POST' },
+    )
+    inboxMessages.value = inboxMessages.value.filter((item) => String(item.id) !== String(message.id))
+    if (selectedMessage.value && String(selectedMessage.value.id) === String(message.id)) {
+      selectedMessage.value = null
+    }
+    await Promise.all([loadInboxFolders(), loadInboxMessages()])
+    notify('Message restored to the Inbox')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    if (messageBusy.value === 'message-restore') messageBusy.value = ''
+  }
 }
 
 function recipientsOf(item: any) {

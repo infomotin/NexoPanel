@@ -102,8 +102,20 @@ if ! id -u nexopanel >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin nexopanel
 fi
 
-mkdir -p "$NEXOPANEL_HOME" "$NEXOPANEL_DATA" "$NEXOPANEL_ETC" "$NEXOPANEL_RUN" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" /var/www/acme-challenge/.well-known/acme-challenge
+# Dedicated unprivileged identity for virtual mailbox storage. Postfix and
+# Dovecot use this account to read/write Maildir trees without granting the
+# panel or mail daemons access to unrelated host files.
+if ! getent group vmail >/dev/null 2>&1; then
+  groupadd --system vmail
+fi
+if ! id -u vmail >/dev/null 2>&1; then
+  useradd --system --gid vmail --home-dir /var/mail/vhosts --no-create-home --shell /usr/sbin/nologin vmail
+fi
+
+mkdir -p "$NEXOPANEL_HOME" "$NEXOPANEL_DATA" "$NEXOPANEL_ETC" "$NEXOPANEL_RUN" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" /var/www/acme-challenge/.well-known/acme-challenge /var/mail/vhosts
 chown -R nexopanel:nexopanel "$NEXOPANEL_DATA" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" "$NEXOPANEL_RUN"
+chown vmail:vmail /var/mail/vhosts
+chmod 0750 /var/mail/vhosts
 chown root:nexopanel "$NEXOPANEL_ETC"
 chmod 750 "$NEXOPANEL_ETC"
 
