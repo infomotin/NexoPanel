@@ -17,7 +17,7 @@ from app.services.ai_agent import (
     mask_secret,
     provider_models,
 )
-from app.services import ai_local
+from app.services import ai_local, ai_models, ai_opencode
 
 
 # --------------------------------------------------------------------------
@@ -383,6 +383,292 @@ def test_daemon_allows_controlling_the_local_engine_unit():
     assert _validate_systemctl(["frobnicate", "nexopanel-llm.service"]) is not None
     # Not a valid unit name.
     assert _validate_systemctl(["restart", "nexopanel-llm.service; rm -rf /"]) is not None
+
+
+# --------------------------------------------------------------------------
+# Local models and the Hugging Face catalogue
+# --------------------------------------------------------------------------
+def test_model_alias_is_safe_for_llama_cpp():
+    assert ai_models.model_alias_for("qwen2.5-1.5b-instruct-q4_k_m.gguf") == (
+        "qwen2.5-1.5b-instruct-q4_k_m"
+    )
+    assert ai_models.model_alias_for("weird name!!.gguf") == "weird-name"
+    assert len(ai_models.model_alias_for("x" * 200 + ".gguf")) <= 64
+
+
+def test_find_local_model_only_accepts_models_of_the_model_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+
+    assert ai_models.find_local_model("model.gguf") == tmp_path / "model.gguf"
+    # A path that tries to escape the model directory is refused.
+    assert ai_models.find_local_model("../model.gguf") is None
+    assert ai_models.find_local_model("/etc/passwd") is None
+    assert ai_models.find_local_model("model.txt") is None
+    assert ai_models.find_local_model("") is None
+
+
+def test_delete_model_refuses_the_running_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    (tmp_path / "active.gguf").write_bytes(b"GGUF")
+    (tmp_path / "other.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: str(tmp_path / "active.gguf"))
+
+    with pytest.raises(ai_models.ModelError):
+        ai_models.delete_model("active.gguf")
+
+    ai_models.delete_model("other.gguf")
+    assert not (tmp_path / "other.gguf").exists()
+
+
+def test_list_local_models_marks_the_active_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    (tmp_path / "a.gguf").write_bytes(b"x" * 10)
+    (tmp_path / "b.gguf").write_bytes(b"x" * 20)
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: str(tmp_path / "b.gguf"))
+
+    models = ai_models.list_local_models()
+    assert [m["name"] for m in models] == ["a.gguf", "b.gguf"]
+    assert models[0]["active"] is False
+    assert models[1]["active"] is True
+    assert models[1]["size"] == 20
+    assert models[1]["size_human"].endswith("B")
+
+
+def test_download_validation_rejects_unsafe_names():
+    with pytest.raises(ai_models.ModelError):
+        ai_models.start_download("not-a-repo", "model.gguf")
+    with pytest.raises(ai_models.ModelError):
+        ai_models.start_download("owner/repo", "../../etc/passwd")
+    with pytest.raises(ai_models.ModelError):
+        ai_models.start_download("owner/repo", "model.safetensors")
+
+
+def test_huggingface_url_is_built_from_the_repository():
+    url = ai_models.download_url("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "model.gguf")
+    assert url == (
+        "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/model.gguf"
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_endpoints_require_authentication(client: AsyncClient):
+    assert (await client.get("/api/v1/ai/models/local")).status_code == 401
+    assert (await client.get("/api/v1/ai/models/huggingface?query=x")).status_code == 401
+    assert (await client.get("/api/v1/ai/models/downloads")).status_code == 401
+    assert (await client.post("/api/v1/ai/models/download", json={})).status_code == 401
+    assert (await client.post("/api/v1/ai/models/local/activate", json={})).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_local_models_endpoint_lists_the_installed_models(
+    client: AsyncClient, admin_headers, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    (tmp_path / "model.gguf").write_bytes(b"x" * 5)
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: str(tmp_path / "model.gguf"))
+
+    resp = await client.get("/api/v1/ai/models/local", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["models"]) == 1
+    assert body["models"][0]["name"] == "model.gguf"
+    assert body["models"][0]["active"] is True
+    assert body["active"]["name"] == "model.gguf"
+
+
+@pytest.mark.asyncio
+async def test_download_endpoint_starts_a_job(client: AsyncClient, admin_headers, tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+
+    resp = await client.post(
+        "/api/v1/ai/models/download",
+        headers=admin_headers,
+        json={"repo": "owner/repo", "filename": "model.gguf"},
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["id"]
+
+    progress = await client.get(f"/api/v1/ai/models/downloads/{job_id}", headers=admin_headers)
+    assert progress.status_code == 200
+    assert progress.json()["repo"] == "owner/repo"
+
+    unknown = await client.get("/api/v1/ai/models/downloads/dl-nope", headers=admin_headers)
+    assert unknown.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_activate_model_rejects_unknown_models(client: AsyncClient, admin_headers, tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    resp = await client.post(
+        "/api/v1/ai/models/local/activate",
+        headers=admin_headers,
+        json={"name": "missing.gguf"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_delete_model_endpoint(client: AsyncClient, admin_headers, tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    (tmp_path / "old.gguf").write_bytes(b"x")
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: str(tmp_path / "other.gguf"))
+
+    resp = await client.delete("/api/v1/ai/models/local/old.gguf", headers=admin_headers)
+    assert resp.status_code == 200
+    assert not (tmp_path / "old.gguf").exists()
+
+
+# --------------------------------------------------------------------------
+# The OpenCode agent
+# --------------------------------------------------------------------------
+def test_agent_config_registers_the_local_model_without_a_secret():
+    config = ai_opencode.build_agent_config(
+        model_id="nexopanel-local",
+        model_name="Qwen",
+        base_url="http://127.0.0.1:8091",
+        context_size=16384,
+        output_tokens=4096,
+    )
+    provider = config["providers"][ai_opencode.LOCAL_PROVIDER_ID]
+    assert provider["settings"]["baseURL"] == "http://127.0.0.1:8091/v1"
+    # The secret is referenced through the environment, never written down.
+    assert provider["settings"]["apiKey"] == "{env:LLM_API_KEY}"
+    assert provider["models"]["nexopanel-local"]["capabilities"]["tools"] is True
+    assert provider["models"]["nexopanel-local"]["limit"]["context"] == 16384
+    assert config["model"] == "nexopanel-local/nexopanel-local"
+    # The dangerous shell commands stay blocked.
+    rules = {(rule["action"], rule["resource"]): rule["effect"] for rule in config["permissions"]}
+    assert rules[("shell", "rm -rf /*")] == "deny"
+    assert rules[("read", "*.env")] == "deny"
+
+
+def test_agent_env_parsing(tmp_path, monkeypatch):
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# comment",
+                "OPENCODE_SERVER_PASSWORD=secret",
+                "OPENCODE_HOST=127.0.0.1",
+                "OPENCODE_PORT=4097",
+                "broken line",
+            ]
+        )
+    )
+    monkeypatch.setattr(ai_opencode, "AGENT_ENV_FILE", env_file)
+
+    values = ai_opencode.read_agent_env()
+    assert values["OPENCODE_SERVER_PASSWORD"] == "secret"
+    assert "broken line" not in values
+    assert ai_opencode.agent_base_url() == "http://127.0.0.1:4097"
+    assert ai_opencode.agent_password() == "secret"
+
+
+def test_agent_headers_use_basic_auth(monkeypatch):
+    monkeypatch.setattr(ai_opencode, "agent_password", lambda: "secret")
+    headers = ai_opencode.agent_headers()
+    assert headers["authorization"].startswith("Basic ")
+
+
+def test_agent_summary_extracts_the_answer_and_the_tools():
+    messages = [
+        {
+            "type": "assistant",
+            "finish": "tool-calls",
+            "content": [
+                {
+                    "type": "tool",
+                    "name": "write",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/tmp/x.py"},
+                        "content": [{"type": "text", "text": "written"}],
+                    },
+                }
+            ],
+            "tokens": {"input": 10, "output": 5},
+        },
+        {
+            "type": "assistant",
+            "finish": "stop",
+            "content": [{"type": "text", "text": "The file is ready."}],
+            "tokens": {"input": 20, "output": 7},
+        },
+        {"type": "idle", "outcome": "succeeded"},
+    ]
+    summary = ai_opencode.summarise_turn(messages)
+    assert summary["content"] == "The file is ready."
+    assert summary["tools"][0]["tool"] == "write"
+    assert summary["tools"][0]["arguments"]["filePath"] == "/tmp/x.py"
+    assert summary["tools"][0]["result"] == "written"
+    assert summary["input_tokens"] == 30
+    assert summary["output_tokens"] == 12
+    assert summary["error"] == ""
+
+
+def test_agent_summary_reports_a_failed_run():
+    messages = [
+        {
+            "type": "idle",
+            "outcome": "failed",
+            "error": {"message": "the model returned nothing"},
+        }
+    ]
+    summary = ai_opencode.summarise_turn(messages)
+    assert "the model returned nothing" in summary["error"]
+
+
+@pytest.mark.asyncio
+async def test_agent_endpoint_reports_a_missing_agent(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/agent", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["installed"] is False
+    assert body["running"] is False
+    assert body["service_unit"] == "nexopanel-opencode.service"
+
+
+@pytest.mark.asyncio
+async def test_agent_endpoints_require_authentication(client: AsyncClient):
+    assert (await client.get("/api/v1/ai/agent")).status_code == 401
+    assert (await client.post("/api/v1/ai/agent/self-test")).status_code == 401
+    assert (await client.post("/api/v1/ai/agent/control")).status_code == 401
+    assert (await client.put("/api/v1/ai/agent", json={})).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_can_be_changed(client: AsyncClient, admin_headers):
+    resp = await client.put(
+        "/api/v1/ai/agent",
+        headers=admin_headers,
+        json={"working_dir": "/var/www", "agent": "plan", "timeout": 300},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["working_dir"] == "/var/www"
+    assert body["agent"] == "plan"
+    assert body["timeout"] == 300
+
+    bad = await client.put(
+        "/api/v1/ai/agent", headers=admin_headers, json={"working_dir": "relative/path"}
+    )
+    assert bad.status_code == 400
+
+    unknown = await client.put("/api/v1/ai/agent", headers=admin_headers, json={"agent": "nope"})
+    assert unknown.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_agentic_mode_is_part_of_the_settings(client: AsyncClient, admin_headers):
+    updated = await client.put(
+        "/api/v1/ai/settings", headers=admin_headers, json={"agentic_mode": True}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["agentic_mode"] is True
+
+    fetched = await client.get("/api/v1/ai/settings", headers=admin_headers)
+    assert fetched.json()["agentic_mode"] is True
 
 
 # --------------------------------------------------------------------------

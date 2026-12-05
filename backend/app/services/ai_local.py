@@ -28,6 +28,9 @@ LOCAL_PROVIDER_KIND = "local"
 # Where the systemd unit reads its configuration from.
 LLM_ENV_FILE = Path("/etc/nexopanel/llm.env")
 
+# Where the GGUF models are stored.
+LLM_MODELS_DIR = "/var/lib/nexopanel/llm/models"
+
 # The systemd unit that runs the engine.
 LLM_SERVICE_UNIT = "nexopanel-llm.service"
 

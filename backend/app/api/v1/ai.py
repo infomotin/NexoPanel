@@ -27,7 +27,7 @@ from app.core.rbac import require_permission
 from app.core.security import secret_manager
 from app.db.models import AIMessage, AIConversation, AIProvider, AISkill, User
 from app.db.session import get_db
-from app.services import ai_agent, ai_chatops, ai_local, ai_skills
+from app.services import ai_agent, ai_chatops, ai_local, ai_models, ai_opencode, ai_skills
 from app.services.executor import get_node_executor
 
 router = APIRouter(prefix="/ai", tags=["AI Assistant"])
@@ -62,7 +62,7 @@ class ProviderCreate(BaseModel):
     """Create a provider together with its API key."""
 
     name: str = Field(min_length=1, max_length=128)
-    kind: Literal["anthropic", "openai", "ollama", "custom", "local"] = "anthropic"
+    kind: Literal["anthropic", "openai", "ollama", "custom", "local", "opencode"] = "anthropic"
     api_key: str = Field(default="", max_length=4096)
     base_url: str = Field(default="", max_length=512)
     default_model: str = Field(default="", max_length=128)
@@ -76,7 +76,7 @@ class ProviderUpdate(BaseModel):
     """Update a provider. The API key is only changed when it is supplied."""
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    kind: Literal["anthropic", "openai", "ollama", "custom", "local"] | None = None
+    kind: Literal["anthropic", "openai", "ollama", "custom", "local", "opencode"] | None = None
     api_key: str | None = Field(default=None, max_length=4096)
     base_url: str | None = Field(default=None, max_length=512)
     default_model: str | None = Field(default=None, max_length=128)
@@ -120,10 +120,37 @@ class SettingsUpdate(BaseModel):
     chatops_enabled: bool | None = None
     destructive_allowed: bool | None = None
     lightweight_mode: bool | None = None
+    agentic_mode: bool | None = None
+    agent_working_dir: str | None = Field(default=None, max_length=512)
+    agent_model: str | None = Field(default=None, max_length=128)
+    agent_name: str | None = Field(default=None, max_length=64)
+    agent_timeout: int | None = Field(default=None, ge=60, le=3600)
     quota_input_tokens: int | None = Field(default=None, ge=0)
     quota_output_tokens: int | None = Field(default=None, ge=0)
     quota_requests: int | None = Field(default=None, ge=0)
     quota_window_days: int | None = Field(default=None, ge=1, le=365)
+
+
+class ModelDownloadRequest(BaseModel):
+    """Download a model from Hugging Face."""
+
+    repo: str = Field(min_length=3, max_length=256)
+    filename: str = Field(min_length=3, max_length=256)
+
+
+class ModelActivateRequest(BaseModel):
+    """Switch the engine over to another installed model."""
+
+    name: str = Field(min_length=1, max_length=256)
+
+
+class AgentUpdate(BaseModel):
+    """The configuration of the OpenCode agent."""
+
+    working_dir: str | None = Field(default=None, max_length=512)
+    model: str | None = Field(default=None, max_length=128)
+    agent: str | None = Field(default=None, max_length=64)
+    timeout: int | None = Field(default=None, ge=60, le=3600)
 
 
 # --------------------------------------------------------------------------
@@ -568,9 +595,17 @@ async def chat(
     """
     settings_row = await ai_agent.get_settings_row(db)
     lightweight = bool(settings_row.lightweight_mode)
+    agentic = bool(settings_row.agentic_mode) and ai_opencode.agent_available()
 
     provider: AIProvider | None = None
-    if lightweight and ai_local.engine_available():
+    if agentic:
+        # Full agentic mode: the OpenCode CLI agent answers.
+        provider = await ai_opencode.find_provider(db)
+        if provider is None:
+            provider = await ai_opencode.ensure_provider(db)
+            if provider is not None:
+                await db.commit()
+    elif lightweight and ai_local.engine_available():
         # Lightweight AI mode: always answer from the local engine.
         provider = await ai_local.find_local_provider(db)
         if provider is None:
@@ -602,7 +637,13 @@ async def chat(
         )
 
     is_local = (provider.kind or "").lower() == ai_local.LOCAL_PROVIDER_KIND
-    if not is_local and (provider.kind or "").lower() != "ollama" and not ai_agent.decrypt_provider_key(provider):
+    is_agent = (provider.kind or "").lower() == ai_opencode.OPENCODE_PROVIDER_KIND
+    if (
+        not is_local
+        and not is_agent
+        and (provider.kind or "").lower() != "ollama"
+        and not ai_agent.decrypt_provider_key(provider)
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"Provider '{provider.name}' has no API key configured. "
@@ -610,6 +651,13 @@ async def chat(
         )
 
     model = (body.model or provider.default_model or settings_row.default_model or "").strip()
+    if is_agent:
+        # The agent runs the model the panel configured for it.
+        model = (
+            (settings_row.agent_model or "").strip()
+            or ai_opencode.configured_model()
+            or ai_local.engine_alias()
+        )
     if not model:
         models = ai_agent.provider_models(provider)
         model = models[0] if models else ""
@@ -677,6 +725,8 @@ async def chat(
             matched_skills=matched,
             chat_type=body.chat_type or "general",
             executor=get_node_executor(),
+            agent_session_id=conversation.agent_session_id or None,
+            conversation_title=conversation.title,
         )
     except ai_agent.ProviderError as exc:
         await db.rollback()
@@ -684,6 +734,11 @@ async def chat(
     except Exception as exc:  # noqa: BLE001 - surface a readable error to the UI
         await db.rollback()
         raise HTTPException(status_code=502, detail=f"The AI provider call failed: {exc}") from exc
+
+    # Remember the agent session so the next turn continues in the same
+    # context.
+    if result.get("session_id"):
+        conversation.agent_session_id = str(result["session_id"])
 
     assistant_msg = AIMessage(
         conversation_id=conversation.id,
@@ -1012,6 +1067,325 @@ async def control_local_engine(
 
 
 # --------------------------------------------------------------------------
+# Local models and the Hugging Face catalogue
+# --------------------------------------------------------------------------
+@router.get("/models/local")
+async def list_local_models(
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """The GGUF models that are installed on this host."""
+    models = ai_models.list_local_models()
+    return {
+        "models": models,
+        "active": next((m for m in models if m["active"]), None),
+        "directory": ai_models.MODELS_DIR,
+        "engine": {
+            "alias": ai_local.engine_alias(),
+            "base_url": ai_local.engine_base_url(),
+            "context_size": ai_local.engine_context_size(),
+            "threads": ai_local.engine_threads(),
+        },
+    }
+
+
+@router.get("/models/huggingface")
+async def search_huggingface(
+    query: str = Query(default="", max_length=256),
+    limit: int = Query(default=20, ge=1, le=50),
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """Search the Hugging Face catalogue for GGUF models."""
+    try:
+        results = await ai_models.search_huggingface(query, limit)
+    except ai_models.ModelError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"query": query, "results": results}
+
+
+@router.get("/models/huggingface/files")
+async def list_huggingface_files(
+    repo: str = Query(default="", max_length=256),
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """The GGUF files of a Hugging Face repository."""
+    try:
+        files = await ai_models.list_huggingface_files(repo)
+    except ai_models.ModelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"repo": repo, "files": files}
+
+
+@router.post("/models/download")
+async def download_model(
+    body: ModelDownloadRequest,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Start the download of a model from Hugging Face."""
+    try:
+        job = ai_models.start_download(body.repo, body.filename)
+    except ai_models.ModelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.model.download",
+        target_resource=f"{body.repo}/{body.filename}",
+        after_state={"job_id": job["id"]},
+        status="success",
+    )
+    await db.commit()
+    return ai_models.get_job(job["id"]) or {}
+
+
+@router.get("/models/downloads")
+async def list_downloads(
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """The model downloads of this panel process."""
+    return {"jobs": ai_models.list_jobs()}
+
+
+@router.get("/models/downloads/{job_id}")
+async def get_download(
+    job_id: str,
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """The progress of one model download."""
+    job = ai_models.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown download")
+    return job
+
+
+@router.post("/models/local/activate")
+async def activate_local_model(
+    body: ModelActivateRequest,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Switch the engine over to another installed model."""
+    executor = get_node_executor()
+    try:
+        result = await ai_models.activate_model(body.name, executor)
+    except ai_models.ModelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # The OpenCode agent keeps its own provider configuration.
+    ai_models.sync_agent_config()
+    await executor.run_command(
+        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=60
+    )
+
+    # Keep the provider row in sync with the model that now runs.
+    alias = str(result.get("alias") or "")
+    if alias:
+        local_provider = await ai_local.find_local_provider(db)
+        if local_provider is not None:
+            local_provider.default_model = alias
+            local_provider.models = [alias]
+            local_provider.base_url = ai_local.engine_base_url()
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.model.activate",
+        target_resource=body.name,
+        after_state=result,
+        status="success",
+    )
+    await db.commit()
+    return result
+
+
+@router.delete("/models/local/{name}")
+async def delete_local_model(
+    name: str,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Delete a model that is no longer needed."""
+    try:
+        ai_models.delete_model(name)
+    except ai_models.ModelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.model.delete",
+        target_resource=name,
+        after_state={"deleted": True},
+        status="success",
+    )
+    await db.commit()
+    return {"deleted": True, "name": name}
+
+
+# --------------------------------------------------------------------------
+# The OpenCode agent
+# --------------------------------------------------------------------------
+@router.get("/agent")
+async def get_agent(
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The state of the OpenCode CLI agent."""
+    status = await ai_opencode.status()
+    settings_row = await ai_agent.get_settings_row(db)
+    provider = await ai_opencode.find_provider(db)
+    return {
+        **status,
+        "agentic_mode": bool(settings_row.agentic_mode),
+        "working_dir": settings_row.agent_working_dir or ai_opencode.DEFAULT_WORKING_DIR,
+        "agent": settings_row.agent_name or "build",
+        "timeout": settings_row.agent_timeout or 900,
+        "provider": _provider_payload(provider) if provider else None,
+    }
+
+
+@router.put("/agent")
+async def update_agent(
+    body: AgentUpdate,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Change the working directory, the model or the agent of the OpenCode agent."""
+    settings_row = await ai_agent.get_settings_row(db)
+    before = {
+        "working_dir": settings_row.agent_working_dir,
+        "agent": settings_row.agent_name,
+        "timeout": settings_row.agent_timeout,
+    }
+
+    if body.working_dir is not None:
+        directory = body.working_dir.strip()
+        if directory and not directory.startswith("/"):
+            raise HTTPException(status_code=400, detail="The working directory must be absolute.")
+        settings_row.agent_working_dir = directory or ai_opencode.DEFAULT_WORKING_DIR
+    if body.agent is not None:
+        agent = body.agent.strip()
+        if agent and agent not in {"build", "plan", "general", "explore"}:
+            raise HTTPException(status_code=400, detail="Unknown agent.")
+        settings_row.agent_name = agent or "build"
+    if body.timeout is not None:
+        settings_row.agent_timeout = body.timeout
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.agent.update",
+        target_resource=ai_opencode.AGENT_SERVICE_UNIT,
+        before_state=before,
+        after_state={
+            "working_dir": settings_row.agent_working_dir,
+            "agent": settings_row.agent_name,
+            "timeout": settings_row.agent_timeout,
+        },
+        status="success",
+    )
+    await db.commit()
+    return await get_agent(_=actor, db=db)
+
+
+@router.post("/agent/control")
+async def control_agent(
+    request: Request,
+    action: str = Query(default="status", pattern=r"^(status|start|stop|restart|is-active)$"),
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Start, stop or restart the OpenCode agent."""
+    executor = get_node_executor()
+    result = await executor.run_command(
+        ["/bin/systemctl", action, ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    )
+    status = await ai_opencode.status()
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action=f"ai.agent.{action}",
+        target_resource=ai_opencode.AGENT_SERVICE_UNIT,
+        after_state={
+            "ok": result.ok,
+            "running": status["running"],
+            "stdout": (result.stdout or "").strip()[:200],
+            "stderr": (result.stderr or "").strip()[:200],
+        },
+        status="success" if result.ok else "failed",
+    )
+    await db.commit()
+
+    return {
+        "action": action,
+        "ok": result.ok,
+        "stdout": (result.stdout or "").strip(),
+        "stderr": (result.stderr or "").strip(),
+        "agent": status,
+    }
+
+
+@router.post("/agent/self-test")
+async def agent_self_test(
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """Run a tiny agentic task to verify that the agent works end to end."""
+    import time as _time
+
+    status = await ai_opencode.status()
+    if not status["running"]:
+        return {
+            "ok": False,
+            "detail": status["detail"] or "The OpenCode agent is not running.",
+            "agent": status,
+        }
+
+    started = _time.monotonic()
+    try:
+        result = await ai_opencode.run_agent(
+            session_id=None,
+            title="NexoPanel self-test",
+            message=(
+                "Answer with the single word: ready. Do not use any tool."
+            ),
+            model=ai_opencode.configured_model() or "nexopanel-local",
+            working_dir=status.get("working_dir") or ai_opencode.DEFAULT_WORKING_DIR,
+            agent="build",
+            timeout=180,
+        )
+    except ai_opencode.AgentError as exc:
+        return {"ok": False, "detail": str(exc), "agent": status}
+
+    elapsed = round(_time.monotonic() - started, 3)
+    answer = (result.get("content") or "").strip()
+    return {
+        "ok": bool(answer),
+        "detail": answer[:200] or "The agent answered with an empty message.",
+        "elapsed_seconds": elapsed,
+        "input_tokens": result.get("input_tokens"),
+        "output_tokens": result.get("output_tokens"),
+        "tools": result.get("tools") or [],
+        "agent": status,
+    }
+
+
+# --------------------------------------------------------------------------
 # Models
 # --------------------------------------------------------------------------
 @router.get("/models")
@@ -1116,6 +1490,11 @@ async def get_ai_settings(
         "chatops_enabled": settings_row.chatops_enabled,
         "destructive_allowed": settings_row.destructive_allowed,
         "lightweight_mode": settings_row.lightweight_mode,
+        "agentic_mode": settings_row.agentic_mode,
+        "agent_working_dir": settings_row.agent_working_dir,
+        "agent_model": settings_row.agent_model,
+        "agent_name": settings_row.agent_name,
+        "agent_timeout": settings_row.agent_timeout,
         "quota_input_tokens": settings_row.quota_input_tokens,
         "quota_output_tokens": settings_row.quota_output_tokens,
         "quota_requests": settings_row.quota_requests,
@@ -1141,6 +1520,7 @@ async def update_ai_settings(
         "chatops_enabled": settings_row.chatops_enabled,
         "destructive_allowed": settings_row.destructive_allowed,
         "lightweight_mode": settings_row.lightweight_mode,
+        "agentic_mode": settings_row.agentic_mode,
     }
 
     if body.system_prompt is not None:
@@ -1166,6 +1546,16 @@ async def update_ai_settings(
         settings_row.destructive_allowed = body.destructive_allowed
     if body.lightweight_mode is not None:
         settings_row.lightweight_mode = body.lightweight_mode
+    if body.agentic_mode is not None:
+        settings_row.agentic_mode = body.agentic_mode
+    if body.agent_working_dir is not None:
+        settings_row.agent_working_dir = body.agent_working_dir.strip()
+    if body.agent_model is not None:
+        settings_row.agent_model = body.agent_model.strip()
+    if body.agent_name is not None:
+        settings_row.agent_name = body.agent_name.strip() or "build"
+    if body.agent_timeout is not None:
+        settings_row.agent_timeout = body.agent_timeout
     if body.quota_input_tokens is not None:
         settings_row.quota_input_tokens = body.quota_input_tokens
     if body.quota_output_tokens is not None:
@@ -1189,6 +1579,7 @@ async def update_ai_settings(
             "chatops_enabled": settings_row.chatops_enabled,
             "destructive_allowed": settings_row.destructive_allowed,
             "lightweight_mode": settings_row.lightweight_mode,
+            "agentic_mode": settings_row.agentic_mode,
         },
     )
     await db.commit()

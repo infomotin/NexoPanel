@@ -182,6 +182,14 @@ CP_ALLOWED_PREFIXES: tuple[str, ...] = (
     "/var/backups/nexopanel/",
 )
 
+# The local LLM engine. The panel may switch the active model, but it may not
+# write arbitrary content into the engine configuration: only the model path
+# and its alias may change, and the model must be a real file inside the
+# engine's model directory.
+LLM_ENV_FILE = "/etc/nexopanel/llm.env"
+LLM_MODELS_DIR = "/var/lib/nexopanel/llm/models/"
+LLM_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}(\.service)?$")
 PACKAGE_NAME_RE = re.compile(r"^[a-z0-9*][a-z0-9+.:=~*-]{0,127}$")
 DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
@@ -1533,6 +1541,64 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 os.close(fd)
         except OSError as exc:
             return {"returncode": 1, "stdout": "", "stderr": f"Write failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "set_llm_model":
+        model_path = str(payload.get("model_path", ""))
+        alias = str(payload.get("alias", ""))
+        if not model_path.startswith(LLM_MODELS_DIR):
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Model path not permitted: {model_path}",
+            }
+        if ".." in Path(model_path).parts:
+            return {"returncode": 1, "stdout": "", "stderr": "Model path not permitted"}
+        if not model_path.endswith(".gguf"):
+            return {"returncode": 1, "stdout": "", "stderr": "Only GGUF models are supported"}
+        if not LLM_ALIAS_RE.match(alias):
+            return {"returncode": 1, "stdout": "", "stderr": f"Invalid model alias: {alias}"}
+        target = Path(model_path)
+        try:
+            info = target.lstat()
+        except OSError:
+            return {"returncode": 1, "stdout": "", "stderr": f"Model not found: {model_path}"}
+        if not stat.S_ISREG(info.st_mode):
+            return {"returncode": 1, "stdout": "", "stderr": "The model path is not a regular file"}
+
+        env_path = Path(LLM_ENV_FILE)
+        try:
+            existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Could not read the engine configuration: {exc.strerror or exc}",
+            }
+
+        lines = [
+            line
+            for line in existing.splitlines()
+            if not line.startswith("LLM_MODEL=") and not line.startswith("LLM_ALIAS=")
+        ]
+        lines.append(f"LLM_MODEL={model_path}")
+        lines.append(f"LLM_ALIAS={alias}")
+        content = "\n".join(lines).rstrip("\n") + "\n"
+
+        try:
+            fd = _open_regular_file_for_write(env_path, 0o640)
+            try:
+                os.fchmod(fd, 0o640)
+                _write_all(fd, content.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _chown_path(env_path, "root", "nexopanel")
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Write failed: {exc.strerror or exc}",
+            }
         return {"returncode": 0, "stdout": "written", "stderr": ""}
 
     if op == "list_maildir":

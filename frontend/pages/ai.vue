@@ -95,6 +95,14 @@
               <Cpu class="w-3 h-3" />
               <span>Local engine</span>
             </span>
+            <span
+              v-if="activeSection === 'chat' && settingsForm.agentic_mode"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px] font-semibold"
+              title="Full Agentic Mode: the OpenCode CLI agent answers with its own tools."
+            >
+              <TerminalSquare class="w-3 h-3" />
+              <span>Agentic</span>
+            </span>
           </div>
           <p class="text-[11px] text-slate-500 mt-0.5">{{ sectionSubtitle }}</p>
         </div>
@@ -358,6 +366,164 @@
 
       <!-- ============================= MODELS ============================= -->
       <div v-else-if="activeSection === 'models'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Local model manager -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <Cpu class="w-3.5 h-3.5 text-emerald-600" />
+              <span>Local Models</span>
+              <span class="text-[10px] font-normal text-slate-500">{{ localModels.length }} installed</span>
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button @click="loadLocalModels" class="np-btn-secondary" title="Refresh the model list">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <button @click="showDownloadPanel = !showDownloadPanel" class="np-btn-primary">
+                <Download class="w-3.5 h-3.5" />
+                <span>Download from Hugging Face</span>
+              </button>
+            </div>
+          </div>
+
+          <table v-if="localModels.length" class="np-table w-full">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Size</th>
+                <th>Alias</th>
+                <th>Status</th>
+                <th class="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="model in localModels" :key="model.name">
+                <td class="font-mono text-[10px] text-slate-800">{{ model.name }}</td>
+                <td class="text-[10px] text-slate-600">{{ model.size_human }}</td>
+                <td class="text-[10px] font-mono text-slate-600">{{ model.alias }}</td>
+                <td>
+                  <span
+                    v-if="model.active"
+                    class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold uppercase"
+                  >Active</span>
+                  <span v-else class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[9px] font-bold uppercase">Installed</span>
+                </td>
+                <td class="text-right whitespace-nowrap">
+                  <button
+                    v-if="!model.active"
+                    @click="activateModel(model.name)"
+                    :disabled="busy === `model:${model.name}`"
+                    class="np-btn-secondary"
+                  >
+                    <Zap class="w-3 h-3" />
+                    <span>Activate</span>
+                  </button>
+                  <button
+                    @click="removeModel(model.name)"
+                    :disabled="model.active || busy === `model:${model.name}`"
+                    class="np-btn-secondary ml-1"
+                    :title="model.active ? 'The running model cannot be deleted' : 'Delete this model'"
+                  >
+                    <Trash2 class="w-3 h-3" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="p-6 text-center text-[11px] text-slate-500">
+            No local model installed. Download one from Hugging Face to run the assistant inside this server.
+          </div>
+
+          <div class="px-4 py-2 bg-slate-50/60 border-t border-slate-100 text-[10px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+            <span>Engine: <span class="font-semibold text-slate-700">{{ localModelEngine.alias || '—' }}</span></span>
+            <span>Endpoint: <span class="font-mono">{{ localModelEngine.base_url || '—' }}</span></span>
+            <span>Context: <span class="font-semibold text-slate-700">{{ formatNumber(localModelEngine.context_size) }} tok</span></span>
+            <span>Threads: <span class="font-semibold text-slate-700">{{ localModelEngine.threads || '—' }}</span></span>
+          </div>
+        </div>
+
+        <!-- Hugging Face downloader -->
+        <div v-if="showDownloadPanel" class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span>Download from Hugging Face</span>
+            <button @click="showDownloadPanel = false" class="np-btn-secondary">
+              <X class="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div class="p-4 space-y-3">
+            <div class="flex gap-2">
+              <input
+                v-model="hfQuery"
+                @keyup.enter="searchHuggingface"
+                placeholder="Search GGUF models, e.g. qwen2.5-coder-7b"
+                class="np-input flex-1"
+              />
+              <button @click="searchHuggingface" :disabled="busy === 'hf'" class="np-btn-primary">
+                <Loader2 v-if="busy === 'hf'" class="w-3.5 h-3.5 animate-spin" />
+                <Search v-else class="w-3.5 h-3.5" />
+                <span>Search</span>
+              </button>
+            </div>
+
+            <div v-if="hfResults.length" class="border border-slate-200 rounded divide-y divide-slate-100 max-h-56 overflow-y-auto">
+              <button
+                v-for="repo in hfResults"
+                :key="repo.repo"
+                @click="selectHfRepo(repo.repo)"
+                class="w-full text-left px-3 py-2 hover:bg-slate-50 flex items-center gap-2"
+              >
+                <Package class="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                <span class="text-[11px] font-semibold text-slate-800 truncate">{{ repo.repo }}</span>
+                <span class="ml-auto text-[9px] text-slate-400 flex-shrink-0">{{ formatNumber(repo.downloads) }} downloads</span>
+                <span v-if="repo.gated" class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-bold">GATED</span>
+              </button>
+            </div>
+
+            <div v-if="hfRepo" class="space-y-2">
+              <div class="text-[10px] font-semibold text-slate-700">
+                <Download class="w-3 h-3 inline mr-1" />
+                {{ hfRepo }}
+              </div>
+              <div v-if="hfFiles.length" class="border border-slate-200 rounded divide-y divide-slate-100 max-h-48 overflow-y-auto">
+                <div v-for="file in hfFiles" :key="file.name" class="px-3 py-1.5 flex items-center gap-2">
+                  <span class="text-[10px] font-mono text-slate-700 truncate">{{ file.name }}</span>
+                  <span class="text-[9px] text-slate-400 flex-shrink-0">{{ file.size ? formatNumber(Math.round(file.size / 1024 / 1024)) + ' MB' : '' }}</span>
+                  <button
+                    @click="startModelDownload(file.name)"
+                    :disabled="busy === 'download'"
+                    class="ml-auto np-btn-secondary flex-shrink-0"
+                  >
+                    <Download class="w-3 h-3" />
+                    <span>Get</span>
+                  </button>
+                </div>
+              </div>
+              <p v-else class="text-[10px] text-slate-400">Loading the files of this repository...</p>
+            </div>
+
+            <div v-if="downloadJobs.length" class="space-y-1.5">
+              <div class="text-[10px] font-semibold text-slate-700">Downloads</div>
+              <div v-for="job in downloadJobs" :key="job.id" class="border border-slate-200 rounded px-3 py-2">
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] font-mono text-slate-700 truncate">{{ job.filename }}</span>
+                  <span class="ml-auto text-[9px] font-semibold uppercase" :class="{
+                    'text-emerald-600': job.status === 'completed',
+                    'text-amber-600': job.status === 'downloading' || job.status === 'queued',
+                    'text-rose-600': job.status === 'failed',
+                    'text-slate-500': job.status === 'queued',
+                  }">{{ job.status }}</span>
+                </div>
+                <div class="h-1 rounded bg-slate-100 mt-1.5 overflow-hidden">
+                  <div class="h-full bg-emerald-500 transition-all" :style="{ width: (job.percent || 0) + '%' }" />
+                </div>
+                <div class="text-[9px] text-slate-500 mt-1">
+                  {{ job.detail || `${job.percent || 0}%` }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="np-card overflow-hidden">
           <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
             <span>Available Models</span>
@@ -439,6 +605,108 @@
 
       <!-- ============================ SETTINGS ============================ -->
       <div v-else-if="activeSection === 'settings'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Agentic engine (OpenCode CLI) -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <TerminalSquare class="w-3.5 h-3.5 text-violet-600" />
+              <span>Agentic Engine (OpenCode CLI)</span>
+              <span
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                :class="agentStatus.running ? 'bg-emerald-100 text-emerald-700' : agentStatus.installed ? 'bg-amber-100 text-amber-700' : 'bg-slate-200 text-slate-500'"
+              >{{ agentStatus.running ? 'Running' : agentStatus.installed ? 'Stopped' : 'Not installed' }}</span>
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button @click="loadAgent" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the agent status">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <button @click="runAgentSelfTest" :disabled="busy === 'agent'" class="np-btn-secondary" title="Run a tiny agentic task">
+                <Activity class="w-3.5 h-3.5" />
+                <span>Self-test</span>
+              </button>
+              <button
+                v-if="agentStatus.installed"
+                @click="controlAgent(agentStatus.running ? 'stop' : 'start')"
+                :disabled="busy === 'agent'"
+                class="np-btn-secondary"
+              >
+                <Power class="w-3.5 h-3.5" />
+                <span>{{ agentStatus.running ? 'Stop' : 'Start' }}</span>
+              </button>
+              <button
+                v-if="agentStatus.installed"
+                @click="controlAgent('restart')"
+                :disabled="busy === 'agent'"
+                class="np-btn-secondary"
+              >
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Restart</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-3">
+            <label class="flex items-start gap-2 cursor-pointer">
+              <input v-model="settingsForm.agentic_mode" type="checkbox" class="rounded mt-0.5" />
+              <span>
+                <span class="text-[11px] font-semibold text-slate-800">Full Agentic Mode</span>
+                <span class="block text-[10px] text-slate-500">
+                  Hand every request to the OpenCode CLI agent running on this server. It can read and write code,
+                  search the file system, run commands and fetch the web - a real agent instead of a chat completion.
+                </span>
+              </span>
+            </label>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Version</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ agentStatus.version || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Model</div>
+                <div class="text-[11px] font-semibold text-slate-800 truncate" :title="agentStatus.model">{{ agentStatus.model || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Endpoint</div>
+                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="agentStatus.base_url">{{ agentStatus.base_url || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Agents</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ (agentStatus.agents || []).length }} built-in</div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Working directory</span>
+                <input v-model="agentForm.working_dir" class="np-input mt-1 font-mono text-[10px]" />
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Agent</span>
+                <select v-model="agentForm.agent" class="np-input mt-1">
+                  <option value="build">build (full coding agent)</option>
+                  <option value="plan">plan (investigate only)</option>
+                  <option value="general">general (subagent)</option>
+                  <option value="explore">explore (read only)</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Timeout (seconds)</span>
+                <input v-model.number="agentForm.timeout" type="number" min="60" max="3600" class="np-input mt-1" />
+              </label>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button @click="saveAgent" :disabled="busy === 'agent'" class="np-btn-primary">
+                <Check class="w-3.5 h-3.5" />
+                <span>Save agent settings</span>
+              </button>
+              <span class="text-[10px] text-slate-500 truncate">{{ agentStatus.detail }}</span>
+            </div>
+          </div>
+        </div>
+
         <!-- Local LLM engine -->
         <div class="np-card overflow-hidden">
           <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
@@ -682,6 +950,7 @@
             <label class="block text-[11px] font-semibold text-slate-700 mb-1">Provider type</label>
             <select v-model="providerForm.kind" class="np-input">
               <option value="local">Local (llama.cpp on this server)</option>
+              <option value="opencode">OpenCode agent (on this server)</option>
               <option value="anthropic">Anthropic (Claude)</option>
               <option value="openai">OpenAI compatible</option>
               <option value="ollama">Ollama (local)</option>
@@ -690,6 +959,10 @@
             <p v-if="providerForm.kind === 'local'" class="text-[10px] text-slate-400 mt-1">
               The built-in engine on this server. It needs no API key - the shared secret is read from
               <span class="font-mono">/etc/nexopanel/llm.env</span>.
+            </p>
+            <p v-else-if="providerForm.kind === 'opencode'" class="text-[10px] text-slate-400 mt-1">
+              The OpenCode CLI agent running on this server. It needs no API key - the password is read from
+              <span class="font-mono">/etc/nexopanel/agent.env</span>.
             </p>
           </div>
           <div>
@@ -840,6 +1113,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  Search,
   Send,
   Settings2,
   Sparkles,
@@ -888,6 +1162,37 @@ const engineStatus = ref<any>({
   service_unit: 'nexopanel-llm.service',
 })
 
+// The local model manager.
+const localModels = ref<any[]>([])
+const localModelEngine = ref<any>({ alias: '', base_url: '', context_size: 0, threads: 0 })
+const hfQuery = ref('')
+const hfResults = ref<any[]>([])
+const hfRepo = ref('')
+const hfFiles = ref<any[]>([])
+const downloadJobs = ref<any[]>([])
+const showDownloadPanel = ref(false)
+let downloadTimer: any = null
+
+// The OpenCode agent (full agentic mode).
+const agentStatus = ref<any>({
+  installed: false,
+  running: false,
+  version: '',
+  base_url: '',
+  service_unit: 'nexopanel-opencode.service',
+  working_dir: '/var/lib/nexopanel/workspace',
+  model: '',
+  models: [],
+  agents: [],
+  skills: [],
+  detail: '',
+})
+const agentForm = reactive({
+  working_dir: '/var/lib/nexopanel/workspace',
+  agent: 'build',
+  timeout: 900,
+})
+
 const settingsForm = reactive({
   system_prompt: '',
   default_provider_id: null as number | null,
@@ -898,6 +1203,7 @@ const settingsForm = reactive({
   chatops_enabled: true,
   destructive_allowed: false,
   lightweight_mode: true,
+  agentic_mode: false,
   quota_input_tokens: 0,
   quota_output_tokens: 0,
   quota_requests: 0,
@@ -1037,6 +1343,36 @@ async function loadEngine() {
   engineStatus.value = { ...engineStatus.value, ...status }
 }
 
+async function loadLocalModels() {
+  const res = await apiFetch<any>('/ai/models/local')
+  localModels.value = res.models || []
+  localModelEngine.value = res.engine || localModelEngine.value
+}
+
+async function loadDownloads() {
+  const res = await apiFetch<any>('/ai/models/downloads')
+  downloadJobs.value = res.jobs || []
+  const running = downloadJobs.value.some(
+    (job: any) => job.status === 'downloading' || job.status === 'queued'
+  )
+  if (running && !downloadTimer) {
+    downloadTimer = setInterval(() => {
+      loadDownloads().catch(() => {})
+    }, 1500)
+  } else if (!running && downloadTimer) {
+    clearInterval(downloadTimer)
+    downloadTimer = null
+  }
+}
+
+async function loadAgent() {
+  const status = await apiFetch<any>('/ai/agent')
+  agentStatus.value = { ...agentStatus.value, ...status }
+  agentForm.working_dir = status.working_dir || agentForm.working_dir
+  agentForm.agent = status.agent || agentForm.agent
+  agentForm.timeout = status.timeout || agentForm.timeout
+}
+
 async function loadSettings() {
   const s = await apiFetch<any>('/ai/settings')
   settingsForm.system_prompt = s.system_prompt || ''
@@ -1048,6 +1384,7 @@ async function loadSettings() {
   settingsForm.chatops_enabled = s.chatops_enabled ?? true
   settingsForm.destructive_allowed = s.destructive_allowed ?? false
   settingsForm.lightweight_mode = s.lightweight_mode ?? true
+  settingsForm.agentic_mode = s.agentic_mode ?? false
   settingsForm.quota_input_tokens = s.quota_input_tokens ?? 0
   settingsForm.quota_output_tokens = s.quota_output_tokens ?? 0
   settingsForm.quota_requests = s.quota_requests ?? 0
@@ -1068,6 +1405,9 @@ async function loadAll() {
       loadChatops(),
       loadSettings(),
       loadEngine(),
+      loadLocalModels(),
+      loadAgent(),
+      loadDownloads(),
     ])
   } catch (e: any) {
     fail(e)
@@ -1287,6 +1627,135 @@ async function controlEngine(action: string) {
     if (res.engine) engineStatus.value = { ...engineStatus.value, ...res.engine }
     if (res.ok) notify(`Local engine: ${action} succeeded`)
     else error.value = res.stderr || `The local engine could not be ${action}ed.`
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+// -------------------------------------------------------- Local models
+async function searchHuggingface() {
+  busy.value = 'hf'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>(`/ai/models/huggingface?query=${encodeURIComponent(hfQuery.value)}`)
+    hfResults.value = res.results || []
+    if (!hfResults.value.length) notify('No Hugging Face models matched that search.')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function selectHfRepo(repo: string) {
+  busy.value = 'hf'
+  error.value = ''
+  hfRepo.value = repo
+  hfFiles.value = []
+  try {
+    const res = await apiFetch<any>(`/ai/models/huggingface/files?repo=${encodeURIComponent(repo)}`)
+    hfFiles.value = res.files || []
+    if (!hfFiles.value.length) error.value = 'This repository has no GGUF files.'
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function startModelDownload(filename: string) {
+  busy.value = 'download'
+  error.value = ''
+  try {
+    await apiFetch('/ai/models/download', {
+      method: 'POST',
+      body: { repo: hfRepo.value, filename },
+    })
+    notify(`Downloading ${filename} from Hugging Face`)
+    await loadDownloads()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function activateModel(name: string) {
+  busy.value = `model:${name}`
+  error.value = ''
+  try {
+    await apiFetch('/ai/models/local/activate', { method: 'POST', body: { name } })
+    notify(`${name} is now the active model`)
+    await Promise.all([loadLocalModels(), loadEngine(), loadAgent()])
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function removeModel(name: string) {
+  if (!confirm(`Delete ${name} from this server?`)) return
+  busy.value = `model:${name}`
+  error.value = ''
+  try {
+    await apiFetch(`/ai/models/local/${encodeURIComponent(name)}`, { method: 'DELETE' })
+    notify(`${name} was deleted`)
+    await loadLocalModels()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+// ---------------------------------------------------------- The agent
+async function saveAgent() {
+  busy.value = 'agent'
+  error.value = ''
+  try {
+    await apiFetch('/ai/agent', {
+      method: 'PUT',
+      body: {
+        working_dir: agentForm.working_dir,
+        agent: agentForm.agent,
+        timeout: agentForm.timeout,
+      },
+    })
+    notify('Agent settings saved')
+    await loadAgent()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function runAgentSelfTest() {
+  busy.value = 'agent'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>('/ai/agent/self-test', { method: 'POST' })
+    if (res.ok) notify(`The agent answered in ${res.elapsed_seconds}s: ${res.detail}`)
+    else error.value = res.detail || 'The agent did not answer.'
+    if (res.agent) agentStatus.value = { ...agentStatus.value, ...res.agent }
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function controlAgent(action: string) {
+  busy.value = 'agent'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>(`/ai/agent/control?action=${action}`, { method: 'POST' })
+    if (res.agent) agentStatus.value = { ...agentStatus.value, ...res.agent }
+    if (res.ok) notify(`The agent: ${action} succeeded`)
+    else error.value = res.stderr || `The agent could not be ${action}ed.`
   } catch (e: any) {
     fail(e)
   } finally {

@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import secret_manager
 from app.db.models import AIMessage, AIProvider, AISettings, AISkill
-from app.services import ai_chatops, ai_local, ai_skills
+from app.services import ai_chatops, ai_local, ai_opencode, ai_skills
 
 # The default system prompt: a terminal-agent style operating manual. It is
 # intentionally written as instructions to an agent working on a real server,
@@ -528,6 +528,50 @@ async def conversation_messages(
 # ---------------------------------------------------------------------------
 # The chat loop
 # ---------------------------------------------------------------------------
+async def run_agent_chat(
+    *,
+    user_message: str,
+    model: str,
+    settings_row: AISettings,
+    agent_session_id: str | None = None,
+    conversation_title: str = "",
+) -> dict[str, Any]:
+    """Run one turn of the OpenCode agent.
+
+    The agent runs its own tool loop (read, edit, shell, grep, web fetch) in a
+    working directory on this server. The panel only stores the answer and
+    the tool calls it reported.
+    """
+    working_dir = (settings_row.agent_working_dir or "").strip() or ai_opencode.DEFAULT_WORKING_DIR
+    agent = (settings_row.agent_name or "").strip() or "build"
+    timeout = max(60, min(int(settings_row.agent_timeout or 900), 3600))
+
+    try:
+        result = await ai_opencode.run_agent(
+            session_id=agent_session_id,
+            title=conversation_title or (user_message.strip().splitlines() or ["New Chat"])[0][:80],
+            message=user_message,
+            model=model or ai_opencode.configured_model() or "nexopanel-local",
+            working_dir=working_dir,
+            agent=agent,
+            timeout=timeout,
+        )
+    except ai_opencode.AgentError as exc:
+        raise ProviderError(f"The OpenCode agent failed: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - surfaced as a provider error
+        raise ProviderError(f"The OpenCode agent failed: {exc}") from exc
+
+    return {
+        "content": result.get("content") or "",
+        "tools": result.get("tools") or [],
+        "input_tokens": int(result.get("input_tokens") or 0),
+        "output_tokens": int(result.get("output_tokens") or 0),
+        "model": result.get("model") or model,
+        "elapsed_seconds": result.get("elapsed_seconds") or 0,
+        "session_id": result.get("session_id") or "",
+    }
+
+
 async def run_chat(
     *,
     db: AsyncSession,
@@ -539,6 +583,8 @@ async def run_chat(
     matched_skills: list[AISkill],
     chat_type: str = "general",
     executor: Any = None,
+    agent_session_id: str | None = None,
+    conversation_title: str = "",
 ) -> dict[str, Any]:
     """Run the assistant turn.
 
@@ -549,6 +595,17 @@ async def run_chat(
         from app.services.executor import get_node_executor
 
         executor = get_node_executor()
+
+    if (provider.kind or "").lower() == ai_opencode.OPENCODE_PROVIDER_KIND:
+        # Full agentic mode: the OpenCode CLI agent owns the session, its
+        # tools and its context.
+        return await run_agent_chat(
+            user_message=user_message,
+            model=model,
+            settings_row=settings_row,
+            agent_session_id=agent_session_id,
+            conversation_title=conversation_title,
+        )
 
     allow_destructive = bool(settings_row.destructive_allowed)
     schemas = ai_chatops.tool_schemas(allow_destructive)

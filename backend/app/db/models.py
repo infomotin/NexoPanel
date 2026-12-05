@@ -465,6 +465,7 @@ class AIConversation(Base):
     provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     chat_type: Mapped[str] = mapped_column(String(32), default="general", nullable=False)
+    agent_session_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -532,6 +533,15 @@ class AISettings(Base):
     chatops_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     destructive_allowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     lightweight_mode: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Full agentic mode: the OpenCode CLI agent answers instead of the plain
+    # provider loop.
+    agentic_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    agent_working_dir: Mapped[str] = mapped_column(
+        String(512), default="/var/lib/nexopanel/workspace", nullable=False
+    )
+    agent_model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    agent_name: Mapped[str] = mapped_column(String(64), default="build", nullable=False)
+    agent_timeout: Mapped[int] = mapped_column(Integer, default=900, nullable=False)
     quota_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     quota_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     quota_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

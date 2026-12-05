@@ -97,6 +97,10 @@ class Settings(BaseSettings):
     # default AI engine whenever it is installed on the host.
     LOCAL_ENGINE_ENABLED: bool = True
 
+    # The OpenCode CLI agent (full agentic mode). It is used whenever it is
+    # installed on the host and the operator enabled agentic mode.
+    AGENT_ENGINE_ENABLED: bool = True
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

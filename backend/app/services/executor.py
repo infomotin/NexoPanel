@@ -302,6 +302,17 @@ class LocalNodeExecutor(NodeExecutor):
             {"op": "write_ufw_rules", "path": path, "content": content, "mode": mode}
         )
 
+    async def set_llm_model(self, model_path: str, alias: str) -> ExecutionResult:
+        """Switch the model of the local inference engine.
+
+        The daemon rewrites ``/etc/nexopanel/llm.env`` and keeps the shared
+        secret intact. It only accepts a model that really exists inside the
+        engine's model directory.
+        """
+        return await self._send_daemon_request(
+            {"op": "set_llm_model", "model_path": model_path, "alias": alias}
+        )
+
     async def create_symlink(self, target: str, link_path: str) -> ExecutionResult:
         return await self._send_daemon_request({"op": "symlink", "target": target, "link_path": link_path})
 

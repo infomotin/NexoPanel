@@ -24,6 +24,14 @@ async def init_db_schema() -> None:
             # The AI module gained the lightweight-mode switch after the first
             # release that carried the table.
             "ALTER TABLE ai_settings ADD COLUMN lightweight_mode BOOLEAN NOT NULL DEFAULT 1",
+            # Full agentic mode (the OpenCode CLI agent) was added later.
+            "ALTER TABLE ai_settings ADD COLUMN agentic_mode BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE ai_settings ADD COLUMN agent_working_dir VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE ai_settings ADD COLUMN agent_model VARCHAR(128) NOT NULL DEFAULT ''",
+            "ALTER TABLE ai_settings ADD COLUMN agent_name VARCHAR(64) NOT NULL DEFAULT 'build'",
+            "ALTER TABLE ai_settings ADD COLUMN agent_timeout INTEGER NOT NULL DEFAULT 900",
+            # The id of the OpenCode agent session behind a conversation.
+            "ALTER TABLE ai_conversations ADD COLUMN agent_session_id VARCHAR(128) NOT NULL DEFAULT ''",
         ):
             try:
                 await conn.execute(text(col_sql))
@@ -165,6 +173,40 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
                     is_enabled=True,
                     is_default=True,
                     note="Local llama.cpp inference engine (no API key required).",
+                )
+            )
+
+    # 8. The OpenCode CLI agent. It is registered as a provider so the
+    #    assistant can be handed over to a real coding agent that runs on
+    #    this server.
+    from app.services.ai_opencode import (
+        AGENT_PROVIDER_NAME,
+        OPENCODE_PROVIDER_KIND,
+        agent_available,
+        agent_base_url,
+    )
+
+    if agent_available():
+        agent_provider = (
+            await db.execute(
+                select(AIProvider).where(
+                    AIProvider.kind == OPENCODE_PROVIDER_KIND,
+                    AIProvider.name == AGENT_PROVIDER_NAME,
+                )
+            )
+        ).scalar_one_or_none()
+        if agent_provider is None:
+            db.add(
+                AIProvider(
+                    name=AGENT_PROVIDER_NAME,
+                    kind=OPENCODE_PROVIDER_KIND,
+                    base_url=agent_base_url(),
+                    api_key_encrypted="",
+                    default_model="build",
+                    models=["build", "plan"],
+                    is_enabled=True,
+                    is_default=False,
+                    note="OpenCode CLI agent running on this server (no API key required).",
                 )
             )
 

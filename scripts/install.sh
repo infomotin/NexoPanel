@@ -17,6 +17,7 @@ GIT_REPO="${NEXOPANEL_GIT_REPO:-}"
 GIT_BRANCH="${NEXOPANEL_GIT_BRANCH:-main}"
 REBUILD_FRONTEND=0
 INSTALL_LLM=0
+INSTALL_AGENT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,6 +35,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-llm|--llm)
       INSTALL_LLM=1
+      shift
+      ;;
+    --with-agent|--agent)
+      INSTALL_AGENT=1
       shift
       ;;
     *)
@@ -323,6 +328,17 @@ if [[ "$INSTALL_LLM" == "1" ]]; then
     "${NEXOPANEL_HOME}/scripts/install-llm.sh" || err "The local LLM engine could not be installed."
   else
     err "scripts/install-llm.sh is missing from ${NEXOPANEL_HOME}/scripts."
+  fi
+fi
+
+# 11. Optional: the OpenCode CLI agent (full agentic mode). It runs on the
+#     loopback interface and drives the local model with its own tools.
+if [[ "$INSTALL_AGENT" == "1" ]]; then
+  log "Installing the OpenCode agent..."
+  if [[ -x "${NEXOPANEL_HOME}/scripts/install-agent.sh" ]]; then
+    "${NEXOPANEL_HOME}/scripts/install-agent.sh" || err "The OpenCode agent could not be installed."
+  else
+    err "scripts/install-agent.sh is missing from ${NEXOPANEL_HOME}/scripts."
   fi
 fi
 

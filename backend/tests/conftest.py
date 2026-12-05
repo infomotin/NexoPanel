@@ -22,6 +22,8 @@ os.environ["NEXOPANEL_UPDATE_CHECK_ENABLED"] = "false"
 # depend on whether the machine running it happens to have one installed, so
 # it is switched off; the tests that exercise the engine enable it explicitly.
 os.environ["NEXOPANEL_LOCAL_ENGINE_ENABLED"] = "false"
+# The same applies to the OpenCode CLI agent.
+os.environ["NEXOPANEL_AGENT_ENGINE_ENABLED"] = "false"
 
 # Point every filesystem-backed path at a throwaway directory.
 #
