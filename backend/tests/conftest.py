@@ -18,6 +18,10 @@ os.environ["NEXOPANEL_DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["NEXOPANEL_MASTER_KEY"] = "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
 os.environ["NEXOPANEL_DNS_LIVE_CHECK_ENABLED"] = "false"
 os.environ["NEXOPANEL_UPDATE_CHECK_ENABLED"] = "false"
+# The local llama.cpp engine is a host-level service. The test suite must not
+# depend on whether the machine running it happens to have one installed, so
+# it is switched off; the tests that exercise the engine enable it explicitly.
+os.environ["NEXOPANEL_LOCAL_ENGINE_ENABLED"] = "false"
 
 # Point every filesystem-backed path at a throwaway directory.
 #

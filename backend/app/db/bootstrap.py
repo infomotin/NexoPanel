@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ALL_PERMISSIONS
 from app.core.security import hash_password
-from app.db.models import AISkill, PanelSetting, Role, User
+from app.db.models import AIProvider, AISkill, PanelSetting, Role, User
 from app.db.session import Base, engine
 from app.services.ai_skills import SKILL_CATALOG
 
@@ -21,6 +21,9 @@ async def init_db_schema() -> None:
             "ALTER TABLE ftp_accounts ADD COLUMN password_encrypted TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE ftp_accounts ADD COLUMN note VARCHAR(255) NOT NULL DEFAULT ''",
             "ALTER TABLE ftp_accounts ADD COLUMN expires_at DATETIME",
+            # The AI module gained the lightweight-mode switch after the first
+            # release that carried the table.
+            "ALTER TABLE ai_settings ADD COLUMN lightweight_mode BOOLEAN NOT NULL DEFAULT 1",
         ):
             try:
                 await conn.execute(text(col_sql))
@@ -127,6 +130,41 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
                     trigger_keywords=list(pack.trigger_keywords),
                     source="catalog",
                     is_enabled=True,
+                )
+            )
+
+    # 7. The built-in local llama.cpp engine. It is registered as a provider
+    #    so the assistant works out of the box, without any API key. The
+    #    shared secret lives in /etc/nexopanel/llm.env, not in the database.
+    from app.services.ai_local import (
+        LOCAL_PROVIDER_KIND,
+        LOCAL_PROVIDER_NAME,
+        engine_alias,
+        engine_available,
+        engine_base_url,
+    )
+
+    if engine_available():
+        local_provider = (
+            await db.execute(
+                select(AIProvider).where(
+                    AIProvider.kind == LOCAL_PROVIDER_KIND,
+                    AIProvider.name == LOCAL_PROVIDER_NAME,
+                )
+            )
+        ).scalar_one_or_none()
+        if local_provider is None:
+            db.add(
+                AIProvider(
+                    name=LOCAL_PROVIDER_NAME,
+                    kind=LOCAL_PROVIDER_KIND,
+                    base_url=engine_base_url(),
+                    api_key_encrypted="",
+                    default_model=engine_alias(),
+                    models=[engine_alias()],
+                    is_enabled=True,
+                    is_default=True,
+                    note="Local llama.cpp inference engine (no API key required).",
                 )
             )
 

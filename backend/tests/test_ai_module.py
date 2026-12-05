@@ -11,10 +11,13 @@ from httpx import AsyncClient
 
 from app.services import ai_skills
 from app.services.ai_agent import (
+    COMPACT_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
     build_system_prompt,
     mask_secret,
     provider_models,
 )
+from app.services import ai_local
 
 
 # --------------------------------------------------------------------------
@@ -206,6 +209,180 @@ def test_provider_models_uses_the_stored_list_when_present():
         models = ["my-tuned-model"]
 
     assert provider_models(FakeProvider()) == ["my-tuned-model"]
+
+
+# --------------------------------------------------------------------------
+# Local llama.cpp engine
+# --------------------------------------------------------------------------
+def test_engine_env_parsing(tmp_path, monkeypatch):
+    env_file = tmp_path / "llm.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# a comment",
+                "",
+                "LLM_MODEL=/var/lib/nexopanel/llm/models/test.gguf",
+                'LLM_ALIAS="test-model"',
+                "LLM_HOST=127.0.0.1",
+                "LLM_PORT=8091",
+                "LLM_CTX_SIZE=4096",
+                "LLM_THREADS=4",
+                "LLM_API_KEY=secret-value",
+                "not a pair",
+            ]
+        )
+    )
+    monkeypatch.setattr(ai_local, "LLM_ENV_FILE", env_file)
+
+    values = ai_local.read_engine_env()
+    assert values["LLM_MODEL"] == "/var/lib/nexopanel/llm/models/test.gguf"
+    assert values["LLM_ALIAS"] == "test-model"
+    assert values["LLM_API_KEY"] == "secret-value"
+    assert "not a pair" not in values
+
+    assert ai_local.engine_base_url() == "http://127.0.0.1:8091"
+    assert ai_local.engine_alias() == "test-model"
+    assert ai_local.engine_model_path().endswith("test.gguf")
+    assert ai_local.engine_context_size() == 4096
+    assert ai_local.engine_threads() == 4
+    assert ai_local.engine_api_key() == "secret-value"
+
+
+def test_engine_env_parsing_survives_a_missing_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(ai_local, "LLM_ENV_FILE", tmp_path / "does-not-exist.env")
+    assert ai_local.read_engine_env() == {}
+    assert ai_local.engine_api_key() == ""
+
+
+def test_engine_available_follows_the_configuration_flag(tmp_path, monkeypatch):
+    from app.core.config import settings
+
+    env_file = tmp_path / "llm.env"
+    env_file.write_text("LLM_API_KEY=abc\n")
+    monkeypatch.setattr(ai_local, "LLM_ENV_FILE", env_file)
+
+    monkeypatch.setattr(settings, "LOCAL_ENGINE_ENABLED", True)
+    assert ai_local.engine_available() is True
+
+    monkeypatch.setattr(settings, "LOCAL_ENGINE_ENABLED", False)
+    assert ai_local.engine_available() is False
+
+
+@pytest.mark.asyncio
+async def test_engine_endpoint_reports_a_disabled_engine(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/engine", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["installed"] is False
+    assert body["running"] is False
+    assert body["service_unit"] == "nexopanel-llm.service"
+
+
+@pytest.mark.asyncio
+async def test_engine_endpoints_require_authentication(client: AsyncClient):
+    assert (await client.get("/api/v1/ai/engine")).status_code == 401
+    assert (await client.post("/api/v1/ai/engine/self-test")).status_code == 401
+    assert (await client.post("/api/v1/ai/engine/control")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_local_provider_is_created_when_the_engine_is_available(
+    client: AsyncClient, admin_headers, tmp_path, monkeypatch
+):
+    from app.core.config import settings
+
+    env_file = tmp_path / "llm.env"
+    env_file.write_text(
+        "LLM_API_KEY=abc\nLLM_ALIAS=nexopanel-local\nLLM_HOST=127.0.0.1\nLLM_PORT=1\n"
+    )
+    monkeypatch.setattr(ai_local, "LLM_ENV_FILE", env_file)
+    monkeypatch.setattr(settings, "LOCAL_ENGINE_ENABLED", True)
+
+    resp = await client.post("/api/v1/ai/chat", headers=admin_headers, json={"message": "hi"})
+    # The engine is not actually running in the test environment, so the call
+    # fails at the provider - but the local provider must have been selected.
+    assert resp.status_code == 502
+
+    providers = await client.get("/api/v1/ai/providers", headers=admin_headers)
+    names = [p["name"] for p in providers.json()]
+    assert ai_local.LOCAL_PROVIDER_NAME in names
+
+    local = next(p for p in providers.json() if p["name"] == ai_local.LOCAL_PROVIDER_NAME)
+    assert local["kind"] == "local"
+    assert local["has_api_key"] is False
+    assert "abc" not in providers.text
+
+
+@pytest.mark.asyncio
+async def test_lightweight_mode_forces_the_local_engine(
+    client: AsyncClient, admin_headers, tmp_path, monkeypatch
+):
+    from app.core.config import settings
+
+    env_file = tmp_path / "llm.env"
+    env_file.write_text(
+        "LLM_API_KEY=abc\nLLM_ALIAS=nexopanel-local\nLLM_HOST=127.0.0.1\nLLM_PORT=1\n"
+    )
+    monkeypatch.setattr(ai_local, "LLM_ENV_FILE", env_file)
+    monkeypatch.setattr(settings, "LOCAL_ENGINE_ENABLED", True)
+
+    # A cloud provider is configured and selected explicitly.
+    cloud = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Cloud", "kind": "openai", "api_key": "sk-cloud"},
+    )
+    cloud_id = cloud.json()["id"]
+
+    resp = await client.post(
+        "/api/v1/ai/chat",
+        headers=admin_headers,
+        json={"message": "hi", "provider_id": cloud_id},
+    )
+    assert resp.status_code == 502
+    # The failure came from the local engine (connection refused), not from
+    # the cloud provider (which would report an upstream HTTP error).
+    detail = resp.json()["detail"].lower()
+    assert "connect" in detail or "refused" in detail
+
+
+@pytest.mark.asyncio
+async def test_lightweight_mode_can_be_switched_off(client: AsyncClient, admin_headers):
+    updated = await client.put(
+        "/api/v1/ai/settings", headers=admin_headers, json={"lightweight_mode": False}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["lightweight_mode"] is False
+
+    fetched = await client.get("/api/v1/ai/settings", headers=admin_headers)
+    assert fetched.json()["lightweight_mode"] is False
+
+
+def test_compact_system_prompt_is_shorter_than_the_full_one():
+    class FakeSettings:
+        system_prompt = ""
+        max_iterations = 8
+
+    full = build_system_prompt(FakeSettings(), [], [], chat_type="general")
+    compact = build_system_prompt(FakeSettings(), [], [], chat_type="general", compact=True)
+    assert len(compact) < len(full)
+    assert COMPACT_SYSTEM_PROMPT in compact
+    assert DEFAULT_SYSTEM_PROMPT not in compact
+
+
+def test_daemon_allows_controlling_the_local_engine_unit():
+    """The privileged daemon must accept the LLM unit, and nothing else."""
+    from daemon.nexopanel_daemon import _validate_systemctl
+
+    assert _validate_systemctl(["status", "nexopanel-llm.service"]) is None
+    assert _validate_systemctl(["start", "nexopanel-llm.service"]) is None
+    assert _validate_systemctl(["restart", "nexopanel-llm.service"]) is None
+    assert _validate_systemctl(["is-active", "nexopanel-llm.service"]) is None
+    # Not a supported action.
+    assert _validate_systemctl(["disable", "nexopanel-llm.service"]) is None
+    assert _validate_systemctl(["frobnicate", "nexopanel-llm.service"]) is not None
+    # Not a valid unit name.
+    assert _validate_systemctl(["restart", "nexopanel-llm.service; rm -rf /"]) is not None
 
 
 # --------------------------------------------------------------------------

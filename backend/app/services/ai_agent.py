@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import secret_manager
 from app.db.models import AIMessage, AIProvider, AISettings, AISkill
-from app.services import ai_chatops, ai_skills
+from app.services import ai_chatops, ai_local, ai_skills
 
 # The default system prompt: a terminal-agent style operating manual. It is
 # intentionally written as instructions to an agent working on a real server,
@@ -60,7 +60,24 @@ DEFAULT_MODELS = {
     "openai": ["gpt-4o", "gpt-4o-mini", "o3-mini"],
     "ollama": ["llama3.2", "qwen2.5", "deepseek-r1"],
     "custom": [],
+    "local": [ai_local.DEFAULT_LOCAL_ALIAS],
 }
+
+# The compact operating manual used by the local, lightweight engine.
+#
+# The models that run on the panel host are small (1-3B parameters), so the
+# full prompt would eat most of the context window. The compact variant
+# keeps the same rules but says them in far fewer tokens.
+COMPACT_SYSTEM_PROMPT = """You are the NexoPanel AI Assistant, a terminal-style operations agent working on this server's control plane.
+
+Rules:
+1. Act, do not describe. Use the ChatOps tools to read real state before answering an operational question. Never invent numbers.
+2. Change as little as possible, and re-check after each change.
+3. Destructive tools are unavailable unless the operator enabled them. Say so instead of trying to work around it.
+4. Report the actions you performed and their results.
+5. Read-only first. Be concise: short paragraphs or bullet lists, commands in code blocks.
+6. When a skill matches, follow its procedure and safety rules exactly.
+"""
 
 
 class ProviderError(RuntimeError):
@@ -91,12 +108,17 @@ class ProviderResponse:
 # ---------------------------------------------------------------------------
 # System prompt assembly
 # ---------------------------------------------------------------------------
-def _skill_block(skill: AISkill) -> str:
+def _skill_block(skill: AISkill, compact: bool = False) -> str:
     keywords = ", ".join(skill.trigger_keywords or [])
+    content = skill.content.strip()
+    if compact:
+        # A small model does not need the whole playbook; the headline rules
+        # are enough to keep it on the right track.
+        content = content[:1400]
     return (
         f"## Skill: {skill.name}\n"
         f"Trigger keywords: {keywords}\n\n"
-        f"{skill.content.strip()}\n"
+        f"{content}\n"
     )
 
 
@@ -105,6 +127,7 @@ def build_system_prompt(
     matched_skills: list[AISkill],
     tool_schemas: list[dict[str, Any]],
     chat_type: str = "general",
+    compact: bool = False,
 ) -> str:
     """Build the system prompt for one request.
 
@@ -115,9 +138,12 @@ def build_system_prompt(
     3. the tool catalogue,
     4. the skills whose trigger keywords matched the request,
     5. the session type (general / website).
+
+    ``compact`` produces a shorter variant for the small models that run on
+    the panel host, where the context window is the scarce resource.
     """
     base = (settings_row.system_prompt if settings_row and settings_row.system_prompt else "").strip()
-    parts: list[str] = [base or DEFAULT_SYSTEM_PROMPT]
+    parts: list[str] = [base or (COMPACT_SYSTEM_PROMPT if compact else DEFAULT_SYSTEM_PROMPT)]
 
     if settings_row and settings_row.system_prompt.strip():
         parts.append(
@@ -135,14 +161,17 @@ def build_system_prompt(
                 f"{name}{'' if name not in required else ''} ({meta.get('type', 'string')})"
                 for name, meta in props.items()
             )
-            rendered.append(f"- `{tool['name']}`: {tool['description']}" + (f" Args: {args}" if args else ""))
+            line = f"- `{tool['name']}`: {tool['description']}"
+            if args and not compact:
+                line += f" Args: {args}"
+            rendered.append(line)
         parts.append("# ChatOps tools\n" + "\n".join(rendered))
 
     if matched_skills:
         parts.append(
             "# Matching skills\n"
             "The following skill packs matched this request. Follow their procedures.\n\n"
-            + "\n".join(_skill_block(skill) for skill in matched_skills)
+            + "\n".join(_skill_block(skill, compact=compact) for skill in matched_skills)
         )
 
     if chat_type == "website":
@@ -174,6 +203,8 @@ class ProviderClient:
         self.api_key = api_key
         self.kind = (provider.kind or "openai").lower()
         base = (provider.base_url or "").strip() or DEFAULT_BASE_URLS.get(self.kind, "")
+        if not base and self.kind == ai_local.LOCAL_PROVIDER_KIND:
+            base = ai_local.engine_base_url()
         self.base_url = base.rstrip("/")
         self.timeout = httpx.Timeout(120.0, connect=15.0)
 
@@ -522,6 +553,11 @@ async def run_chat(
     allow_destructive = bool(settings_row.destructive_allowed)
     schemas = ai_chatops.tool_schemas(allow_destructive)
 
+    is_local = (provider.kind or "").lower() == ai_local.LOCAL_PROVIDER_KIND
+    # The local engine runs a small model with a limited context window, so
+    # the prompt and the history are kept short.
+    compact = is_local
+
     # A website-only skill pack is only available inside a website-type
     # session. Outside one it is not injected at all, and the general-session
     # instructions tell the assistant to point the operator at a website
@@ -532,9 +568,15 @@ async def run_chat(
         if not ai_skills.is_website_only(skill) or chat_type == "website"
     ]
 
-    system = build_system_prompt(settings_row, matched_skills, schemas, chat_type=chat_type)
+    system = build_system_prompt(
+        settings_row, matched_skills, schemas, chat_type=chat_type, compact=compact
+    )
 
     api_key = decrypt_provider_key(provider)
+    if not api_key and is_local:
+        # The local engine's shared secret lives in /etc/nexopanel/llm.env,
+        # not in the database.
+        api_key = ai_local.engine_api_key()
     if not api_key and (provider.kind or "").lower() not in {"ollama"}:
         raise ProviderError(
             f"Provider '{provider.name}' has no API key configured. Add one in the Providers tab."

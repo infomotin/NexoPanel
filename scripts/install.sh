@@ -16,6 +16,7 @@ MIN_DISK_GB=10
 GIT_REPO="${NEXOPANEL_GIT_REPO:-}"
 GIT_BRANCH="${NEXOPANEL_GIT_BRANCH:-main}"
 REBUILD_FRONTEND=0
+INSTALL_LLM=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +30,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rebuild|--rebuild-frontend)
       REBUILD_FRONTEND=1
+      shift
+      ;;
+    --with-llm|--llm)
+      INSTALL_LLM=1
       shift
       ;;
     *)
@@ -306,6 +311,18 @@ timeout 15 systemctl restart nexopanel >/dev/null 2>&1 || systemctl start --no-b
 if command -v ufw >/dev/null 2>&1; then
   if timeout 5 ufw status 2>/dev/null | grep -q "Status: active"; then
     timeout 5 ufw allow 8443/tcp >/dev/null 2>&1 || true
+  fi
+fi
+
+# 10. Optional: the built-in local LLM engine (llama.cpp + a lightweight
+#     GGUF model from Hugging Face). It runs on the loopback interface and
+#     becomes the panel's default AI engine.
+if [[ "$INSTALL_LLM" == "1" ]]; then
+  log "Installing the local LLM engine (llama.cpp)..."
+  if [[ -x "${NEXOPANEL_HOME}/scripts/install-llm.sh" ]]; then
+    "${NEXOPANEL_HOME}/scripts/install-llm.sh" || err "The local LLM engine could not be installed."
+  else
+    err "scripts/install-llm.sh is missing from ${NEXOPANEL_HOME}/scripts."
   fi
 fi
 

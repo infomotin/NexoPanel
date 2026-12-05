@@ -56,6 +56,12 @@
             <span class="font-semibold truncate max-w-[110px]">{{ activeProviderName }}</span>
           </div>
           <div class="text-[10px] text-slate-600 flex justify-between">
+            <span>Engine:</span>
+            <span class="font-semibold truncate max-w-[110px]" :class="engineStatus.running ? 'text-emerald-600' : 'text-amber-600'">
+              {{ settingsForm.lightweight_mode ? 'Local llama.cpp' : 'Cloud provider' }}
+            </span>
+          </div>
+          <div class="text-[10px] text-slate-600 flex justify-between">
             <span>Skills:</span>
             <span class="font-semibold">{{ installedSkills.length }} installed</span>
           </div>
@@ -81,6 +87,14 @@
             <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">v{{ moduleVersion }}</span>
             <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-700 text-[10px] font-bold">FREE</span>
             <span class="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-bold">PRO</span>
+            <span
+              v-if="activeSection === 'chat' && settingsForm.lightweight_mode"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold"
+              title="Lightweight AI Mode: every answer comes from the llama.cpp engine running on this server."
+            >
+              <Cpu class="w-3 h-3" />
+              <span>Local engine</span>
+            </span>
           </div>
           <p class="text-[11px] text-slate-500 mt-0.5">{{ sectionSubtitle }}</p>
         </div>
@@ -425,6 +439,96 @@
 
       <!-- ============================ SETTINGS ============================ -->
       <div v-else-if="activeSection === 'settings'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Local LLM engine -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <Cpu class="w-3.5 h-3.5 text-emerald-600" />
+              <span>Local LLM Engine (llama.cpp)</span>
+              <span
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                :class="engineStatus.running ? 'bg-emerald-100 text-emerald-700' : engineStatus.installed ? 'bg-amber-100 text-amber-700' : 'bg-slate-200 text-slate-500'"
+              >{{ engineStatus.running ? 'Running' : engineStatus.installed ? 'Stopped' : 'Not installed' }}</span>
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button @click="loadEngine" :disabled="busy === 'engine'" class="np-btn-secondary" title="Refresh the engine status">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <button @click="runEngineSelfTest" :disabled="busy === 'engine'" class="np-btn-secondary" title="Send a probe prompt through the local model">
+                <Activity class="w-3.5 h-3.5" />
+                <span>Self-test</span>
+              </button>
+              <button
+                v-if="engineStatus.installed"
+                @click="controlEngine(engineStatus.running ? 'stop' : 'start')"
+                :disabled="busy === 'engine'"
+                class="np-btn-secondary"
+              >
+                <Power class="w-3.5 h-3.5" />
+                <span>{{ engineStatus.running ? 'Stop' : 'Start' }}</span>
+              </button>
+              <button
+                v-if="engineStatus.installed"
+                @click="controlEngine('restart')"
+                :disabled="busy === 'engine'"
+                class="np-btn-secondary"
+              >
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Restart</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-3">
+            <label class="flex items-start gap-2 cursor-pointer">
+              <input v-model="settingsForm.lightweight_mode" type="checkbox" class="rounded mt-0.5" />
+              <span>
+                <span class="text-[11px] font-semibold text-slate-800">Lightweight AI Mode</span>
+                <span class="block text-[10px] text-slate-500">
+                  Answer every request with the local model that runs inside this server. It is fast, private and
+                  needs no API key. Turn it off to use the cloud provider selected in the chat header.
+                </span>
+              </span>
+            </label>
+
+            <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2">
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Model</div>
+                <div class="text-[11px] font-semibold text-slate-800 truncate" :title="engineStatus.model_path">{{ engineStatus.alias || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Quantisation</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ engineStatus.quantization || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Context</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ engineStatus.context_size ? formatNumber(engineStatus.context_size) + ' tok' : '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Threads</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ engineStatus.threads || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Tool calls</div>
+                <div class="text-[11px] font-semibold" :class="engineStatus.supports_tools ? 'text-emerald-600' : 'text-slate-500'">
+                  {{ engineStatus.supports_tools ? 'Supported' : 'No' }}
+                </div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Endpoint</div>
+                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="engineStatus.base_url">{{ engineStatus.base_url || '—' }}</div>
+              </div>
+            </div>
+
+            <div class="text-[10px] text-slate-500 flex items-center gap-2">
+              <span class="font-semibold text-slate-600">Service:</span>
+              <span class="font-mono">{{ engineStatus.service_unit }}</span>
+              <span class="truncate">{{ engineStatus.detail }}</span>
+            </div>
+          </div>
+        </div>
+
         <!-- Providers -->
         <div class="np-card overflow-hidden">
           <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
@@ -577,11 +681,16 @@
           <div>
             <label class="block text-[11px] font-semibold text-slate-700 mb-1">Provider type</label>
             <select v-model="providerForm.kind" class="np-input">
+              <option value="local">Local (llama.cpp on this server)</option>
               <option value="anthropic">Anthropic (Claude)</option>
               <option value="openai">OpenAI compatible</option>
               <option value="ollama">Ollama (local)</option>
               <option value="custom">Custom endpoint</option>
             </select>
+            <p v-if="providerForm.kind === 'local'" class="text-[10px] text-slate-400 mt-1">
+              The built-in engine on this server. It needs no API key - the shared secret is read from
+              <span class="font-mono">/etc/nexopanel/llm.env</span>.
+            </p>
           </div>
           <div>
             <label class="block text-[11px] font-semibold text-slate-700 mb-1">API key</label>
@@ -713,10 +822,12 @@
 
 <script setup lang="ts">
 import {
+  Activity,
   ArrowUp,
   BookOpen,
   BrainCircuit,
   Check,
+  Cpu,
   Crown,
   Download,
   Eye,
@@ -727,6 +838,7 @@ import {
   Package,
   Plug,
   Plus,
+  Power,
   RefreshCw,
   Send,
   Settings2,
@@ -761,6 +873,20 @@ const skillsPayload = ref<any>({ installed: [], catalog: [] })
 const quota = ref<any>({ usage: {}, limits: {}, percent: {} })
 const models = ref<any[]>([])
 const chatops = ref<any>({ tools: [] })
+const engineStatus = ref<any>({
+  running: false,
+  installed: false,
+  enabled: true,
+  base_url: '',
+  alias: '',
+  model_path: '',
+  context_size: 0,
+  threads: 0,
+  detail: '',
+  models: [],
+  supports_tools: false,
+  service_unit: 'nexopanel-llm.service',
+})
 
 const settingsForm = reactive({
   system_prompt: '',
@@ -771,6 +897,7 @@ const settingsForm = reactive({
   history_limit: 40,
   chatops_enabled: true,
   destructive_allowed: false,
+  lightweight_mode: true,
   quota_input_tokens: 0,
   quota_output_tokens: 0,
   quota_requests: 0,
@@ -905,6 +1032,11 @@ async function loadChatops() {
   chatops.value = await apiFetch<any>('/ai/chatops')
 }
 
+async function loadEngine() {
+  const status = await apiFetch<any>('/ai/engine')
+  engineStatus.value = { ...engineStatus.value, ...status }
+}
+
 async function loadSettings() {
   const s = await apiFetch<any>('/ai/settings')
   settingsForm.system_prompt = s.system_prompt || ''
@@ -915,6 +1047,7 @@ async function loadSettings() {
   settingsForm.history_limit = s.history_limit ?? 40
   settingsForm.chatops_enabled = s.chatops_enabled ?? true
   settingsForm.destructive_allowed = s.destructive_allowed ?? false
+  settingsForm.lightweight_mode = s.lightweight_mode ?? true
   settingsForm.quota_input_tokens = s.quota_input_tokens ?? 0
   settingsForm.quota_output_tokens = s.quota_output_tokens ?? 0
   settingsForm.quota_requests = s.quota_requests ?? 0
@@ -934,6 +1067,7 @@ async function loadAll() {
       loadModels(),
       loadChatops(),
       loadSettings(),
+      loadEngine(),
     ])
   } catch (e: any) {
     fail(e)
@@ -1119,6 +1253,40 @@ async function saveSettings() {
   try {
     await apiFetch('/ai/settings', { method: 'PUT', body: { ...settingsForm } })
     notify('AI settings saved')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+// -------------------------------------------------------- Local engine
+async function runEngineSelfTest() {
+  busy.value = 'engine'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>('/ai/engine/self-test', { method: 'POST' })
+    if (res.ok) {
+      notify(`Local engine answered in ${res.elapsed_seconds}s: ${res.detail}`)
+    } else {
+      error.value = res.detail || 'The local engine did not answer.'
+    }
+    if (res.engine) engineStatus.value = { ...engineStatus.value, ...res.engine }
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function controlEngine(action: string) {
+  busy.value = 'engine'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>(`/ai/engine/control?action=${action}`, { method: 'POST' })
+    if (res.engine) engineStatus.value = { ...engineStatus.value, ...res.engine }
+    if (res.ok) notify(`Local engine: ${action} succeeded`)
+    else error.value = res.stderr || `The local engine could not be ${action}ed.`
   } catch (e: any) {
     fail(e)
   } finally {

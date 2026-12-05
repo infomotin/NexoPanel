@@ -27,7 +27,7 @@ from app.core.rbac import require_permission
 from app.core.security import secret_manager
 from app.db.models import AIMessage, AIConversation, AIProvider, AISkill, User
 from app.db.session import get_db
-from app.services import ai_agent, ai_chatops, ai_skills
+from app.services import ai_agent, ai_chatops, ai_local, ai_skills
 from app.services.executor import get_node_executor
 
 router = APIRouter(prefix="/ai", tags=["AI Assistant"])
@@ -62,7 +62,7 @@ class ProviderCreate(BaseModel):
     """Create a provider together with its API key."""
 
     name: str = Field(min_length=1, max_length=128)
-    kind: Literal["anthropic", "openai", "ollama", "custom"] = "anthropic"
+    kind: Literal["anthropic", "openai", "ollama", "custom", "local"] = "anthropic"
     api_key: str = Field(default="", max_length=4096)
     base_url: str = Field(default="", max_length=512)
     default_model: str = Field(default="", max_length=128)
@@ -76,7 +76,7 @@ class ProviderUpdate(BaseModel):
     """Update a provider. The API key is only changed when it is supplied."""
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    kind: Literal["anthropic", "openai", "ollama", "custom"] | None = None
+    kind: Literal["anthropic", "openai", "ollama", "custom", "local"] | None = None
     api_key: str | None = Field(default=None, max_length=4096)
     base_url: str | None = Field(default=None, max_length=512)
     default_model: str | None = Field(default=None, max_length=128)
@@ -119,6 +119,7 @@ class SettingsUpdate(BaseModel):
     history_limit: int | None = Field(default=None, ge=1, le=200)
     chatops_enabled: bool | None = None
     destructive_allowed: bool | None = None
+    lightweight_mode: bool | None = None
     quota_input_tokens: int | None = Field(default=None, ge=0)
     quota_output_tokens: int | None = Field(default=None, ge=0)
     quota_requests: int | None = Field(default=None, ge=0)
@@ -207,6 +208,26 @@ async def _clear_default_flag(db: AsyncSession, keep_id: int | None = None) -> N
             provider.is_default = False
 
 
+class _LocalProviderProxy:
+    """A minimal stand-in for an :class:`AIProvider` row.
+
+    The local engine is described by its runtime configuration rather than by
+    a database row, but :class:`ai_agent.ProviderClient` only needs the kind,
+    the base URL and the default model.
+    """
+
+    def __init__(self, kind: str, base_url: str, default_model: str) -> None:
+        self.kind = kind
+        self.base_url = base_url
+        self.default_model = default_model
+        self.models: list[str] = []
+        self.api_key_encrypted = ""
+        self.is_enabled = True
+        self.is_default = False
+        self.note = ""
+        self.created_at = None
+
+
 # --------------------------------------------------------------------------
 # Overview
 # --------------------------------------------------------------------------
@@ -226,6 +247,11 @@ async def get_overview(
     if default_provider is None and enabled_providers:
         default_provider = enabled_providers[0]
 
+    settings_row = await ai_agent.get_settings_row(db)
+    local_provider = next(
+        (p for p in providers if (p.kind or "").lower() == ai_local.LOCAL_PROVIDER_KIND), None
+    )
+
     return {
         "version": AI_MODULE_VERSION,
         "tier": "FREE",
@@ -234,6 +260,13 @@ async def get_overview(
         "providers": len(providers),
         "enabled_providers": len(enabled_providers),
         "default_provider": _provider_payload(default_provider) if default_provider else None,
+        "lightweight_mode": bool(settings_row.lightweight_mode),
+        "local_engine": {
+            "configured": local_provider is not None,
+            "provider_id": local_provider.id if local_provider else None,
+            "base_url": ai_local.engine_base_url(),
+            "alias": ai_local.engine_alias(),
+        },
         "conversations": len(conversations),
         "skills": len(skills),
         "enabled_skills": len([s for s in skills if s.is_enabled]),
@@ -529,13 +562,25 @@ async def chat(
     """Send a message to the assistant and run the tool loop.
 
     The message is stored, the matching skills are injected into the system
-    prompt, and the provider is called. When no provider is configured the
-    endpoint returns a clear error instead of failing silently.
+    prompt, and the provider is called. When no cloud provider is configured
+    the built-in local llama.cpp engine is used, so the assistant works out of
+    the box without an API key.
     """
     settings_row = await ai_agent.get_settings_row(db)
+    lightweight = bool(settings_row.lightweight_mode)
 
     provider: AIProvider | None = None
-    if body.provider_id:
+    if lightweight and ai_local.engine_available():
+        # Lightweight AI mode: always answer from the local engine.
+        provider = await ai_local.find_local_provider(db)
+        if provider is None:
+            provider = await ai_local.ensure_local_provider(db)
+            if provider is not None:
+                # Persist the built-in provider immediately: it must survive a
+                # failed completion, otherwise the next request would create
+                # it again.
+                await db.commit()
+    elif body.provider_id:
         provider = await db.get(AIProvider, body.provider_id)
         if provider is None:
             raise HTTPException(status_code=404, detail="Provider not found")
@@ -545,12 +590,19 @@ async def chat(
         provider = await ai_agent.get_default_provider(db)
 
     if provider is None:
+        # No cloud provider is configured: fall back to the local engine.
+        provider = await ai_local.ensure_local_provider(db)
+        if provider is not None:
+            await db.commit()
+
+    if provider is None:
         raise HTTPException(
             status_code=409,
             detail="No AI provider is configured. Add one in the Providers tab.",
         )
 
-    if (provider.kind or "").lower() != "ollama" and not ai_agent.decrypt_provider_key(provider):
+    is_local = (provider.kind or "").lower() == ai_local.LOCAL_PROVIDER_KIND
+    if not is_local and (provider.kind or "").lower() != "ollama" and not ai_agent.decrypt_provider_key(provider):
         raise HTTPException(
             status_code=409,
             detail=f"Provider '{provider.name}' has no API key configured. "
@@ -599,10 +651,12 @@ async def chat(
     )
 
     # The history is collected *before* the new turn is stored so the current
-    # message is not repeated in the context window.
-    history = await ai_agent.conversation_messages(
-        db, conversation.id, limit=int(settings_row.history_limit or 40)
-    )
+    # message is not repeated in the context window. The local engine has a
+    # small context window, so its history is capped much lower.
+    history_limit = int(settings_row.history_limit or 40)
+    if is_local:
+        history_limit = min(history_limit, 8)
+    history = await ai_agent.conversation_messages(db, conversation.id, limit=history_limit)
 
     db.add(user_msg)
     await db.flush()
@@ -850,6 +904,114 @@ async def get_quota(
 
 
 # --------------------------------------------------------------------------
+# Local LLM engine (llama.cpp)
+# --------------------------------------------------------------------------
+@router.get("/engine")
+async def get_local_engine(
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The state of the built-in llama.cpp inference engine."""
+    status = await ai_local.probe_engine()
+    settings_row = await ai_agent.get_settings_row(db)
+    provider = await ai_local.find_local_provider(db)
+    return {
+        **status,
+        "lightweight_mode": bool(settings_row.lightweight_mode),
+        "provider": _provider_payload(provider) if provider else None,
+        "service_unit": ai_local.LLM_SERVICE_UNIT,
+    }
+
+
+@router.post("/engine/self-test")
+async def run_local_engine_self_test(
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """Send a tiny prompt through the local engine to verify it end to end."""
+    import time as _time
+
+    status = await ai_local.probe_engine()
+    if not status["running"]:
+        return {
+            "ok": False,
+            "detail": status["detail"] or "The local engine is not running.",
+            "engine": status,
+        }
+
+    started = _time.monotonic()
+    try:
+        response = await ai_agent.ProviderClient(
+            _LocalProviderProxy(
+                kind=ai_local.LOCAL_PROVIDER_KIND,
+                base_url=status["base_url"],
+                default_model=status["alias"],
+            ),
+            ai_local.engine_api_key(),
+        ).complete(
+            model=status["alias"] or ai_local.DEFAULT_LOCAL_ALIAS,
+            system="You are a connectivity probe. Answer with the single word: ready",
+            messages=[{"role": "user", "content": "Say ready."}],
+            tools=[],
+            temperature=0.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - report the failure to the operator
+        return {
+            "ok": False,
+            "detail": f"The local engine did not answer: {exc}",
+            "engine": status,
+        }
+
+    elapsed = round(_time.monotonic() - started, 3)
+    return {
+        "ok": bool(response.content.strip()),
+        "detail": response.content.strip()[:200] or "The local engine answered with an empty message.",
+        "elapsed_seconds": elapsed,
+        "input_tokens": response.input_tokens,
+        "output_tokens": response.output_tokens,
+        "engine": status,
+    }
+
+
+@router.post("/engine/control")
+async def control_local_engine(
+    request: Request,
+    action: str = Query(default="status", pattern=r"^(status|start|stop|restart|is-active)$"),
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Start, stop or restart the local inference engine."""
+    executor = get_node_executor()
+    cmd = ["/bin/systemctl", action, ai_local.LLM_SERVICE_UNIT]
+    result = await executor.run_command(cmd, timeout=60)
+    status = await ai_local.probe_engine()
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action=f"ai.engine.{action}",
+        target_resource=ai_local.LLM_SERVICE_UNIT,
+        after_state={
+            "ok": result.ok,
+            "running": status["running"],
+            "stdout": (result.stdout or "").strip()[:200],
+            "stderr": (result.stderr or "").strip()[:200],
+        },
+        status="success" if result.ok else "failed",
+    )
+    await db.commit()
+
+    return {
+        "action": action,
+        "ok": result.ok,
+        "stdout": (result.stdout or "").strip(),
+        "stderr": (result.stderr or "").strip(),
+        "engine": status,
+    }
+
+
+# --------------------------------------------------------------------------
 # Models
 # --------------------------------------------------------------------------
 @router.get("/models")
@@ -871,6 +1033,7 @@ async def list_models(
     return {
         "default_provider_id": settings_row.default_provider_id,
         "default_model": settings_row.default_model,
+        "lightweight_mode": bool(settings_row.lightweight_mode),
         "providers": [
             {
                 "provider_id": provider.id,
@@ -952,6 +1115,7 @@ async def get_ai_settings(
         "history_limit": settings_row.history_limit,
         "chatops_enabled": settings_row.chatops_enabled,
         "destructive_allowed": settings_row.destructive_allowed,
+        "lightweight_mode": settings_row.lightweight_mode,
         "quota_input_tokens": settings_row.quota_input_tokens,
         "quota_output_tokens": settings_row.quota_output_tokens,
         "quota_requests": settings_row.quota_requests,
@@ -976,6 +1140,7 @@ async def update_ai_settings(
         "temperature": settings_row.temperature,
         "chatops_enabled": settings_row.chatops_enabled,
         "destructive_allowed": settings_row.destructive_allowed,
+        "lightweight_mode": settings_row.lightweight_mode,
     }
 
     if body.system_prompt is not None:
@@ -999,6 +1164,8 @@ async def update_ai_settings(
         settings_row.chatops_enabled = body.chatops_enabled
     if body.destructive_allowed is not None:
         settings_row.destructive_allowed = body.destructive_allowed
+    if body.lightweight_mode is not None:
+        settings_row.lightweight_mode = body.lightweight_mode
     if body.quota_input_tokens is not None:
         settings_row.quota_input_tokens = body.quota_input_tokens
     if body.quota_output_tokens is not None:
@@ -1021,6 +1188,7 @@ async def update_ai_settings(
             "temperature": settings_row.temperature,
             "chatops_enabled": settings_row.chatops_enabled,
             "destructive_allowed": settings_row.destructive_allowed,
+            "lightweight_mode": settings_row.lightweight_mode,
         },
     )
     await db.commit()

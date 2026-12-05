@@ -93,6 +93,10 @@ class Settings(BaseSettings):
     GITHUB_REPO: str = "infomotin/NexoPanel"
     GITHUB_TOKEN: str | None = None
 
+    # The built-in local llama.cpp inference engine. It is used as the
+    # default AI engine whenever it is installed on the host.
+    LOCAL_ENGINE_ENABLED: bool = True
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

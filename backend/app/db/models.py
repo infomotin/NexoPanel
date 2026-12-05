@@ -531,6 +531,7 @@ class AISettings(Base):
     history_limit: Mapped[int] = mapped_column(Integer, default=40, nullable=False)
     chatops_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     destructive_allowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    lightweight_mode: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     quota_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     quota_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     quota_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
