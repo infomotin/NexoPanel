@@ -131,6 +131,22 @@ ALLOWED_LOG_PREFIXES: tuple[str, ...] = (
     "/var/log/fail2ban/",
 )
 
+# Scheduled task scripts. The unprivileged worker writes the task scripts
+# here; the daemon is the only component that may execute them, because only
+# the daemon can drop to the account the operator selected for the task.
+CRON_SCRIPT_DIR = os.environ.get("NEXOPANEL_CRON_SCRIPT_DIR", "/var/lib/nexopanel/cron/scripts")
+CRON_SCRIPT_PREFIXES: tuple[str, ...] = (f"{CRON_SCRIPT_DIR.rstrip('/')}/",)
+
+# Accounts a scheduled task may run as. ``root`` keeps the daemon's own
+# privileges, every other account is dropped to with the target uid/gid.
+CRON_EXEC_USERS: tuple[str, ...] = ("root", "www-data", "nexopanel")
+
+# Interpreters a task script may use.
+CRON_INTERPRETERS: dict[str, str] = {
+    "bash": "/bin/bash",
+    "python": "/usr/bin/python3",
+}
+
 # Root-only scratch directory is no longer needed: the control plane performs
 # archive handling in-process (tarfile) and downloads through the API worker.
 
@@ -1429,6 +1445,58 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             proc.kill()
             await proc.wait()  # reap the child; otherwise it lingers as a zombie
             return {"returncode": 124, "stdout": "", "stderr": "Command timed out"}
+        return {
+            "returncode": proc.returncode or 0,
+            "stdout": out_b.decode("utf-8", errors="replace"),
+            "stderr": err_b.decode("utf-8", errors="replace"),
+        }
+
+    if op == "run_script":
+        path_str = str(payload.get("path", ""))
+        script_type = str(payload.get("script_type", "bash"))
+        user = str(payload.get("user", ""))
+        timeout = min(int(payload.get("timeout", 300)), 600)
+        if script_type not in CRON_INTERPRETERS:
+            return {"returncode": 126, "stdout": "", "stderr": f"Unsupported script type: {script_type}"}
+        if user not in CRON_EXEC_USERS:
+            return {"returncode": 126, "stdout": "", "stderr": f"Execute user not permitted: {user}"}
+        if not _is_allowed_path(path_str, CRON_SCRIPT_PREFIXES):
+            return {"returncode": 126, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        if not target.is_file():
+            return {"returncode": 127, "stdout": "", "stderr": "Task script not found"}
+        try:
+            account = pwd.getpwnam(user)
+        except KeyError:
+            return {"returncode": 126, "stdout": "", "stderr": f"Unknown execute user: {user}"}
+        proc_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": account.pw_dir or "/tmp",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "SHELL": "/bin/bash",
+        }
+        interpreter = CRON_INTERPRETERS[script_type]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                interpreter,
+                str(target),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=proc_env,
+                cwd=str(target.parent),
+                user=account.pw_uid,
+                group=account.pw_gid,
+                extra_groups=[account.pw_gid],
+            )
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            return {"returncode": 127, "stdout": "", "stderr": f"Could not start the task script: {exc}"}
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()  # reap the child; otherwise it lingers as a zombie
+            return {"returncode": 124, "stdout": "", "stderr": "Task script timed out"}
         return {
             "returncode": proc.returncode or 0,
             "stdout": out_b.decode("utf-8", errors="replace"),

@@ -101,6 +101,16 @@ class Settings(BaseSettings):
     # installed on the host and the operator enabled agentic mode.
     AGENT_ENGINE_ENABLED: bool = True
 
+    # Scheduled task scripts. The panel writes them here as the unprivileged
+    # `nexopanel` user; the privileged daemon executes them under the
+    # operator-selected account (root / www-data / nexopanel).
+    CRON_SCRIPT_DIR: Path = Path("/var/lib/nexopanel/cron/scripts")
+
+    # Timezone used to interpret cron schedules. An empty value means "follow
+    # the host's local timezone", which is what an operator expects when they
+    # pick "Daily at 01:30".
+    TIMEZONE: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

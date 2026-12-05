@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ALL_PERMISSIONS
 from app.core.security import hash_password
-from app.db.models import AIProvider, AISkill, PanelSetting, Role, User
+from app.db.models import AIProvider, AISkill, CronScript, PanelSetting, Role, User
 from app.db.session import Base, engine
 from app.services.ai_skills import SKILL_CATALOG
 
@@ -17,6 +17,7 @@ async def init_db_schema() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # Lightweight additive column migration for existing SQLite deployments
+        schedule_type_added = False
         for col_sql in (
             "ALTER TABLE ftp_accounts ADD COLUMN password_encrypted TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE ftp_accounts ADD COLUMN note VARCHAR(255) NOT NULL DEFAULT ''",
@@ -32,9 +33,43 @@ async def init_db_schema() -> None:
             "ALTER TABLE ai_settings ADD COLUMN agent_timeout INTEGER NOT NULL DEFAULT 900",
             # The id of the OpenCode agent session behind a conversation.
             "ALTER TABLE ai_conversations ADD COLUMN agent_session_id VARCHAR(128) NOT NULL DEFAULT ''",
+            # The Cron module gained the aaPanel-style task editor (execute
+            # cycle builder, execute user, script body) after the first
+            # release that carried the table.
+            "ALTER TABLE cron_jobs ADD COLUMN schedule_type VARCHAR(16) NOT NULL DEFAULT 'day'",
+            "ALTER TABLE cron_jobs ADD COLUMN schedule_time VARCHAR(16) NOT NULL DEFAULT '01:30'",
+            "ALTER TABLE cron_jobs ADD COLUMN week_days VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE cron_jobs ADD COLUMN month_days VARCHAR(64) NOT NULL DEFAULT ''",
+            # Tasks that existed before the task editor keep running
+            # unprivileged; only newly created tasks may opt into root.
+            "ALTER TABLE cron_jobs ADD COLUMN execute_user VARCHAR(32) NOT NULL DEFAULT 'nexopanel'",
+            "ALTER TABLE cron_jobs ADD COLUMN script_type VARCHAR(16) NOT NULL DEFAULT 'bash'",
+            "ALTER TABLE cron_jobs ADD COLUMN script_content TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE cron_jobs ADD COLUMN script_id INTEGER",
+            "ALTER TABLE cron_jobs ADD COLUMN multiple_executions BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE cron_jobs ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE cron_jobs ADD COLUMN backup_to VARCHAR(255) NOT NULL DEFAULT ''",
+            "ALTER TABLE cron_jobs ADD COLUMN category VARCHAR(64) NOT NULL DEFAULT 'system'",
+            "ALTER TABLE cron_jobs ADD COLUMN remark VARCHAR(255) NOT NULL DEFAULT ''",
         ):
             try:
                 await conn.execute(text(col_sql))
+                if "ADD COLUMN schedule_type" in col_sql:
+                    schedule_type_added = True
+            except Exception:
+                pass
+
+        # Tasks that existed before the task editor carry a hand-written cron
+        # expression. Mark them as "custom" once, so the editor does not
+        # silently replace their schedule with the default daily cycle.
+        if schedule_type_added:
+            try:
+                await conn.execute(
+                    text(
+                        "UPDATE cron_jobs SET schedule_type = 'custom' "
+                        "WHERE schedule <> '30 1 * * *'"
+                    )
+                )
             except Exception:
                 pass
 
@@ -207,6 +242,32 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
                     is_enabled=True,
                     is_default=False,
                     note="OpenCode CLI agent running on this server (no API key required).",
+                )
+            )
+
+    # 9. The built-in script library of the Cron module. The operator gets a
+    #    small catalogue of ready-made maintenance scripts they can edit,
+    #    duplicate or remove.
+    from app.services.cron_library import BUILTIN_SCRIPTS
+
+    for entry in BUILTIN_SCRIPTS:
+        existing = (
+            await db.execute(
+                select(CronScript).where(
+                    CronScript.name == entry["name"],
+                    CronScript.is_builtin.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                CronScript(
+                    name=entry["name"],
+                    script_type=entry["script_type"],
+                    return_type=entry["return_type"],
+                    remark=entry["remark"],
+                    content=entry["content"],
+                    is_builtin=True,
                 )
             )
 

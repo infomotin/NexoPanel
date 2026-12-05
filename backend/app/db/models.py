@@ -369,6 +369,25 @@ class TrustedIp(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class CronScript(Base):
+    """A reusable script stored in the operator's script library."""
+
+    __tablename__ = "cron_scripts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    script_type: Mapped[str] = mapped_column(String(16), default="bash", nullable=False)  # bash | python
+    return_type: Mapped[str] = mapped_column(String(16), default="string", nullable=False)  # string | float
+    remark: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
 class CronJob(Base):
     __tablename__ = "cron_jobs"
 
@@ -383,6 +402,44 @@ class CronJob(Base):
     last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_output: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    # --- Advanced scheduling (the aaPanel-style task editor) ---------------
+    # `schedule` stays the canonical 5-field cron expression; the fields below
+    # describe *how* the operator picked it so the UI can round-trip the
+    # choice (minute / hour / day / week / month).
+    schedule_type: Mapped[str] = mapped_column(String(16), default="day", nullable=False)
+    schedule_time: Mapped[str] = mapped_column(String(16), default="01:30", nullable=False)
+    week_days: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    month_days: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    # Empty/``nexopanel`` means "run unprivileged"; ``root`` and ``www-data``
+    # are executed through the privileged daemon.
+    execute_user: Mapped[str] = mapped_column(String(32), default="nexopanel", nullable=False)
+    script_type: Mapped[str] = mapped_column(String(16), default="bash", nullable=False)  # bash | python
+    script_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    script_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    multiple_executions: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    backup_to: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    category: Mapped[str] = mapped_column(String(64), default="system", nullable=False)
+    remark: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+
+
+class CronLog(Base):
+    """One execution record for a scheduled task or a library script."""
+
+    __tablename__ = "cron_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    script_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    task_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    trigger: Mapped[str] = mapped_column(String(16), default="schedule", nullable=False)
+    execute_user: Mapped[str] = mapped_column(String(32), default="nexopanel", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    exit_code: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
 
 class FileTrashItem(Base):

@@ -55,6 +55,24 @@ class NodeExecutor(ABC):
         group: str | None = None,
     ) -> ExecutionResult: ...
 
+    async def run_script(
+        self,
+        path: str,
+        script_type: str = "bash",
+        user: str = "nexopanel",
+        timeout: int = 300,
+    ) -> ExecutionResult:
+        """Execute a stored task script under *user*.
+
+        Only the privileged daemon can change the execution account, so the
+        default implementation refuses to run the script at all.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Running a task script under another account requires the privileged daemon",
+        )
+
     @abstractmethod
     async def read_mail_config_file(self, path: str) -> bytes: ...
 
@@ -217,6 +235,67 @@ class LocalNodeExecutor(NodeExecutor):
         if env is not None:
             payload["env"] = env
         return await self._send_daemon_request(payload, timeout=timeout)
+
+    async def run_script(
+        self,
+        path: str,
+        script_type: str = "bash",
+        user: str = "nexopanel",
+        timeout: int = 300,
+    ) -> ExecutionResult:
+        """Execute a stored task script under *user* via the root daemon.
+
+        The daemon owns the privilege drop (root / www-data / nexopanel). When
+        the daemon socket is unavailable the script is executed directly by
+        the current process instead - which keeps single-user development
+        installs working, at the cost of the requested account being ignored.
+        """
+        payload: dict[str, Any] = {
+            "op": "run_script",
+            "path": path,
+            "script_type": script_type,
+            "user": user,
+            "timeout": timeout,
+        }
+        if not self.use_mock and not self.socket_path.exists():
+            return await self._run_script_locally(path, script_type, timeout)
+        return await self._send_daemon_request(payload, timeout=timeout + 10)
+
+    async def _run_script_locally(
+        self,
+        path: str,
+        script_type: str,
+        timeout: int,
+    ) -> ExecutionResult:
+        """Fallback execution path used when the privileged daemon is absent."""
+        interpreter = "/usr/bin/python3" if script_type == "python" else "/bin/bash"
+        proc_env = os.environ.copy()
+        proc_env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                interpreter,
+                path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=proc_env,
+            )
+        except FileNotFoundError:
+            return ExecutionResult(
+                returncode=127,
+                stdout="",
+                stderr=f"Interpreter not found: {interpreter}",
+            )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return ExecutionResult(returncode=124, stdout="", stderr="Script timed out")
+        return ExecutionResult(
+            returncode=proc.returncode or 0,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+        )
 
     async def write_privileged_file(
         self,

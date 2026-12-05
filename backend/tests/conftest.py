@@ -40,6 +40,9 @@ os.environ["NEXOPANEL_AGENT_ENGINE_ENABLED"] = "false"
 _TEST_STATE_DIR = Path(tempfile.mkdtemp(prefix="nexopanel-test-state-"))
 os.environ["NEXOPANEL_DATABASE_PATH"] = str(_TEST_STATE_DIR / "panel.db")
 os.environ["NEXOPANEL_MASTER_KEY_PATH"] = str(_TEST_STATE_DIR / "master.key")
+# Scheduled task scripts must never be written into the live panel's script
+# directory while the test suite runs.
+os.environ["NEXOPANEL_CRON_SCRIPT_DIR"] = str(_TEST_STATE_DIR / "cron-scripts")
 
 from app.core.config import settings
 from app.db.bootstrap import seed_defaults

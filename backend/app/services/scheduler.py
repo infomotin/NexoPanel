@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -22,6 +24,35 @@ _scheduler: Any = None
 
 AUTO_BACKUP_KEY_PREFIX = "db_auto_backup:"
 DEFAULT_AUTO_BACKUP_SCHEDULE = "0 3 * * *"
+
+
+def system_timezone() -> Any:
+    """The timezone cron schedules are interpreted in.
+
+    An operator who picks "Daily at 01:30" expects their own wall clock, not
+    UTC, so the scheduler follows the host timezone unless the operator
+    explicitly configured one.
+    """
+    configured = (settings.TIMEZONE or "").strip()
+    if configured:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(configured)
+        except Exception:
+            logger.warning("Unknown timezone %r, falling back to the host timezone", configured)
+    try:
+        from zoneinfo import ZoneInfo
+
+        localtime = Path("/etc/localtime")
+        if localtime.is_symlink():
+            target = os.readlink(localtime)
+            marker = "/zoneinfo/"
+            if marker in target:
+                return ZoneInfo(target.split(marker, 1)[1])
+        return ZoneInfo(os.environ.get("TZ") or "UTC")
+    except Exception:
+        return "UTC"
 
 
 def _job_id(job_id: int) -> str:
@@ -46,7 +77,7 @@ async def _run_scheduled_job(job_id: int) -> None:
 def _trigger_for(expression: str) -> Any:
     from apscheduler.triggers.cron import CronTrigger
 
-    return CronTrigger.from_crontab(expression)
+    return CronTrigger.from_crontab(expression, timezone=system_timezone())
 
 
 def validate_cron_expression(expression: str) -> bool:
@@ -145,6 +176,10 @@ def schedule_job(job: CronJob) -> None:
     except ValueError:
         logger.warning("Invalid cron expression for job %s: %r", job.id, job.schedule)
         return
+    # A task with "multiple executions" enabled may overlap with its own
+    # previous run; by default APScheduler skips a trigger while the previous
+    # run is still active.
+    multiple = bool(getattr(job, "multiple_executions", False))
     _scheduler.add_job(
         _run_scheduled_job,
         trigger,
@@ -152,7 +187,8 @@ def schedule_job(job: CronJob) -> None:
         id=_job_id(job.id),
         replace_existing=True,
         misfire_grace_time=60,
-        coalesce=True,
+        coalesce=not multiple,
+        max_instances=5 if multiple else 1,
     )
 
 
@@ -176,13 +212,14 @@ async def start_scheduler() -> None:
         logger.warning("APScheduler is not installed; cron jobs will not run automatically")
         return
 
-    scheduler = AsyncIOScheduler(timezone="UTC")
+    scheduler = AsyncIOScheduler(timezone=system_timezone())
     async with AsyncSessionLocal() as db:
         jobs = (
             (await db.execute(select(CronJob).where(CronJob.is_enabled.is_(True)))).scalars().all()
         )
         for job in jobs:
             try:
+                multiple = bool(getattr(job, "multiple_executions", False))
                 scheduler.add_job(
                     _run_scheduled_job,
                     _trigger_for(job.schedule),
@@ -190,7 +227,8 @@ async def start_scheduler() -> None:
                     id=_job_id(job.id),
                     replace_existing=True,
                     misfire_grace_time=60,
-                    coalesce=True,
+                    coalesce=not multiple,
+                    max_instances=5 if multiple else 1,
                 )
             except ValueError:
                 logger.warning("Skipping job %s with invalid cron expression", job.id)

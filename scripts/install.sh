@@ -122,8 +122,11 @@ if ! id -u vmail >/dev/null 2>&1; then
   useradd --system --gid vmail --home-dir /var/mail/vhosts --no-create-home --shell /usr/sbin/nologin vmail
 fi
 
-mkdir -p "$NEXOPANEL_HOME" "$NEXOPANEL_DATA" "$NEXOPANEL_ETC" "$NEXOPANEL_RUN" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" /var/www/acme-challenge/.well-known/acme-challenge /var/mail/vhosts
+mkdir -p "$NEXOPANEL_HOME" "$NEXOPANEL_DATA" "$NEXOPANEL_DATA/cron/scripts" "$NEXOPANEL_ETC" "$NEXOPANEL_RUN" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" /var/www/acme-challenge/.well-known/acme-challenge /var/mail/vhosts
 chown -R nexopanel:nexopanel "$NEXOPANEL_DATA" "$NEXOPANEL_LOG" "$NEXOPANEL_BACKUP" "$NEXOPANEL_RUN"
+# Scheduled task scripts are executed by other accounts (www-data), so the
+# directory must be traversable and the scripts themselves readable.
+chmod 0755 "$NEXOPANEL_DATA/cron" "$NEXOPANEL_DATA/cron/scripts"
 chown vmail:vmail /var/mail/vhosts
 chmod 0750 /var/mail/vhosts
 chown root:nexopanel "$NEXOPANEL_ETC"
