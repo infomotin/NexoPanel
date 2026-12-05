@@ -1,0 +1,1130 @@
+<template>
+  <div class="bg-white rounded-lg border border-slate-200 shadow-sm flex min-h-[calc(100vh-7.5rem)] overflow-hidden text-xs">
+    <!-- ===================== Left Navigation Sidebar ===================== -->
+    <aside class="w-56 shrink-0 border-r border-slate-200 bg-slate-50/70 py-3 flex flex-col">
+      <div class="px-4 pb-3 mb-2 border-b border-slate-200">
+        <div class="flex items-center gap-2 font-bold text-slate-900 text-sm">
+          <BrainCircuit class="w-4 h-4 text-emerald-600" />
+          <span>AI</span>
+          <span class="ml-auto px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[9px] font-bold">v{{ moduleVersion }}</span>
+        </div>
+        <p class="text-[10px] text-slate-500 mt-0.5 font-medium">Chat · Skills · Quota · Models · ChatOps</p>
+        <div class="flex items-center gap-1.5 mt-2">
+          <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-bold">FREE</span>
+          <span class="px-1.5 py-0.5 rounded bg-slate-800 text-white text-[9px] font-bold">PRO</span>
+          <button
+            @click="showUpgradeModal = true"
+            class="ml-auto text-[10px] font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2"
+          >Upgrade now</button>
+        </div>
+      </div>
+
+      <nav class="space-y-0.5 px-2">
+        <button
+          v-for="item in navSections"
+          :key="item.key"
+          @click="switchSection(item.key)"
+          :class="activeSection === item.key
+            ? 'text-emerald-700 bg-emerald-50/80 border-r-2 border-emerald-600 font-semibold'
+            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'"
+          class="w-full flex items-center gap-2 text-left px-2 py-2.5 transition-colors rounded-l"
+        >
+          <component :is="item.icon" class="w-3.5 h-3.5 shrink-0" />
+          <span class="truncate">{{ item.label }}</span>
+          <span
+            v-if="item.key === 'skills' && installedSkills.length"
+            class="ml-auto px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-semibold"
+          >{{ installedSkills.length }}</span>
+          <span
+            v-else-if="item.key === 'settings' && providers.length"
+            class="ml-auto px-1.5 py-0.5 rounded-full bg-slate-200/80 text-slate-700 text-[10px] font-medium"
+          >{{ providers.length }}</span>
+        </button>
+      </nav>
+
+      <div class="mx-3 mt-auto pt-4 space-y-2">
+        <div class="rounded border border-slate-200 bg-white p-2.5 space-y-1.5 shadow-2xs">
+          <div class="flex items-center justify-between">
+            <span class="text-[10px] font-medium text-slate-500">Assistant</span>
+            <span class="inline-flex items-center gap-1 text-[10px] font-semibold" :class="providers.length ? 'text-emerald-600' : 'text-amber-600'">
+              <span class="w-2 h-2 rounded-full" :class="providers.length ? 'bg-emerald-500' : 'bg-amber-500'"></span>
+              {{ providers.length ? 'Ready' : 'No provider' }}
+            </span>
+          </div>
+          <div class="text-[10px] text-slate-600 flex justify-between">
+            <span>Provider:</span>
+            <span class="font-semibold truncate max-w-[110px]">{{ activeProviderName }}</span>
+          </div>
+          <div class="text-[10px] text-slate-600 flex justify-between">
+            <span>Skills:</span>
+            <span class="font-semibold">{{ installedSkills.length }} installed</span>
+          </div>
+        </div>
+        <button
+          @click="loadAll"
+          :disabled="busy === 'load'"
+          class="w-full flex items-center justify-center gap-1.5 rounded border bg-white py-1.5 px-2 text-[11px] font-medium text-slate-600 border-slate-200 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <RefreshCw class="w-3 h-3" />
+          <span>Refresh</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ===================== Main Content Area ===================== -->
+    <div class="flex-1 flex flex-col min-w-0">
+      <!-- Top Action Bar -->
+      <div class="flex flex-wrap items-start justify-between gap-3 px-5 py-3 border-b border-slate-200">
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-sm font-bold text-slate-900">{{ sectionTitle }}</h1>
+            <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">v{{ moduleVersion }}</span>
+            <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-700 text-[10px] font-bold">FREE</span>
+            <span class="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-bold">PRO</span>
+          </div>
+          <p class="text-[11px] text-slate-500 mt-0.5">{{ sectionSubtitle }}</p>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <select v-if="activeSection === 'chat'" v-model="selectedProviderId" class="np-input w-40">
+            <option :value="null">Auto provider</option>
+            <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+          <select v-if="activeSection === 'chat'" v-model="selectedModel" class="np-input w-44">
+            <option value="">Default model</option>
+            <option v-for="m in availableModels" :key="m" :value="m">{{ m }}</option>
+          </select>
+          <select
+            v-if="activeSection === 'chat'"
+            v-model="chatType"
+            class="np-input w-36"
+            title="Session type. Website sessions unlock the aaPanel Site Design skill."
+          >
+            <option value="general">General</option>
+            <option value="website">Website</option>
+          </select>
+          <button
+            @click="showUpgradeModal = true"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded transition-colors"
+          >
+            <Crown class="w-3.5 h-3.5" />
+            <span>Upgrade now</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="error" class="mx-5 mt-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-700 font-medium">
+        {{ error }}
+      </div>
+
+      <!-- ============================== CHAT ============================== -->
+      <div v-if="activeSection === 'chat'" class="flex-1 flex min-h-0">
+        <!-- Chat History -->
+        <div class="w-60 shrink-0 border-r border-slate-200 bg-slate-50/50 flex flex-col min-h-0">
+          <div class="p-3 border-b border-slate-200">
+            <button @click="newChat" class="np-btn-primary w-full justify-center">
+              <Plus class="w-3.5 h-3.5" />
+              <span>New Chat</span>
+            </button>
+          </div>
+          <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
+            <div class="px-2 pt-1 pb-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">Chat History</div>
+            <div
+              v-for="c in conversations"
+              :key="c.id"
+              class="group flex items-center gap-1.5 px-2 py-2 rounded cursor-pointer transition-colors"
+              :class="currentConversationId === c.id ? 'bg-emerald-50 text-emerald-800' : 'text-slate-600 hover:bg-slate-100'"
+              @click="selectConversation(c.id)"
+            >
+              <MessageSquare class="w-3.5 h-3.5 shrink-0 opacity-70" />
+              <span class="truncate flex-1 text-[11px]">{{ c.title }}</span>
+              <button
+                @click.stop="deleteConversation(c.id)"
+                class="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-600 transition-opacity"
+                title="Delete chat"
+              >
+                <Trash2 class="w-3 h-3" />
+              </button>
+            </div>
+            <div v-if="!conversations.length" class="px-2 py-4 text-[11px] text-slate-400 text-center">
+              No chats yet. Start a new one.
+            </div>
+          </div>
+        </div>
+
+        <!-- Chat Thread -->
+        <div class="flex-1 flex flex-col min-w-0 min-h-0">
+          <div class="flex-1 overflow-y-auto p-5 space-y-4">
+            <!-- Empty state -->
+            <div v-if="!messages.length" class="h-full flex flex-col items-center justify-center text-center py-10">
+              <div class="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center mb-3">
+                <Sparkles class="w-6 h-6 text-emerald-600" />
+              </div>
+              <h2 class="text-base font-bold text-slate-900">AI Assistant</h2>
+              <p class="text-xs text-slate-500 mt-1">Hi, How can I help you?</p>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 mt-6 w-full max-w-3xl">
+                <button
+                  v-for="prompt in suggestedPrompts"
+                  :key="prompt"
+                  @click="usePrompt(prompt)"
+                  class="text-left px-3 py-2.5 rounded-lg border border-slate-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/40 transition-colors shadow-2xs"
+                >
+                  <span class="text-[11px] text-slate-700 leading-snug">{{ prompt }}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Messages -->
+            <div v-else class="space-y-4 max-w-4xl">
+              <div
+                v-for="m in messages"
+                :key="m.id"
+                class="flex gap-2.5"
+                :class="m.role === 'user' ? 'justify-end' : 'justify-start'"
+              >
+                <div
+                  v-if="m.role !== 'user'"
+                  class="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0 mt-0.5"
+                >
+                  <Sparkles class="w-3 h-3 text-emerald-600" />
+                </div>
+                <div
+                  class="rounded-lg px-3 py-2 max-w-[80%] leading-relaxed whitespace-pre-wrap break-words"
+                  :class="m.role === 'user'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-50 border border-slate-200 text-slate-800'"
+                >{{ m.content }}</div>
+              </div>
+
+              <div v-if="sending" class="flex gap-2.5 items-center text-slate-400 text-[11px]">
+                <div class="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <Loader2 class="w-3 h-3 text-emerald-600 animate-spin" />
+                </div>
+                <span>AI Assistant is working…</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Composer -->
+          <div class="border-t border-slate-200 p-3 space-y-2">
+            <div class="flex items-end gap-2">
+              <textarea
+                v-model="chatInput"
+                @keydown.enter.exact.prevent="sendMessage"
+                rows="2"
+                placeholder="Ask the AI Assistant about your server… (Enter to send)"
+                class="np-input resize-none leading-relaxed"
+              ></textarea>
+              <button @click="sendMessage" :disabled="sending || !chatInput.trim()" class="np-btn-primary h-auto py-2.5">
+                <Loader2 v-if="sending" class="w-3.5 h-3.5 animate-spin" />
+                <Send v-else class="w-3.5 h-3.5" />
+                <span>Send</span>
+              </button>
+            </div>
+            <!-- Disclaimer -->
+            <p class="text-[10px] text-slate-400 leading-relaxed border-t border-slate-100 pt-2">
+              {{ disclaimer }}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================= SKILLS ============================= -->
+      <div v-else-if="activeSection === 'skills'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-xs font-bold text-slate-900">Installed Skill Packs</h2>
+            <p class="text-[11px] text-slate-500 mt-0.5">
+              A skill is a playbook the assistant follows when your request matches it.
+            </p>
+          </div>
+          <button @click="showImportModal = true" class="np-btn-primary">
+            <Download class="w-3.5 h-3.5" />
+            <span>Import Skill Pack</span>
+          </button>
+        </div>
+
+        <div v-if="!installedSkills.length" class="np-card p-6 text-center text-slate-500 text-[11px]">
+          No skill packs installed. Use <span class="font-semibold">Import Skill Pack</span> to add one.
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div v-for="skill in installedSkills" :key="skill.id" class="np-card p-3.5 flex flex-col gap-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <BookOpen class="w-3.5 h-3.5 text-emerald-600" />
+                <span class="text-[12px] font-bold text-slate-900">{{ skill.name }}</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  @click="toggleSkill(skill)"
+                  class="relative w-8 h-4 rounded-full transition-colors"
+                  :class="skill.is_enabled ? 'bg-emerald-500' : 'bg-slate-300'"
+                  :title="skill.is_enabled ? 'Disable skill' : 'Enable skill'"
+                >
+                  <span
+                    class="absolute top-0.5 w-3 h-3 rounded-full bg-white transition-all"
+                    :class="skill.is_enabled ? 'left-4' : 'left-0.5'"
+                  ></span>
+                </button>
+                <button @click="removeSkill(skill)" class="text-slate-400 hover:text-rose-600" title="Remove skill">
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <p class="text-[11px] text-slate-600 leading-relaxed">{{ skill.description }}</p>
+            <div>
+              <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1">Trigger keywords</div>
+              <div class="flex flex-wrap gap-1">
+                <span
+                  v-for="kw in skill.trigger_keywords"
+                  :key="kw"
+                  class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium"
+                >{{ kw }}</span>
+                <span v-if="!skill.trigger_keywords?.length" class="text-[10px] text-slate-400">None</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================= QUOTA ============================= -->
+      <div v-else-if="activeSection === 'quota'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="np-card p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold text-slate-800">Input tokens</span>
+              <ArrowUp class="w-3.5 h-3.5 text-emerald-600" />
+            </div>
+            <div class="text-xl font-bold text-slate-900">{{ formatNumber(quota.usage?.input_tokens || 0) }}</div>
+            <div class="text-[10px] text-slate-500">Limit: {{ quota.limits?.input_tokens ? formatNumber(quota.limits.input_tokens) : 'Unlimited' }}</div>
+            <div class="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+              <div class="h-full bg-emerald-500" :style="{ width: `${quota.percent?.input_tokens || 0}%` }"></div>
+            </div>
+          </div>
+          <div class="np-card p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold text-slate-800">Output tokens</span>
+              <ArrowUp class="w-3.5 h-3.5 text-emerald-600 rotate-90" />
+            </div>
+            <div class="text-xl font-bold text-slate-900">{{ formatNumber(quota.usage?.output_tokens || 0) }}</div>
+            <div class="text-[10px] text-slate-500">Limit: {{ quota.limits?.output_tokens ? formatNumber(quota.limits.output_tokens) : 'Unlimited' }}</div>
+            <div class="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+              <div class="h-full bg-emerald-500" :style="{ width: `${quota.percent?.output_tokens || 0}%` }"></div>
+            </div>
+          </div>
+          <div class="np-card p-4 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-bold text-slate-800">Requests</span>
+              <MessageSquare class="w-3.5 h-3.5 text-emerald-600" />
+            </div>
+            <div class="text-xl font-bold text-slate-900">{{ formatNumber(quota.usage?.requests || 0) }}</div>
+            <div class="text-[10px] text-slate-500">Limit: {{ quota.limits?.requests ? formatNumber(quota.limits.requests) : 'Unlimited' }}</div>
+            <div class="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+              <div class="h-full bg-emerald-500" :style="{ width: `${quota.percent?.requests || 0}%` }"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="np-card p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold text-slate-800">Quota window</span>
+            <span class="text-[10px] text-slate-500">Rolling {{ quota.window_days || 30 }} day(s)</span>
+          </div>
+          <div class="text-[11px] text-slate-600">
+            Usage is measured over the last <span class="font-semibold">{{ quota.window_days || 30 }}</span> days.
+            A limit of <span class="font-semibold">0</span> means unlimited.
+          </div>
+          <div class="text-[11px] text-slate-600">
+            Total tokens consumed: <span class="font-semibold">{{ formatNumber(quota.usage?.total_tokens || 0) }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================= MODELS ============================= -->
+      <div v-else-if="activeSection === 'models'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span>Available Models</span>
+            <span class="text-[10px] text-slate-500">{{ models.length }} provider(s)</span>
+          </div>
+          <div v-if="!models.length" class="p-6 text-center text-[11px] text-slate-500">
+            No provider configured yet. Add one in <span class="font-semibold">Settings</span> to list models.
+          </div>
+          <div v-for="entry in models" :key="entry.provider_id" class="border-b border-slate-100 last:border-0">
+            <div class="px-4 py-2.5 flex items-center gap-2 bg-slate-50/60">
+              <span class="text-[11px] font-bold text-slate-800">{{ entry.provider }}</span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[9px] font-semibold uppercase">{{ entry.kind }}</span>
+              <span v-if="entry.is_default" class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">DEFAULT</span>
+              <span v-if="!entry.is_enabled" class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-bold">DISABLED</span>
+            </div>
+            <div class="px-4 py-2 flex flex-wrap gap-1.5">
+              <span
+                v-for="m in entry.models"
+                :key="m"
+                class="px-2 py-1 rounded border border-slate-200 bg-white text-[10px] font-mono text-slate-700"
+              >{{ m }}</span>
+              <span v-if="!entry.models.length" class="text-[10px] text-slate-400">No models reported by this provider.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================= CHATOPS ============================= -->
+      <div v-else-if="activeSection === 'chatops'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <div class="np-card p-3 flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <TerminalSquare class="w-4 h-4 text-emerald-600" />
+            <div>
+              <div class="text-[11px] font-bold text-slate-800">ChatOps</div>
+              <div class="text-[10px] text-slate-500">
+                {{ chatops.enabled ? 'Enabled' : 'Disabled' }} ·
+                destructive actions are {{ chatops.destructive_allowed ? 'allowed' : 'blocked' }}
+              </div>
+            </div>
+          </div>
+          <button @click="loadChatops" class="np-btn-secondary">
+            <RefreshCw class="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs">Tools</div>
+          <table class="np-table w-full">
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>Description</th>
+                <th>Type</th>
+                <th class="text-right">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="tool in chatops.tools || []" :key="tool.name">
+                <td class="font-mono text-[11px] font-semibold text-slate-800">{{ tool.name }}</td>
+                <td class="text-[11px] text-slate-600">{{ tool.description }}</td>
+                <td>
+                  <span
+                    class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                    :class="tool.destructive ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'"
+                  >{{ tool.destructive ? 'Destructive' : 'Read-only' }}</span>
+                </td>
+                <td class="text-right">
+                  <span
+                    class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                    :class="tool.available ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
+                  >{{ tool.available ? 'Available' : 'Locked' }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ============================ SETTINGS ============================ -->
+      <div v-else-if="activeSection === 'settings'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Providers -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span>Model Providers</span>
+            <button @click="openProviderModal()" class="np-btn-primary">
+              <Plus class="w-3.5 h-3.5" />
+              <span>Add Provider</span>
+            </button>
+          </div>
+          <div v-if="!providers.length" class="p-6 text-center text-[11px] text-slate-500">
+            No provider configured yet. Add one with its API key to enable the assistant.
+          </div>
+          <table v-else class="np-table w-full">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>API Key</th>
+                <th>Default model</th>
+                <th>Status</th>
+                <th class="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in providers" :key="p.id">
+                <td class="font-semibold text-slate-800">
+                  {{ p.name }}
+                  <span v-if="p.is_default" class="ml-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">DEFAULT</span>
+                </td>
+                <td class="uppercase text-[10px] text-slate-600">{{ p.kind }}</td>
+                <td class="font-mono text-[10px] text-slate-500">
+                  {{ p.has_api_key ? p.api_key_hint : '—' }}
+                </td>
+                <td class="text-[11px] text-slate-600">{{ p.default_model || '—' }}</td>
+                <td>
+                  <span
+                    class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                    :class="p.is_enabled ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
+                  >{{ p.is_enabled ? 'Enabled' : 'Disabled' }}</span>
+                </td>
+                <td class="text-right whitespace-nowrap">
+                  <button @click="openProviderModal(p)" class="text-slate-500 hover:text-emerald-600" title="Edit">
+                    <Settings2 class="w-3.5 h-3.5 inline" />
+                  </button>
+                  <button @click="testProvider(p)" class="text-slate-500 hover:text-emerald-600 ml-2" title="Test connection">
+                    <Plug class="w-3.5 h-3.5 inline" />
+                  </button>
+                  <button @click="deleteProvider(p)" class="text-slate-500 hover:text-rose-600 ml-2" title="Delete">
+                    <Trash2 class="w-3.5 h-3.5 inline" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Assistant configuration -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span>Assistant Configuration</span>
+            <button @click="saveSettings" :disabled="busy === 'settings'" class="np-btn-primary">
+              <Check class="w-3.5 h-3.5" />
+              <span>Save</span>
+            </button>
+          </div>
+          <div class="p-4 space-y-4">
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-700 mb-1">System prompt</label>
+              <textarea
+                v-model="settingsForm.system_prompt"
+                rows="5"
+                placeholder="Leave empty to use the built-in terminal-agent instructions."
+                class="np-input resize-y leading-relaxed font-mono text-[11px]"
+              ></textarea>
+              <p class="text-[10px] text-slate-400 mt-1">
+                The assistant behaves like a terminal agent: it gathers real facts through the ChatOps tools before answering.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Default provider</label>
+                <select v-model.number="settingsForm.default_provider_id" class="np-input">
+                  <option :value="null">Auto</option>
+                  <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Default model</label>
+                <input v-model="settingsForm.default_model" class="np-input" placeholder="e.g. claude-sonnet-4-5" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Temperature ({{ settingsForm.temperature }})</label>
+                <input v-model.number="settingsForm.temperature" type="range" min="0" max="2" step="0.1" class="w-full" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Max tool iterations</label>
+                <input v-model.number="settingsForm.max_iterations" type="number" min="1" max="24" class="np-input" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">History limit</label>
+                <input v-model.number="settingsForm.history_limit" type="number" min="1" max="200" class="np-input" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Quota window (days)</label>
+                <input v-model.number="settingsForm.quota_window_days" type="number" min="1" max="365" class="np-input" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Request quota (0 = unlimited)</label>
+                <input v-model.number="settingsForm.quota_requests" type="number" min="0" class="np-input" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">Input token quota</label>
+                <input v-model.number="settingsForm.quota_input_tokens" type="number" min="0" class="np-input" />
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input v-model="settingsForm.chatops_enabled" type="checkbox" class="rounded" />
+                <span class="text-[11px] text-slate-700">Enable ChatOps tools</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input v-model="settingsForm.destructive_allowed" type="checkbox" class="rounded" />
+                <span class="text-[11px] text-slate-700">
+                  Allow destructive actions
+                  <span class="text-slate-400">(service control, container actions, shell commands)</span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== Provider Modal ===================== -->
+    <div v-if="showProviderModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-md overflow-hidden">
+        <div class="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+          <span class="text-xs font-bold text-slate-900">{{ editingProviderId ? 'Edit Provider' : 'Add Provider' }}</span>
+          <button @click="showProviderModal = false" class="text-slate-400 hover:text-slate-700">
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <div class="p-4 space-y-3">
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">Name</label>
+            <input v-model="providerForm.name" class="np-input" placeholder="e.g. Anthropic Main" />
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">Provider type</label>
+            <select v-model="providerForm.kind" class="np-input">
+              <option value="anthropic">Anthropic (Claude)</option>
+              <option value="openai">OpenAI compatible</option>
+              <option value="ollama">Ollama (local)</option>
+              <option value="custom">Custom endpoint</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">API key</label>
+            <div class="relative">
+              <input
+                v-model="providerForm.api_key"
+                :type="showApiKey ? 'text' : 'password'"
+                class="np-input pr-8"
+                :placeholder="editingProviderId ? 'Leave empty to keep the current key' : 'Paste the provider API key'"
+                autocomplete="off"
+              />
+              <button
+                type="button"
+                @click="showApiKey = !showApiKey"
+                class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+              >
+                <EyeOff v-if="showApiKey" class="w-3.5 h-3.5" />
+                <Eye v-else class="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <p class="text-[10px] text-slate-400 mt-1">The key is encrypted with the panel master key and is never shown again.</p>
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">Base URL</label>
+            <input v-model="providerForm.base_url" class="np-input" placeholder="https://api.anthropic.com" />
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">Default model</label>
+            <input v-model="providerForm.default_model" class="np-input" placeholder="claude-sonnet-4-5" />
+          </div>
+          <div class="flex items-center gap-4 pt-1">
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="providerForm.is_enabled" type="checkbox" class="rounded" />
+              <span class="text-[11px] text-slate-700">Enabled</span>
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="providerForm.is_default" type="checkbox" class="rounded" />
+              <span class="text-[11px] text-slate-700">Default provider</span>
+            </label>
+          </div>
+        </div>
+        <div class="px-4 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50">
+          <button @click="showProviderModal = false" class="np-btn-secondary">Cancel</button>
+          <button @click="saveProvider" :disabled="busy === 'provider'" class="np-btn-primary">
+            <Check class="w-3.5 h-3.5" />
+            <span>{{ editingProviderId ? 'Save changes' : 'Add provider' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== Import Skill Pack Modal ===================== -->
+    <div v-if="showImportModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[80vh]">
+        <div class="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
+          <span class="text-xs font-bold text-slate-900">Import Skill Pack</span>
+          <button @click="showImportModal = false" class="text-slate-400 hover:text-slate-700">
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <div class="p-4 space-y-3 overflow-y-auto">
+          <div v-for="pack in catalog" :key="pack.slug" class="rounded-lg border border-slate-200 p-3.5 space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <Package class="w-3.5 h-3.5 text-emerald-600" />
+                <span class="text-[12px] font-bold text-slate-900">{{ pack.name }}</span>
+              </div>
+              <button
+                @click="importSkill(pack.slug)"
+                :disabled="pack.installed || busy === 'import'"
+                class="np-btn-secondary"
+              >
+                <Check v-if="pack.installed" class="w-3.5 h-3.5" />
+                <Download v-else class="w-3.5 h-3.5" />
+                <span>{{ pack.installed ? 'Installed' : 'Import' }}</span>
+              </button>
+            </div>
+            <p class="text-[11px] text-slate-600 leading-relaxed">{{ pack.description }}</p>
+            <div>
+              <div class="text-[10px] font-semibold uppercase tracking-wide text-slate-400 mb-1">Trigger keywords</div>
+              <div class="flex flex-wrap gap-1">
+                <span
+                  v-for="kw in pack.trigger_keywords"
+                  :key="kw"
+                  class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium"
+                >{{ kw }}</span>
+              </div>
+            </div>
+          </div>
+          <div v-if="!catalog.length" class="py-6 text-center text-[11px] text-slate-500">
+            No skill packs available in the catalog.
+          </div>
+        </div>
+        <div class="px-4 py-3 border-t border-slate-200 flex items-center justify-end bg-slate-50">
+          <button @click="showImportModal = false" class="np-btn-secondary">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== Upgrade Modal ===================== -->
+    <div v-if="showUpgradeModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-sm overflow-hidden">
+        <div class="px-4 py-4 text-center border-b border-slate-200">
+          <div class="w-10 h-10 rounded-xl bg-slate-800 text-white flex items-center justify-center mx-auto mb-2">
+            <Crown class="w-5 h-5" />
+          </div>
+          <div class="text-sm font-bold text-slate-900">Upgrade to PRO</div>
+          <p class="text-[11px] text-slate-500 mt-1">
+            You are on the FREE tier of the AI module (v{{ moduleVersion }}). PRO unlocks higher quotas and
+            additional model providers.
+          </p>
+        </div>
+        <ul class="px-4 py-3 space-y-1.5 text-[11px] text-slate-600">
+          <li class="flex items-center gap-2"><Check class="w-3.5 h-3.5 text-emerald-600" /> Higher token and request quotas</li>
+          <li class="flex items-center gap-2"><Check class="w-3.5 h-3.5 text-emerald-600" /> More model providers and models</li>
+          <li class="flex items-center gap-2"><Check class="w-3.5 h-3.5 text-emerald-600" /> Extended ChatOps capabilities</li>
+        </ul>
+        <div class="px-4 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50">
+          <button @click="showUpgradeModal = false" class="np-btn-secondary">Not now</button>
+          <button @click="showUpgradeModal = false" class="np-btn-primary">
+            <Crown class="w-3.5 h-3.5" />
+            <span>Upgrade now</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import {
+  ArrowUp,
+  BookOpen,
+  BrainCircuit,
+  Check,
+  Crown,
+  Download,
+  Eye,
+  EyeOff,
+  Gauge,
+  Loader2,
+  MessageSquare,
+  Package,
+  Plug,
+  Plus,
+  RefreshCw,
+  Send,
+  Settings2,
+  Sparkles,
+  TerminalSquare,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-vue-next'
+
+type Section = 'chat' | 'skills' | 'quota' | 'models' | 'chatops' | 'settings'
+
+const { apiFetch } = useApi()
+
+const moduleVersion = ref('8.0.8')
+const activeSection = ref<Section>('chat')
+const busy = ref('')
+const error = ref('')
+
+const overview = ref<any>(null)
+const providers = ref<any[]>([])
+const conversations = ref<any[]>([])
+const currentConversationId = ref<number | null>(null)
+const messages = ref<any[]>([])
+const chatInput = ref('')
+const sending = ref(false)
+const selectedProviderId = ref<number | null>(null)
+const selectedModel = ref('')
+const chatType = ref<'general' | 'website'>('general')
+
+const skillsPayload = ref<any>({ installed: [], catalog: [] })
+const quota = ref<any>({ usage: {}, limits: {}, percent: {} })
+const models = ref<any[]>([])
+const chatops = ref<any>({ tools: [] })
+
+const settingsForm = reactive({
+  system_prompt: '',
+  default_provider_id: null as number | null,
+  default_model: '',
+  temperature: 0.2,
+  max_iterations: 8,
+  history_limit: 40,
+  chatops_enabled: true,
+  destructive_allowed: false,
+  quota_input_tokens: 0,
+  quota_output_tokens: 0,
+  quota_requests: 0,
+  quota_window_days: 30,
+})
+
+const showProviderModal = ref(false)
+const editingProviderId = ref<number | null>(null)
+const showApiKey = ref(false)
+const providerForm = reactive({
+  name: '',
+  kind: 'anthropic',
+  api_key: '',
+  base_url: '',
+  default_model: '',
+  is_enabled: true,
+  is_default: false,
+})
+
+const showImportModal = ref(false)
+const showUpgradeModal = ref(false)
+
+const navSections = [
+  { key: 'chat' as Section, label: 'Chat', icon: MessageSquare },
+  { key: 'skills' as Section, label: 'Skills', icon: BookOpen },
+  { key: 'quota' as Section, label: 'Quota', icon: Gauge },
+  { key: 'models' as Section, label: 'Models', icon: Zap },
+  { key: 'chatops' as Section, label: 'ChatOps', icon: TerminalSquare },
+  { key: 'settings' as Section, label: 'Settings', icon: Settings2 },
+]
+
+const sectionTitle = computed(() => {
+  const found = navSections.find((s) => s.key === activeSection.value)
+  return found ? found.label : 'AI'
+})
+
+const sectionSubtitle = computed(() => {
+  switch (activeSection.value) {
+    case 'chat':
+      return 'Talk to the AI Assistant about this server.'
+    case 'skills':
+      return 'Import skill packs that teach the assistant how to handle specific tasks.'
+    case 'quota':
+      return 'Token and request consumption for the current quota window.'
+    case 'models':
+      return 'The models exposed by each configured provider.'
+    case 'chatops':
+      return 'The operational tools the assistant can run on this server.'
+    case 'settings':
+      return 'Model providers and assistant configuration.'
+    default:
+      return ''
+  }
+})
+
+const installedSkills = computed(() => skillsPayload.value.installed || [])
+const catalog = computed(() => skillsPayload.value.catalog || [])
+const suggestedPrompts = computed(() => overview.value?.suggested_prompts || [])
+const disclaimer = computed(
+  () =>
+    overview.value?.disclaimer ||
+    'Content generated by AI is for reference only. You are solely responsible for any judgments and actions based on it.'
+)
+const activeProviderName = computed(() => {
+  const selected = providers.value.find((p) => p.id === selectedProviderId.value)
+  if (selected) return selected.name
+  const fallback = providers.value.find((p) => p.is_default) || providers.value[0]
+  return fallback ? fallback.name : 'Not configured'
+})
+const availableModels = computed(() => {
+  const selected = providers.value.find((p) => p.id === selectedProviderId.value)
+  if (selected) return selected.models || []
+  const fallback = providers.value.find((p) => p.is_default) || providers.value[0]
+  return fallback ? fallback.models || [] : []
+})
+
+function formatNumber(value: number) {
+  return Number(value || 0).toLocaleString('en-US')
+}
+
+function notify(msg: string) {
+  error.value = ''
+  const el = document.getElementById('np-toast')
+  if (el) {
+    el.textContent = msg
+    el.classList.remove('hidden')
+    setTimeout(() => el.classList.add('hidden'), 3500)
+  }
+}
+
+function fail(e: any) {
+  error.value = e?.message || String(e)
+}
+
+function switchSection(key: Section) {
+  activeSection.value = key
+  if (key === 'quota') loadQuota()
+  if (key === 'models') loadModels()
+  if (key === 'chatops') loadChatops()
+  if (key === 'skills') loadSkills()
+  if (key === 'settings') loadSettings()
+}
+
+async function loadOverview() {
+  const ov = await apiFetch<any>('/ai/overview')
+  overview.value = ov
+  if (ov?.version) moduleVersion.value = ov.version
+}
+
+async function loadProviders() {
+  providers.value = await apiFetch<any[]>('/ai/providers')
+}
+
+async function loadConversations() {
+  conversations.value = await apiFetch<any[]>('/ai/conversations')
+}
+
+async function loadSkills() {
+  skillsPayload.value = await apiFetch<any>('/ai/skills')
+}
+
+async function loadQuota() {
+  quota.value = await apiFetch<any>('/ai/quota')
+}
+
+async function loadModels() {
+  const res = await apiFetch<any>('/ai/models')
+  models.value = res.providers || []
+}
+
+async function loadChatops() {
+  chatops.value = await apiFetch<any>('/ai/chatops')
+}
+
+async function loadSettings() {
+  const s = await apiFetch<any>('/ai/settings')
+  settingsForm.system_prompt = s.system_prompt || ''
+  settingsForm.default_provider_id = s.default_provider_id ?? null
+  settingsForm.default_model = s.default_model || ''
+  settingsForm.temperature = s.temperature ?? 0.2
+  settingsForm.max_iterations = s.max_iterations ?? 8
+  settingsForm.history_limit = s.history_limit ?? 40
+  settingsForm.chatops_enabled = s.chatops_enabled ?? true
+  settingsForm.destructive_allowed = s.destructive_allowed ?? false
+  settingsForm.quota_input_tokens = s.quota_input_tokens ?? 0
+  settingsForm.quota_output_tokens = s.quota_output_tokens ?? 0
+  settingsForm.quota_requests = s.quota_requests ?? 0
+  settingsForm.quota_window_days = s.quota_window_days ?? 30
+}
+
+async function loadAll() {
+  busy.value = 'load'
+  error.value = ''
+  try {
+    await Promise.all([
+      loadOverview(),
+      loadProviders(),
+      loadConversations(),
+      loadSkills(),
+      loadQuota(),
+      loadModels(),
+      loadChatops(),
+      loadSettings(),
+    ])
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+// ---------------------------------------------------------------- Chat
+function newChat() {
+  currentConversationId.value = null
+  messages.value = []
+  chatInput.value = ''
+}
+
+function usePrompt(prompt: string) {
+  chatInput.value = prompt
+  sendMessage()
+}
+
+async function selectConversation(id: number) {
+  currentConversationId.value = id
+  try {
+    const conv = await apiFetch<any>(`/ai/conversations/${id}`)
+    messages.value = conv.messages || []
+  } catch (e: any) {
+    fail(e)
+  }
+}
+
+async function deleteConversation(id: number) {
+  try {
+    await apiFetch(`/ai/conversations/${id}`, { method: 'DELETE' })
+    if (currentConversationId.value === id) newChat()
+    await loadConversations()
+    notify('Chat deleted')
+  } catch (e: any) {
+    fail(e)
+  }
+}
+
+async function sendMessage() {
+  const text = chatInput.value.trim()
+  if (!text || sending.value) return
+
+  sending.value = true
+  error.value = ''
+  chatInput.value = ''
+  messages.value.push({ id: `local-${Date.now()}`, role: 'user', content: text })
+
+  try {
+    const res = await apiFetch<any>('/ai/chat', {
+      method: 'POST',
+      body: {
+        conversation_id: currentConversationId.value,
+        message: text,
+        provider_id: selectedProviderId.value,
+        model: selectedModel.value || '',
+        chat_type: chatType.value,
+      },
+    })
+    currentConversationId.value = res.conversation_id
+    messages.value.push(res.message)
+    await loadConversations()
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    sending.value = false
+  }
+}
+
+// ------------------------------------------------------------- Skills
+async function importSkill(slug: string) {
+  busy.value = 'import'
+  try {
+    await apiFetch('/ai/skills/import', { method: 'POST', body: { slug } })
+    await loadSkills()
+    notify('Skill pack imported')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function toggleSkill(skill: any) {
+  try {
+    await apiFetch(`/ai/skills/${skill.id}`, {
+      method: 'PUT',
+      body: { is_enabled: !skill.is_enabled },
+    })
+    await loadSkills()
+  } catch (e: any) {
+    fail(e)
+  }
+}
+
+async function removeSkill(skill: any) {
+  try {
+    await apiFetch(`/ai/skills/${skill.id}`, { method: 'DELETE' })
+    await loadSkills()
+    notify('Skill pack removed')
+  } catch (e: any) {
+    fail(e)
+  }
+}
+
+// ---------------------------------------------------------- Providers
+function openProviderModal(provider: any = null) {
+  editingProviderId.value = provider?.id ?? null
+  providerForm.name = provider?.name || ''
+  providerForm.kind = provider?.kind || 'anthropic'
+  providerForm.api_key = ''
+  providerForm.base_url = provider?.base_url || ''
+  providerForm.default_model = provider?.default_model || ''
+  providerForm.is_enabled = provider?.is_enabled ?? true
+  providerForm.is_default = provider?.is_default ?? false
+  showApiKey.value = false
+  showProviderModal.value = true
+}
+
+async function saveProvider() {
+  if (!providerForm.name.trim()) {
+    error.value = 'Provider name is required'
+    return
+  }
+  busy.value = 'provider'
+  try {
+    const body: any = {
+      name: providerForm.name.trim(),
+      kind: providerForm.kind,
+      base_url: providerForm.base_url.trim(),
+      default_model: providerForm.default_model.trim(),
+      is_enabled: providerForm.is_enabled,
+      is_default: providerForm.is_default,
+    }
+    if (providerForm.api_key.trim()) body.api_key = providerForm.api_key.trim()
+
+    if (editingProviderId.value) {
+      await apiFetch(`/ai/providers/${editingProviderId.value}`, { method: 'PUT', body })
+    } else {
+      await apiFetch('/ai/providers', { method: 'POST', body })
+    }
+    showProviderModal.value = false
+    await loadProviders()
+    await loadOverview()
+    notify(editingProviderId.value ? 'Provider updated' : 'Provider added')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function deleteProvider(provider: any) {
+  if (!confirm(`Delete provider "${provider.name}"? Its API key is removed with it.`)) return
+  try {
+    await apiFetch(`/ai/providers/${provider.id}`, { method: 'DELETE' })
+    await loadProviders()
+    await loadOverview()
+    notify('Provider deleted')
+  } catch (e: any) {
+    fail(e)
+  }
+}
+
+async function testProvider(provider: any) {
+  busy.value = 'test'
+  try {
+    const res = await apiFetch<any>(`/ai/providers/${provider.id}/test`, { method: 'POST' })
+    if (res.ok) notify(res.detail || 'Provider is reachable')
+    else error.value = res.detail || 'Provider is not reachable'
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+// ------------------------------------------------------------ Settings
+async function saveSettings() {
+  busy.value = 'settings'
+  try {
+    await apiFetch('/ai/settings', { method: 'PUT', body: { ...settingsForm } })
+    notify('AI settings saved')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+onMounted(loadAll)
+</script>

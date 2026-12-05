@@ -8,6 +8,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -424,5 +425,118 @@ class FtpLogEntry(Base):
     status: Mapped[str] = mapped_column(String(32), default="Success", nullable=False)
     in_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     out_time: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# AI assistant
+# ---------------------------------------------------------------------------
+class AIProvider(Base):
+    """An upstream model provider (Anthropic, OpenAI-compatible, Ollama, ...).
+
+    The API key is stored encrypted with the panel master key and is never
+    returned by the API; only a masked hint is exposed so an operator can
+    tell which key is configured.
+    """
+
+    __tablename__ = "ai_providers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), default="anthropic", nullable=False)
+    base_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    api_key_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    default_model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    models: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    note: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AIConversation(Base):
+    """A chat thread between the operator and the assistant."""
+
+    __tablename__ = "ai_conversations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    title: Mapped[str] = mapped_column(String(255), default="New Chat", nullable=False)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    chat_type: Mapped[str] = mapped_column(String(32), default="general", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    messages: Mapped[list["AIMessage"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="AIMessage.id",
+    )
+
+class AIMessage(Base):
+    """A single message inside a conversation."""
+
+    __tablename__ = "ai_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("ai_conversations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), default="user", nullable=False)  # user | assistant | system | tool
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tool_calls: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    conversation: Mapped[AIConversation] = relationship(back_populates="messages")
+
+
+class AISkill(Base):
+    """A reusable skill pack that is injected into the system prompt when
+    the operator's request matches it."""
+
+    __tablename__ = "ai_skills"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    slug: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    trigger_keywords: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), default="catalog", nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AISettings(Base):
+    """Singleton row holding the assistant's global configuration."""
+
+    __tablename__ = "ai_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    system_prompt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    default_provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    temperature: Mapped[float] = mapped_column(Float, default=0.2, nullable=False)
+    max_iterations: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    history_limit: Mapped[int] = mapped_column(Integer, default=40, nullable=False)
+    chatops_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    destructive_allowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    quota_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quota_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quota_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quota_window_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
 
 

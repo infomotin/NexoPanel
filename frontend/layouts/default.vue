@@ -107,6 +107,7 @@
 import {
   Activity,
   Archive,
+  BrainCircuit,
   Clock,
   Container,
   Cpu,
@@ -155,6 +156,7 @@ const navItems = [
   { label: 'Firewall', to: '/firewall', icon: Flame, perm: 'firewall:read' },
   { label: 'Packages', to: '/packages', icon: Package, perm: 'packages:read' },
   { label: 'Security & Audit', to: '/security', icon: ShieldCheck, perm: 'security:read' },
+  { label: 'AI', to: '/ai', icon: BrainCircuit, perm: 'ai:read' },
   { label: 'RBAC & Users', to: '/rbac', icon: Users, perm: 'rbac:read' },
   { label: 'Settings', to: '/settings', icon: Settings, perm: 'settings:read' },
 ]

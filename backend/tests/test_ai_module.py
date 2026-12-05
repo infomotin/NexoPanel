@@ -1,0 +1,665 @@
+"""Tests for the AI assistant module.
+
+Covers the pure helpers (skill matching, key masking, system-prompt
+assembly), the provider CRUD surface with API-key redaction, the chat
+lifecycle, and the quota / models / ChatOps / settings endpoints.
+"""
+from __future__ import annotations
+
+import pytest
+from httpx import AsyncClient
+
+from app.services import ai_skills
+from app.services.ai_agent import (
+    build_system_prompt,
+    mask_secret,
+    provider_models,
+)
+
+
+# --------------------------------------------------------------------------
+# Pure helpers
+# --------------------------------------------------------------------------
+def test_mask_secret_never_returns_the_whole_key():
+    key = "sk-ant-api03-ABCDEFGHIJKLMNOP"
+    masked = mask_secret(key)
+    assert masked != key
+    assert key not in masked
+    assert masked.startswith("sk-a")
+    assert masked.endswith("OP")
+    # Only the first four and the last two characters survive.
+    assert masked == "sk-a...OP"
+
+def test_mask_secret_handles_short_and_empty_values():
+    assert mask_secret("") == ""
+    assert mask_secret("abc") == "***"
+
+
+def test_skill_catalog_contains_the_three_aapanel_packs():
+    slugs = {pack.slug for pack in ai_skills.SKILL_CATALOG}
+    assert slugs == {
+        "aapanel-wordpress",
+        "aapanel-site-design",
+        "aapanel-website-troubleshoot",
+    }
+    names = {pack.name for pack in ai_skills.SKILL_CATALOG}
+    assert "aaPanel WordPress" in names
+    assert "aaPanel Site Design" in names
+    assert "aaPanel Website-Troubleshoot" in names
+
+
+def test_skill_catalog_descriptions_mention_the_trigger_keywords():
+    catalog = ai_skills.catalog_by_slug()
+    wordpress = catalog["aapanel-wordpress"]
+    assert "WordPress" in wordpress.description
+    assert "WP-CLI" in wordpress.description
+    assert "PHP version detection" in wordpress.description
+    for keyword in ("WordPress", "WP", "deploy WP", "install WP", "WP theme", "WP plugin", "create site"):
+        assert keyword in wordpress.description
+
+    design = catalog["aapanel-site-design"]
+    assert "UI spec" in design.description
+    assert "static front-end" in design.description
+    assert "chat_type=website" in design.description
+    assert "NOT for" in design.description
+
+    troubleshoot = catalog["aapanel-website-troubleshoot"]
+    for keyword in ("site down", "502", "500", "403", "404", "blank page", "access denied"):
+        assert keyword in troubleshoot.description
+
+
+def test_matching_skills_matches_case_insensitively_on_trigger_keywords():
+    packs = list(ai_skills.SKILL_CATALOG)
+    matched = ai_skills.matching_skills("My Docker container is down", packs)
+    assert matched == []
+
+    matched = ai_skills.matching_skills("The website is not opening", packs)
+    assert "aapanel-website-troubleshoot" in {pack.slug for pack in matched}
+
+    matched = ai_skills.matching_skills("please install WP for my site", packs)
+    assert "aapanel-wordpress" in {pack.slug for pack in matched}
+
+    matched = ai_skills.matching_skills("design a landing page for my portfolio", packs)
+    assert "aapanel-site-design" in {pack.slug for pack in matched}
+
+
+@pytest.mark.parametrize(
+    "prompt,expected",
+    [
+        ("Generate a website traffic report", None),
+        ("Docker MySQL container status is abnormal", "aapanel-website-troubleshoot"),
+        ("View server resource usage", None),
+        ("Nginx service cannot start", "aapanel-website-troubleshoot"),
+        ("Check Docker running status", None),
+        ("MySQL service status is abnormal", "aapanel-website-troubleshoot"),
+        ("Panel MySQL database connection failed", "aapanel-website-troubleshoot"),
+        ("What should I do if CPU and disk load are too high?", None),
+        ("Run a server health check", None),
+    ],
+)
+def test_matching_skills_routes_the_suggested_prompts(prompt: str, expected: str | None):
+    packs = list(ai_skills.SKILL_CATALOG)
+    slugs = {pack.slug for pack in ai_skills.matching_skills(prompt, packs)}
+    if expected is None:
+        assert slugs == set()
+    else:
+        assert expected in slugs
+
+
+def test_matching_skills_returns_nothing_for_an_empty_request():
+    assert ai_skills.matching_skills("", list(ai_skills.SKILL_CATALOG)) == []
+    assert ai_skills.matching_skills("hello there", list(ai_skills.SKILL_CATALOG)) == []
+
+
+def test_build_system_prompt_layers_the_agent_context():
+    class FakeSettings:
+        system_prompt = ""
+        max_iterations = 8
+
+    class FakeSkill:
+        slug = "aapanel-wordpress"
+        name = "aaPanel WordPress"
+        content = "Follow the WP-CLI playbook."
+        trigger_keywords = ["WordPress"]
+
+    prompt = build_system_prompt(
+        FakeSettings(),
+        [FakeSkill()],
+        [{"name": "server_health_check", "description": "Check the host.", "input_schema": {}}],
+        chat_type="general",
+    )
+    assert "NexoPanel AI Assistant" in prompt
+    assert "# ChatOps tools" in prompt
+    assert "server_health_check" in prompt
+    assert "# Matching skills" in prompt
+    assert "aaPanel WordPress" in prompt
+    assert "# Session type: general" in prompt
+
+
+def test_build_system_prompt_marks_website_sessions():
+    class FakeSettings:
+        system_prompt = ""
+        max_iterations = 8
+
+    prompt = build_system_prompt(FakeSettings(), [], [], chat_type="website")
+    assert "chat_type=website" in prompt
+    assert "# Session type: website" in prompt
+
+
+def test_site_design_skill_is_only_available_in_website_sessions():
+    packs = list(ai_skills.SKILL_CATALOG)
+    design = next(p for p in packs if p.slug == "aapanel-site-design")
+    assert design.website_only is True
+
+    general = ai_skills.filter_for_session(packs, "general")
+    assert design not in general
+    assert next(p for p in general if p.slug == "aapanel-wordpress") is not None
+
+    website = ai_skills.filter_for_session(packs, "website")
+    assert design in website
+    assert len(website) == len(packs)
+
+
+def test_site_design_skill_is_dropped_from_a_general_session_match():
+    packs = list(ai_skills.SKILL_CATALOG)
+    matched = ai_skills.matching_skills("design a landing page for my portfolio", packs)
+    assert "aapanel-site-design" in {pack.slug for pack in matched}
+
+    filtered = ai_skills.filter_for_session(matched, "general")
+    assert "aapanel-site-design" not in {pack.slug for pack in filtered}
+
+    filtered = ai_skills.filter_for_session(matched, "website")
+    assert "aapanel-site-design" in {pack.slug for pack in filtered}
+
+
+def test_website_only_flag_is_resolved_for_installed_database_rows():
+    """Installed skills are ORM rows; the flag must be found by slug."""
+
+    class InstalledSkill:
+        def __init__(self, slug: str) -> None:
+            self.slug = slug
+
+    assert ai_skills.is_website_only(InstalledSkill("aapanel-site-design")) is True
+    assert ai_skills.is_website_only(InstalledSkill("aapanel-wordpress")) is False
+    assert ai_skills.is_website_only(InstalledSkill("hand-written")) is False
+
+    filtered = ai_skills.filter_for_session(
+        [InstalledSkill("aapanel-site-design"), InstalledSkill("aapanel-wordpress")],
+        "general",
+    )
+    assert [s.slug for s in filtered] == ["aapanel-wordpress"]
+
+
+def test_provider_models_falls_back_to_the_builtin_defaults():
+    class FakeProvider:
+        kind = "anthropic"
+        models = []
+
+    models = provider_models(FakeProvider())
+    assert models
+    assert all(isinstance(m, str) for m in models)
+
+
+def test_provider_models_uses_the_stored_list_when_present():
+    class FakeProvider:
+        kind = "openai"
+        models = ["my-tuned-model"]
+
+    assert provider_models(FakeProvider()) == ["my-tuned-model"]
+
+
+# --------------------------------------------------------------------------
+# API: authentication
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_ai_endpoints_require_authentication(client: AsyncClient):
+    for path in (
+        "/api/v1/ai/overview",
+        "/api/v1/ai/providers",
+        "/api/v1/ai/conversations",
+        "/api/v1/ai/skills",
+        "/api/v1/ai/quota",
+        "/api/v1/ai/models",
+        "/api/v1/ai/chatops",
+        "/api/v1/ai/settings",
+        "/api/v1/ai/suggestions",
+    ):
+        resp = await client.get(path)
+        assert resp.status_code == 401, path
+
+
+# --------------------------------------------------------------------------
+# API: overview
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_overview_reports_the_version_and_the_prompts(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/overview", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["version"] == "8.0.8"
+    assert body["tier"] == "FREE"
+    assert "PRO" in body["tiers"]
+    assert len(body["suggested_prompts"]) == 9
+    assert "Generate a website traffic report" in body["suggested_prompts"]
+    assert "Run a server health check" in body["suggested_prompts"]
+    assert body["disclaimer"].startswith("Content generated by AI is for reference only.")
+
+
+@pytest.mark.asyncio
+async def test_suggestions_endpoint_lists_the_nine_prompts(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/suggestions", headers=admin_headers)
+    assert resp.status_code == 200
+    prompts = resp.json()["prompts"]
+    assert prompts == [
+        "Generate a website traffic report",
+        "Docker MySQL container status is abnormal",
+        "View server resource usage",
+        "Nginx service cannot start",
+        "Check Docker running status",
+        "MySQL service status is abnormal",
+        "Panel MySQL database connection failed",
+        "What should I do if CPU and disk load are too high?",
+        "Run a server health check",
+    ]
+
+
+# --------------------------------------------------------------------------
+# API: providers
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_create_provider_with_an_api_key_and_never_return_it(
+    client: AsyncClient, admin_headers
+):
+    secret = "sk-provider-secret-value-123456"
+    resp = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Anthropic Main",
+            "kind": "anthropic",
+            "api_key": secret,
+            "base_url": "https://api.anthropic.com",
+            "default_model": "claude-sonnet-4-5",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["name"] == "Anthropic Main"
+    assert body["has_api_key"] is True
+    assert secret not in resp.text
+    assert "api_key" not in body
+    assert body["api_key_hint"].count(".") == 3
+    assert body["api_key_hint"].startswith("sk-p")
+    assert body["api_key_hint"].endswith("56")
+
+    listing = await client.get("/api/v1/ai/providers", headers=admin_headers)
+    assert listing.status_code == 200
+    assert secret not in listing.text
+    assert len(listing.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_api_key_is_stored_encrypted(client: AsyncClient, admin_headers, test_app):
+    from sqlalchemy import select
+
+    from app.db.models import AIProvider
+    from app.db.session import get_db
+
+    secret = "sk-encrypt-me-abcdefghijklmnop"
+    resp = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Encrypted", "kind": "openai", "api_key": secret},
+    )
+    assert resp.status_code == 200
+    provider_id = resp.json()["id"]
+
+    generator = test_app.dependency_overrides[get_db]()
+    session = await generator.__anext__()
+    try:
+        row = (
+            await session.execute(select(AIProvider).where(AIProvider.id == provider_id))
+        ).scalar_one()
+        assert row.api_key_encrypted != secret
+        assert secret not in row.api_key_encrypted
+        assert row.api_key_encrypted.startswith("gAAAA")
+    finally:
+        await generator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_provider_names_are_rejected(client: AsyncClient, admin_headers):
+    payload = {"name": "Duplicate", "kind": "openai", "api_key": "x"}
+    first = await client.post("/api/v1/ai/providers", headers=admin_headers, json=payload)
+    assert first.status_code == 200
+    second = await client.post("/api/v1/ai/providers", headers=admin_headers, json=payload)
+    assert second.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_update_provider_does_not_clear_the_key_when_omitted(
+    client: AsyncClient, admin_headers
+):
+    secret = "sk-keep-this-key-0123456789"
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Keeper", "kind": "openai", "api_key": secret},
+    )
+    provider_id = created.json()["id"]
+
+    updated = await client.put(
+        f"/api/v1/ai/providers/{provider_id}",
+        headers=admin_headers,
+        json={"name": "Keeper Renamed", "default_model": "gpt-4o"},
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["name"] == "Keeper Renamed"
+    assert body["default_model"] == "gpt-4o"
+    assert body["has_api_key"] is True
+    assert secret not in updated.text
+
+
+@pytest.mark.asyncio
+async def test_update_provider_can_replace_the_key(client: AsyncClient, admin_headers):
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Replaceable", "kind": "openai", "api_key": "old-key"},
+    )
+    provider_id = created.json()["id"]
+
+    updated = await client.put(
+        f"/api/v1/ai/providers/{provider_id}",
+        headers=admin_headers,
+        json={"api_key": "new-key"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["has_api_key"] is True
+    assert "old-key" not in updated.text
+
+
+@pytest.mark.asyncio
+async def test_delete_provider_removes_it(client: AsyncClient, admin_headers):
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Temporary", "kind": "ollama"},
+    )
+    provider_id = created.json()["id"]
+
+    deleted = await client.delete(f"/api/v1/ai/providers/{provider_id}", headers=admin_headers)
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+
+    listing = await client.get("/api/v1/ai/providers", headers=admin_headers)
+    assert listing.json() == []
+
+    missing = await client.put(
+        f"/api/v1/ai/providers/{provider_id}", headers=admin_headers, json={"name": "x"}
+    )
+    assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_only_one_provider_can_be_the_default(client: AsyncClient, admin_headers):
+    first = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "First", "kind": "openai", "is_default": True},
+    )
+    second = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Second", "kind": "openai", "is_default": True},
+    )
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    listing = await client.get("/api/v1/ai/providers", headers=admin_headers)
+    defaults = [p for p in listing.json() if p["is_default"]]
+    assert len(defaults) == 1
+    assert defaults[0]["id"] == second.json()["id"]
+
+
+# --------------------------------------------------------------------------
+# API: chat lifecycle
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_conversation_lifecycle(client: AsyncClient, admin_headers):
+    created = await client.post(
+        "/api/v1/ai/conversations", headers=admin_headers, json={"title": "First chat"}
+    )
+    assert created.status_code == 200
+    body = created.json()
+    conversation_id = body["id"]
+    assert body["title"] == "First chat"
+    assert body["messages"] == []
+
+    fetched = await client.get(
+        f"/api/v1/ai/conversations/{conversation_id}", headers=admin_headers
+    )
+    assert fetched.status_code == 200
+    assert fetched.json()["id"] == conversation_id
+
+    listing = await client.get("/api/v1/ai/conversations", headers=admin_headers)
+    assert listing.status_code == 200
+    assert conversation_id in [c["id"] for c in listing.json()]
+
+    deleted = await client.delete(
+        f"/api/v1/ai/conversations/{conversation_id}", headers=admin_headers
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+
+    gone = await client.get(
+        f"/api/v1/ai/conversations/{conversation_id}", headers=admin_headers
+    )
+    assert gone.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_chat_without_a_provider_returns_a_clear_error(client: AsyncClient, admin_headers):
+    resp = await client.post(
+        "/api/v1/ai/chat", headers=admin_headers, json={"message": "Hello there"}
+    )
+    assert resp.status_code == 409
+    assert "provider" in resp.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_with_a_provider_that_has_no_key_returns_a_clear_error(
+    client: AsyncClient, admin_headers
+):
+    await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={"name": "Keyless", "kind": "openai", "default_model": "gpt-4o"},
+    )
+    resp = await client.post(
+        "/api/v1/ai/chat", headers=admin_headers, json={"message": "Hello there"}
+    )
+    assert resp.status_code == 409
+    assert "api key" in resp.json()["detail"].lower()
+
+
+# --------------------------------------------------------------------------
+# API: skills
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_skills_endpoint_lists_installed_and_catalog(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/skills", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+
+    catalog_slugs = {pack["slug"] for pack in body["catalog"]}
+    assert catalog_slugs == {
+        "aapanel-wordpress",
+        "aapanel-site-design",
+        "aapanel-website-troubleshoot",
+    }
+    for pack in body["catalog"]:
+        assert pack["description"]
+        assert pack["trigger_keywords"]
+
+    installed_slugs = {skill["slug"] for skill in body["installed"]}
+    assert catalog_slugs <= installed_slugs
+
+
+@pytest.mark.asyncio
+async def test_import_skill_is_idempotent(client: AsyncClient, admin_headers):
+    resp = await client.post(
+        "/api/v1/ai/skills/import", headers=admin_headers, json={"slug": "aapanel-wordpress"}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["slug"] == "aapanel-wordpress"
+
+    again = await client.post(
+        "/api/v1/ai/skills/import", headers=admin_headers, json={"slug": "aapanel-wordpress"}
+    )
+    assert again.status_code == 200
+    assert again.json()["id"] == resp.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_import_unknown_skill_returns_404(client: AsyncClient, admin_headers):
+    resp = await client.post(
+        "/api/v1/ai/skills/import", headers=admin_headers, json={"slug": "does-not-exist"}
+    )
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_skill_can_be_toggled_and_removed(client: AsyncClient, admin_headers):
+    skills = await client.get("/api/v1/ai/skills", headers=admin_headers)
+    target = next(s for s in skills.json()["installed"] if s["slug"] == "aapanel-site-design")
+
+    toggled = await client.put(
+        f"/api/v1/ai/skills/{target['id']}", headers=admin_headers, json={"is_enabled": False}
+    )
+    assert toggled.status_code == 200
+    assert toggled.json()["is_enabled"] is False
+
+    deleted = await client.delete(f"/api/v1/ai/skills/{target['id']}", headers=admin_headers)
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+
+
+# --------------------------------------------------------------------------
+# API: quota / models / chatops / settings
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_quota_endpoint_reports_usage_and_limits(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/quota", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["window_days"] == 30
+    assert body["usage"]["requests"] == 0
+    assert body["usage"]["input_tokens"] == 0
+    assert body["limits"]["requests"] == 0
+    assert body["unlimited"] is True
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_lists_provider_models(client: AsyncClient, admin_headers):
+    await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Model Provider",
+            "kind": "anthropic",
+            "models": ["claude-a", "claude-b"],
+            "default_model": "claude-a",
+        },
+    )
+    resp = await client.get("/api/v1/ai/models", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    provider = body["providers"][0]
+    assert provider["models"] == ["claude-a", "claude-b"]
+    assert provider["default_model"] == "claude-a"
+
+
+@pytest.mark.asyncio
+async def test_chatops_endpoint_lists_the_tools(client: AsyncClient, admin_headers):
+    resp = await client.get("/api/v1/ai/chatops", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    names = {tool["name"] for tool in body["tools"]}
+    assert "server_health_check" in names
+    assert "resource_usage" in names
+    assert "docker_containers" in names
+    assert body["destructive_allowed"] is False
+    for tool in body["tools"]:
+        if tool["destructive"]:
+            assert tool["available"] is False
+        else:
+            assert tool["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_chatops_tool_cannot_run_a_destructive_action_by_default(
+    client: AsyncClient, admin_headers
+):
+    resp = await client.post(
+        "/api/v1/ai/chatops/service_control/run",
+        headers=admin_headers,
+        json={"service": "nginx", "action": "restart"},
+    )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["ok"] is False
+    assert "disabled" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_settings_round_trip(client: AsyncClient, admin_headers):
+    fetched = await client.get("/api/v1/ai/settings", headers=admin_headers)
+    assert fetched.status_code == 200
+    body = fetched.json()
+    assert body["version"] == "8.0.8"
+    assert body["tier"] == "FREE"
+    assert body["chatops_enabled"] is True
+    assert body["destructive_allowed"] is False
+
+    updated = await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={
+            "system_prompt": "Be terse.",
+            "temperature": 0.7,
+            "max_iterations": 12,
+            "history_limit": 60,
+            "chatops_enabled": False,
+            "destructive_allowed": True,
+            "quota_requests": 500,
+            "quota_window_days": 7,
+        },
+    )
+    assert updated.status_code == 200
+    after = updated.json()
+    assert after["system_prompt"] == "Be terse."
+    assert after["temperature"] == 0.7
+    assert after["max_iterations"] == 12
+    assert after["history_limit"] == 60
+    assert after["chatops_enabled"] is False
+    assert after["destructive_allowed"] is True
+    assert after["quota_requests"] == 500
+    assert after["quota_window_days"] == 7
+
+
+@pytest.mark.asyncio
+async def test_settings_reject_out_of_range_values(client: AsyncClient, admin_headers):
+    resp = await client.put(
+        "/api/v1/ai/settings", headers=admin_headers, json={"temperature": 9.0}
+    )
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_settings_default_provider_must_exist(client: AsyncClient, admin_headers):
+    resp = await client.put(
+        "/api/v1/ai/settings", headers=admin_headers, json={"default_provider_id": 99999}
+    )
+    assert resp.status_code == 404

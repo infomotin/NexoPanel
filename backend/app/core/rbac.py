@@ -62,6 +62,8 @@ ALL_PERMISSIONS: list[str] = [
     "ftp:read",
     "ftp:write",
     "ftp:delete",
+    "ai:read",
+    "ai:write",
 ]
 
 bearer_scheme = HTTPBearer(auto_error=False)

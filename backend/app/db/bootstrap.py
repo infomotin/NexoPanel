@@ -8,8 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ALL_PERMISSIONS
 from app.core.security import hash_password
-from app.db.models import PanelSetting, Role, User
+from app.db.models import AISkill, PanelSetting, Role, User
 from app.db.session import Base, engine
+from app.services.ai_skills import SKILL_CATALOG
 
 
 async def init_db_schema() -> None:
@@ -108,6 +109,26 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
         existing = (await db.execute(select(PanelSetting).where(PanelSetting.key == k))).scalar_one_or_none()
         if not existing:
             db.add(PanelSetting(key=k, value=v, is_secret=False))
+
+    # 6. The bundled aaPanel skill packs. They ship with the panel so the
+    #    assistant already knows how to handle WordPress, site design and
+    #    website troubleshooting out of the box.
+    for pack in SKILL_CATALOG:
+        existing = (
+            await db.execute(select(AISkill).where(AISkill.slug == pack.slug))
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AISkill(
+                    slug=pack.slug,
+                    name=pack.name,
+                    description=pack.description,
+                    content=pack.content,
+                    trigger_keywords=list(pack.trigger_keywords),
+                    source="catalog",
+                    is_enabled=True,
+                )
+            )
 
     await db.commit()
     return generated_pw
