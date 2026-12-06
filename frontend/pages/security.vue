@@ -291,8 +291,16 @@
                 <td class="text-slate-600">{{ r.comment || '—' }}</td>
                 <td class="text-[10px] text-slate-400">{{ formatDate(r.created_at) }}</td>
                 <td class="text-right whitespace-nowrap">
-                  <button @click="openRuleModal(r)" class="text-emerald-600 hover:text-emerald-800 hover:underline font-semibold mr-3">Edit</button>
-                  <button @click="deleteRule(r.id)" class="text-rose-600 hover:text-rose-800 hover:underline">Delete</button>
+                  <button
+                    @click="openRuleModal(r)"
+                    :disabled="!liveRuleMutationsAvailable"
+                    class="text-emerald-600 hover:text-emerald-800 hover:underline font-semibold mr-3 disabled:opacity-40"
+                  >Edit</button>
+                  <button
+                    @click="deleteRule(r.id)"
+                    :disabled="!liveRuleMutationsAvailable"
+                    class="text-rose-600 hover:text-rose-800 hover:underline disabled:opacity-40"
+                  >Delete</button>
                 </td>
               </tr>
               <tr v-if="!filteredRules.length">
@@ -877,6 +885,24 @@ const filteredRules = computed(() => {
 })
 
 const ipRuleCount = computed(() => rules.value.filter((r) => r.source_ip && r.source_ip !== 'any').length)
+
+const liveRuleMutationsAvailable = computed(() => {
+  return ['live_ufw', 'mock'].includes(fwStatus.value.rule_source)
+})
+
+const liveRuleSourceWarning = computed(() => {
+  const source = fwStatus.value.rule_source
+  if (source === 'inactive') {
+    return 'UFW is inactive. The table shows the last known rule mirror; live rule mutations are disabled until UFW is active.'
+  }
+  if (source === 'unsupported') {
+    return 'The complete live UFW rule listing is unsupported. The table shows the last known rule mirror and live rule mutations are disabled.'
+  }
+  if (source === 'unavailable') {
+    return 'Live UFW state is unavailable. The table shows the last known rule mirror and live rule mutations are disabled.'
+  }
+  return ''
+})
 
 const filteredAuditLogs = computed(() => {
   const q = auditSearch.value.trim().toLowerCase()
