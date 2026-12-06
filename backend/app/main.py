@@ -35,6 +35,15 @@ async def lifespan(_app: FastAPI):
         await ai_opencode.stop_when_idle_on_startup()
     except Exception:  # noqa: BLE001 - the agent is optional
         pass
+    if not frontend_is_served():
+        import logging
+
+        logging.getLogger("nexopanel").warning(
+            "The static bundle of the frontend is missing (%s). The panel "
+            "answers every page with 404 until 'nuxt generate' was run in "
+            "the frontend directory.",
+            _FRONTEND_DIST,
+        )
     try:
         yield
     finally:
@@ -112,11 +121,29 @@ app.include_router(api_router)
 
 @app.get("/health")
 async def health_check() -> dict[str, str]:
-    return {"status": "ok", "app": settings.APP_NAME, "version": settings.APP_VERSION}
+    return {
+        "status": "ok",
+        "app": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "frontend": "ok" if frontend_is_served() else "missing",
+    }
 
 
 # Serve pre-built Nuxt 3 static SPA if present (single-port deployment on :8443)
 _FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / ".output" / "public"
+
+
+def frontend_is_served() -> bool:
+    """Is the static bundle of the frontend usable?
+
+    The panel serves the prerendered bundle of Nuxt (``nuxt generate``).  A
+    plain ``nuxt build`` writes a server bundle instead, and then the panel
+    answers every page with 404 - so the state is reported in the health
+    check and the installer rebuilds the bundle.
+    """
+    return (_FRONTEND_DIST / "index.html").is_file()
+
+
 if _FRONTEND_DIST.is_dir():
     if (_FRONTEND_DIST / "_nuxt").is_dir():
         app.mount("/_nuxt", StaticFiles(directory=str(_FRONTEND_DIST / "_nuxt")), name="nuxt-assets")

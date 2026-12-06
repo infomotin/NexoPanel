@@ -8,6 +8,10 @@ async def test_health_and_auth_flow(client: AsyncClient, admin_headers: dict[str
     health = await client.get("/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+    # The health check reports whether the static bundle of the frontend is
+    # usable: a plain "nuxt build" leaves a bundle without index.html and
+    # the panel would answer every page with 404.
+    assert health.json()["frontend"] in {"ok", "missing"}
 
     me = await client.get("/api/v1/auth/me", headers=admin_headers)
     assert me.status_code == 200
