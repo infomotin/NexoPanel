@@ -11,6 +11,9 @@ server {
     listen [::]:80;
     server_name {{ alias.domain }};
 
+    # The marker of the site (see the configuration of the site itself).
+    add_header X-NexoPanel-Site "{{ slug }}" always;
+
     location ^~ /.well-known/acme-challenge/ {
         alias {{ acme_webroot }}/.well-known/acme-challenge/;
         default_type "text/plain";
@@ -27,6 +30,9 @@ server {
     listen [::]:443 ssl;
     http2 on;
     server_name {{ alias.domain }};
+
+    # The marker of the site (see the configuration of the site itself).
+    add_header X-NexoPanel-Site "{{ slug }}" always;
 
     ssl_certificate {{ ssl_cert_path }};
     ssl_certificate_key {{ ssl_key_path }};

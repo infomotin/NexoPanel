@@ -583,6 +583,55 @@ async def _disable_other_catchalls(db: AsyncSession, site_id: int) -> None:
             site.is_catchall_fallback = False
 
 
+def _catchall_arguments(plan: SitePlan) -> dict[str, Any]:
+    """The arguments of the default server of the host.
+
+    The default server forwards the requests to the site that owns the
+    role, so it uses the same socket as the site itself.
+    """
+    arguments: dict[str, Any] = {
+        "document_root": plan.document_root,
+        "static_root": plan.static_root,
+        "ssl_enabled": bool(plan.ssl_enabled),
+        "ssl_cert_path": plan.ssl_cert_path,
+        "ssl_key_path": plan.ssl_key_path,
+    }
+    if plan.runtime_type == "php" and plan.php_version:
+        arguments["runtime_type"] = "php"
+        arguments["php_socket"] = php_fpm.socket_path(plan.php_version, plan.slug)
+    elif plan.runtime_type == "python":
+        arguments["runtime_type"] = "python"
+        arguments["python_socket"] = python_app.socket_path(plan.slug)
+    else:
+        arguments["runtime_type"] = "static"
+    return arguments
+
+
+async def _sync_catchall(db: AsyncSession, executor: Any) -> ApplyResult | None:
+    """Make the default server of the host reflect the current role.
+
+    The host always has exactly one ``default_server``: it forwards the
+    requests to the site that owns the catch-all role and answers with a
+    "not found" when no site owns it.  The server block of a site never
+    claims the role, so two sites can never fight for it.
+    """
+    holder = (
+        (await db.execute(select(Website).where(Website.is_catchall_fallback.is_(True))))
+        .scalars()
+        .first()
+    )
+    if holder is not None:
+        plan = _plan_for(holder)
+        arguments = _catchall_arguments(plan)
+    else:
+        arguments = {
+            "document_root": "/var/www/panel-catchall",
+            "static_root": "/var/www/panel-catchall",
+            "runtime_type": "static",
+        }
+    return await apply_catchall(executor, enabled=True, **arguments)
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -745,13 +794,19 @@ async def create_website(
 
     if body.is_catchall_fallback:
         catchall = await apply_catchall(
-            executor, document_root=str(app_root / "public"), enabled=True
+            executor, enabled=True, **_catchall_arguments(plan)
         )
         if not catchall.ok:
             await db.delete(site)
             await db.commit()
             raise _failure(catchall)
         await _disable_other_catchalls(db, site.id)
+    else:
+        catchall = await _sync_catchall(db, executor)
+        if catchall is not None and not catchall.ok:
+            await db.delete(site)
+            await db.commit()
+            raise _failure(catchall)
 
     await record_audit_event(
         db,
@@ -878,9 +933,13 @@ async def update_website(
 
     if site.is_catchall_fallback:
         catchall = await apply_catchall(
-            executor, document_root=site.document_root, enabled=True
+            executor, enabled=True, **_catchall_arguments(plan)
         )
         if not catchall.ok:
+            raise _failure(catchall)
+    else:
+        catchall = await _sync_catchall(db, executor)
+        if catchall is not None and not catchall.ok:
             raise _failure(catchall)
 
     await record_audit_event(
@@ -919,9 +978,15 @@ async def delete_website(
         raise _failure(result)
 
     if site.is_catchall_fallback:
-        await apply_catchall(executor, document_root="", enabled=False)
-
-    await db.delete(site)
+        # The site gave the role up with its removal: the default server of
+        # the host stays available and answers the unknown host names.
+        await db.delete(site)
+        await db.flush()
+        catchall = await _sync_catchall(db, executor)
+        if catchall is not None and not catchall.ok:
+            raise _failure(catchall)
+    else:
+        await db.delete(site)
     await record_audit_event(
         db,
         actor=actor,
@@ -1534,17 +1599,16 @@ async def set_catchall(
         site.is_catchall_fallback = True
         await db.flush()
         result = await apply_catchall(
-            executor, document_root=site.document_root, enabled=True
+            executor, enabled=True, **_catchall_arguments(_plan_for(site))
         )
         if not result.ok:
             site.is_catchall_fallback = False
             raise _failure(result)
     else:
         site.is_catchall_fallback = False
-        result = await apply_catchall(
-            executor, document_root=site.document_root, enabled=False
-        )
-        if not result.ok:
+        await db.flush()
+        result = await _sync_catchall(db, executor)
+        if result is not None and not result.ok:
             raise _failure(result)
 
     await record_audit_event(

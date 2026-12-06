@@ -235,6 +235,61 @@ def test_site_is_not_a_default_server():
     assert "default_server" not in config
 
 
+def test_a_catchall_site_never_claims_the_default_server():
+    """The host has exactly one default server - the catch-all."""
+    spec = php_spec()
+    spec.is_catchall_fallback = True
+    config = render_vhost(spec)
+    assert "default_server" not in config
+    assert "listen 80;" in config
+
+
+def test_the_catchall_forwards_to_the_runtime_of_the_site():
+    config = render_catchall(
+        CatchAllSpec(
+            document_root="/srv/apps/shop/public",
+            static_root="/srv/apps/shop/public/static",
+            runtime_type="php",
+            php_socket="/run/php/php8.2-fpm-shop.sock",
+        )
+    )
+    assert "listen 80 default_server;" in config
+    assert "fastcgi_pass unix:/run/php/php8.2-fpm-shop.sock;" in config
+
+
+def test_the_catchall_proxies_to_the_socket_of_a_python_site():
+    config = render_catchall(
+        CatchAllSpec(
+            document_root="/srv/apps/pyapp/public",
+            static_root="/srv/apps/pyapp/public/static",
+            runtime_type="python",
+            python_socket="/run/apps/pyapp/app.sock",
+        )
+    )
+    assert "proxy_pass http://unix:/run/apps/pyapp/app.sock;" in config
+    assert "proxy_http_version 1.1;" in config
+
+
+def test_a_catchall_without_a_runtime_answers_with_not_found():
+    config = render_catchall(CatchAllSpec(document_root="/srv/apps/default/public"))
+    assert "try_files $uri $uri/ =404;" in config
+    assert "fastcgi_pass" not in config
+
+
+def test_every_server_block_carries_the_marker_of_its_site():
+    """The marker tells the panel which configuration answered a request."""
+    config = render_vhost(php_spec())
+    assert 'add_header X-NexoPanel-Site "shop" always;' in config
+
+    redirects = render_redirect_aliases(
+        php_spec(aliases=[DomainAlias(domain="old.example.com", type="redirect_301")])
+    )
+    assert 'add_header X-NexoPanel-Site "shop" always;' in redirects
+
+    catchall = render_catchall(CatchAllSpec(document_root="/srv/apps/default/public"))
+    assert 'add_header X-NexoPanel-Site "catchall" always;' in catchall
+
+
 # ---------------------------------------------------------------------------
 # Injection attempts
 # ---------------------------------------------------------------------------

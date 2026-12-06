@@ -214,6 +214,20 @@ def catchall_enabled_path() -> str:
     return f"{NGINX_SITES_ENABLED}/00-panel-catchall.conf"
 
 
+def redirect_config_path(slug: str) -> str:
+    """The nginx configuration file of the redirect aliases of an application.
+
+    The redirect aliases have their own server blocks, so they live in a
+    second file that is enabled next to the configuration of the site.
+    """
+    return f"{NGINX_SITES_AVAILABLE}/{validate_slug(slug)}.redirects.conf"
+
+
+def redirect_enabled_path(slug: str) -> str:
+    """The symlink that enables the redirect aliases of an application."""
+    return f"{NGINX_SITES_ENABLED}/{validate_slug(slug)}.redirects.conf"
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -266,7 +280,6 @@ def _site_context(spec: SiteSpec) -> dict[str, Any]:
         "hsts": bool(spec.hsts),
         "custom_directives": custom_directives,
         "client_max_body_size": spec.client_max_body_size,
-        "is_default_server": bool(spec.is_catchall_fallback),
         "php_socket": "",
         "python_socket": "",
         "static_root": "",
@@ -354,6 +367,24 @@ def render_catchall(spec: CatchAllSpec) -> str:
         roots=ALLOWED_DOCUMENT_ROOTS,
         label="ACME web root",
     )
+    php_socket = (
+        validate_socket_path(spec.php_socket, kind="php") if spec.php_socket else ""
+    )
+    python_socket = (
+        validate_socket_path(spec.python_socket, kind="python")
+        if spec.python_socket
+        else ""
+    )
+    static_root = (
+        validate_host_path(spec.static_root, roots=ALLOWED_DOCUMENT_ROOTS, label="static root")
+        if spec.static_root
+        else document_root
+    )
+    runtime_type = spec.runtime_type if spec.runtime_type in ("php", "python") else "static"
+    if runtime_type == "php" and not php_socket:
+        runtime_type = "static"
+    if runtime_type == "python" and not python_socket:
+        runtime_type = "static"
     return render(
         "nginx_catchall.conf.j2",
         document_root=document_root,
@@ -364,4 +395,8 @@ def render_catchall(spec: CatchAllSpec) -> str:
         ssl_cert_path=spec.ssl_cert_path,
         ssl_key_path=spec.ssl_key_path,
         primary_domain=spec.primary_domain,
+        runtime_type=runtime_type,
+        php_socket=php_socket,
+        python_socket=python_socket,
+        static_root=static_root,
     )

@@ -2,8 +2,13 @@
   The default server of the host.
 
   It answers every request whose host name is not owned by a site.  The
-  catch-all never serves an application, it only publishes the ACME
-  challenge directory and answers with "not found" for everything else.
+  catch-all publishes the ACME challenge directory and forwards the
+  remaining requests to the site that owns the role - the same socket the
+  site itself uses, so the fallback behaves exactly like that site.  A site
+  without a runtime simply serves its document root.
+
+  This is the only ``default_server`` of the host; the server block of a
+  site never claims the role.
 -#}
 # Managed by NexoPanel - catch-all server
 server {
@@ -12,7 +17,12 @@ server {
     server_name _;
 
     root {{ document_root }};
-    index index.html;
+    index index.php index.html index.htm;
+
+    # The marker of the default server.  A request that carries another
+    # marker was answered by the configuration of a site, so the default
+    # server is not the one that is live.
+    add_header X-NexoPanel-Site "catchall" always;
 
     access_log {{ access_log }};
     error_log {{ error_log }};
@@ -23,9 +33,73 @@ server {
         try_files $uri =404;
     }
 
+{% if runtime_type == "php" %}
     location / {
-        return 404;
+        try_files $uri $uri/ /index.php?$query_string;
     }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+        fastcgi_index index.php;
+        fastcgi_pass unix:{{ php_socket }};
+
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_param QUERY_STRING $query_string;
+        fastcgi_param REQUEST_METHOD $request_method;
+        fastcgi_param CONTENT_TYPE $content_type;
+        fastcgi_param CONTENT_LENGTH $content_length;
+        fastcgi_param REQUEST_URI $request_uri;
+        fastcgi_param DOCUMENT_URI $document_uri;
+        fastcgi_param DOCUMENT_ROOT $document_root;
+        fastcgi_param SERVER_PROTOCOL $server_protocol;
+        fastcgi_param REQUEST_SCHEME $scheme;
+        fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+        fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+        fastcgi_param REMOTE_ADDR $remote_addr;
+        fastcgi_param REMOTE_PORT $remote_port;
+        fastcgi_param REMOTE_USER $remote_user;
+        fastcgi_param SERVER_ADDR $server_addr;
+        fastcgi_param SERVER_PORT $server_port;
+        fastcgi_param SERVER_NAME $server_name;
+        fastcgi_param REDIRECT_STATUS 200;
+        fastcgi_param HTTPS $https if_not_empty;
+        fastcgi_param HTTP_PROXY "";
+
+        fastcgi_read_timeout 300;
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+    }
+{% elif runtime_type == "python" %}
+    # The static assets are served by nginx and never reach the application.
+    location ^~ /static/ {
+        alias {{ static_root }}/static/;
+        access_log off;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location / {
+        proxy_pass http://unix:{{ python_socket }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 300;
+        proxy_connect_timeout 30s;
+        proxy_send_timeout 300;
+    }
+{% else %}
+    location / {
+        try_files $uri $uri/ =404;
+    }
+{% endif %}
 }
 {% if ssl_enabled %}
 server {
@@ -35,6 +109,10 @@ server {
     server_name _;
 
     root {{ document_root }};
+    index index.php index.html index.htm;
+
+    # The marker of the default server (see the HTTP server block).
+    add_header X-NexoPanel-Site "catchall" always;
 
     access_log {{ access_log }};
     error_log {{ error_log }};
@@ -47,8 +125,77 @@ server {
     ssl_session_timeout 1d;
     ssl_session_tickets off;
 
-    location / {
-        return 404;
+    location ^~ /.well-known/acme-challenge/ {
+        alias {{ acme_webroot }}/.well-known/acme-challenge/;
+        default_type "text/plain";
+        try_files $uri =404;
     }
+
+{% if runtime_type == "php" %}
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+        fastcgi_index index.php;
+        fastcgi_pass unix:{{ php_socket }};
+
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_param QUERY_STRING $query_string;
+        fastcgi_param REQUEST_METHOD $request_method;
+        fastcgi_param CONTENT_TYPE $content_type;
+        fastcgi_param CONTENT_LENGTH $content_length;
+        fastcgi_param REQUEST_URI $request_uri;
+        fastcgi_param DOCUMENT_URI $document_uri;
+        fastcgi_param DOCUMENT_ROOT $document_root;
+        fastcgi_param SERVER_PROTOCOL $server_protocol;
+        fastcgi_param REQUEST_SCHEME $scheme;
+        fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+        fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+        fastcgi_param REMOTE_ADDR $remote_addr;
+        fastcgi_param REMOTE_PORT $remote_port;
+        fastcgi_param REMOTE_USER $remote_user;
+        fastcgi_param SERVER_ADDR $server_addr;
+        fastcgi_param SERVER_PORT $server_port;
+        fastcgi_param SERVER_NAME $server_name;
+        fastcgi_param REDIRECT_STATUS 200;
+        fastcgi_param HTTPS $https if_not_empty;
+        fastcgi_param HTTP_PROXY "";
+
+        fastcgi_read_timeout 300;
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+    }
+{% elif runtime_type == "python" %}
+    location ^~ /static/ {
+        alias {{ static_root }}/static/;
+        access_log off;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location / {
+        proxy_pass http://unix:{{ python_socket }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout 300;
+        proxy_connect_timeout 30s;
+        proxy_send_timeout 300;
+    }
+{% else %}
+    location / {
+        try_files $uri $uri/ =404;
+    }
+{% endif %}
 }
 {% endif %}

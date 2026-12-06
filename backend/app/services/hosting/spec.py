@@ -154,7 +154,9 @@ class CatchAllSpec:
     """The optional default server of the host.
 
     At most one site may be the catch-all: it answers every request for a
-    host name that no other site owns.
+    host name that no other site owns.  The default server is always this
+    separate configuration - the server block of a site never claims the
+    role, so there is exactly one ``default_server`` on the host.
     """
 
     document_root: str
@@ -165,3 +167,10 @@ class CatchAllSpec:
     ssl_cert_path: str = ""
     ssl_key_path: str = ""
     primary_domain: str = ""
+    # The runtime of the site that owns the role.  The default server
+    # forwards the requests to the same socket as the site itself, so the
+    # fallback behaves exactly like the site.
+    runtime_type: str = "static"
+    php_socket: str = ""
+    python_socket: str = ""
+    static_root: str = ""

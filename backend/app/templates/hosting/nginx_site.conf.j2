@@ -187,13 +187,17 @@
 server {
     listen 80;
     listen [::]:80;
-{% if is_default_server %}
-    default_server;
-{% endif %}
     server_name {{ server_names }};
 
     root {{ document_root }};
     index index.php index.html index.htm;
+
+    # The marker lets the panel verify that this server block is the one
+    # that answered a request.  nginx reloads its workers gracefully, so a
+    # request may still reach the previous configuration for a short moment
+    # after the reload - the marker is the proof that the new configuration
+    # is live.
+    add_header X-NexoPanel-Site "{{ slug }}" always;
 
     access_log {{ access_log }};
     error_log {{ error_log }};
@@ -222,14 +226,14 @@ server {
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
-{% if is_default_server %}
-    default_server;
-{% endif %}
     http2 on;
     server_name {{ server_names }};
 
     root {{ document_root }};
     index index.php index.html index.htm;
+
+    # The marker of the site (see the HTTP server block).
+    add_header X-NexoPanel-Site "{{ slug }}" always;
 
     access_log {{ access_log }};
     error_log {{ error_log }};

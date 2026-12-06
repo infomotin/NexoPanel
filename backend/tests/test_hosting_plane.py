@@ -50,6 +50,37 @@ class FakeExecutor(LocalNodeExecutor):
                 return True
         return False
 
+    def _marker_for(self, host: str) -> str:
+        """The marker of the server block that answers a host name.
+
+        The fake stores the rendered configurations, so the probe can be
+        answered the same way the real host answers it: the block whose
+        ``server_name`` matches the host name is the one that responds.
+        """
+        fallback = ""
+        for content in self.files.values():
+            marker = ""
+            for line in content.splitlines():
+                if "X-NexoPanel-Site" in line and '"' in line:
+                    marker = line.split('"')[1].strip()
+                    break
+            if not marker:
+                continue
+            for line in content.splitlines():
+                if "server_name" not in line:
+                    continue
+                names = line.split("server_name", 1)[1].split(";")[0].split()
+                for name in names:
+                    if name == host or (
+                        name.startswith("*.")
+                        and host.endswith(name[1:])
+                        and host != name[2:]
+                    ):
+                        return marker
+            if "server_name _;" in content:
+                fallback = marker
+        return fallback
+
     async def run_command(
         self,
         args: list[str],
@@ -63,6 +94,17 @@ class FakeExecutor(LocalNodeExecutor):
         if self._is_failing(list(args)):
             return ExecutionResult(
                 returncode=1, stdout="", stderr="rejected by the test"
+            )
+        if args and args[0] == "/usr/bin/curl":
+            # The readiness probe of the provisioner asks the host which
+            # configuration answered the request.
+            host = ""
+            for index, argument in enumerate(args):
+                if argument == "--header" and index + 1 < len(args):
+                    host = args[index + 1].split(":", 1)[-1].strip()
+                    break
+            return ExecutionResult(
+                returncode=0, stdout=f"200 {self._marker_for(host)}", stderr=""
             )
         return ExecutionResult(returncode=0, stdout="", stderr="")
 

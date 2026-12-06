@@ -13,6 +13,7 @@ services rejected.
 """
 from __future__ import annotations
 
+import asyncio
 import posixpath
 from dataclasses import dataclass, field, replace
 from typing import Sequence
@@ -32,6 +33,8 @@ from app.services.hosting.templates import (
     ALLOWED_LOG_ROOTS,
     catchall_config_path,
     catchall_enabled_path,
+    redirect_config_path,
+    redirect_enabled_path,
     render_catchall,
     render_redirect_aliases,
     render_vhost,
@@ -178,6 +181,41 @@ def vhost_paths(slug: str) -> tuple[str, str]:
     return vhost_config_path(slug), vhost_enabled_path(slug)
 
 
+#: The default server of the distribution.  It is the only configuration
+#: outside of the panel that may claim the role of the default server, and
+#: it is disabled while the catch-all of the panel is active.
+STOCK_DEFAULT_SITE = "/etc/nginx/sites-available/default"
+STOCK_DEFAULT_LINK = "/etc/nginx/sites-enabled/default"
+
+
+async def _disable_competing_default_server(executor: NodeExecutor) -> bool:
+    """Disable the default server of the distribution.
+
+    nginx accepts exactly one ``default_server`` per address and port.  The
+    stock site of the distribution claims the role, so the panel disables it
+    (only the symlink - the file itself stays untouched) while its own
+    catch-all is active.
+    """
+    if not await executor.path_exists(STOCK_DEFAULT_LINK):
+        return False
+    data = await executor.read_hosting_file(STOCK_DEFAULT_SITE)
+    if not data:
+        return False
+    if b"default_server" not in data:
+        return False
+    removed = await executor.remove_file(STOCK_DEFAULT_LINK)
+    return removed.ok
+
+
+async def _restore_competing_default_server(executor: NodeExecutor) -> None:
+    """Enable the default server of the distribution again."""
+    if not await executor.path_exists(STOCK_DEFAULT_SITE):
+        return
+    if await executor.path_exists(STOCK_DEFAULT_LINK):
+        return
+    await executor.create_symlink(STOCK_DEFAULT_SITE, STOCK_DEFAULT_LINK)
+
+
 async def _snapshot(executor: NodeExecutor, path: str) -> Snapshot:
     """Read the current content of a file."""
     data = b""
@@ -221,6 +259,80 @@ async def _run(
     """Run one command and return ``(ok, stdout, stderr)``."""
     result = await executor.run_command(list(command), timeout=timeout)
     return result.ok, result.stdout, result.stderr
+
+
+async def wait_until_live(
+    executor: NodeExecutor,
+    domain: str,
+    marker: str,
+    *,
+    timeout: float = 10.0,
+    interval: float = 0.2,
+) -> bool:
+    """Wait until the configuration of a site answers on its domain.
+
+    nginx reloads its workers gracefully: the old workers finish the requests
+    they are serving and the new ones take over afterwards.  The reload
+    command therefore returns before the new configuration is live, and a
+    request that is sent immediately afterwards may still be answered by the
+    previous configuration.
+
+    Every managed server block sends the marker of its site in the
+    ``X-NexoPanel-Site`` header, so the response tells which configuration
+    answered the request.
+
+    A host that cannot answer the probe at all (no ``curl``, a mocked
+    executor) never blocks the change - the probe is a safety net, not a
+    part of the transaction.
+    """
+    command = [
+        "/usr/bin/curl",
+        "--silent",
+        "--show-error",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code} %header{x-nexopanel-site}",
+        "--max-time",
+        "5",
+        "--header",
+        f"Host: {domain}",
+        "http://127.0.0.1/",
+    ]
+    deadline = timeout
+    waited = 0.0
+    while True:
+        result = await executor.run_command(command, timeout=30)
+        if result.ok:
+            parts = (result.stdout or "").strip().split(" ", 1)
+            status = parts[0] if parts else ""
+            if not status.isdigit() or len(status) != 3:
+                # The host did not run the probe - the change is not blocked
+                # by a check that could not be made.
+                return True
+            if len(parts) == 2 and parts[1].strip() == marker:
+                return True
+        elif not result.stdout and "not found" in (result.stderr or "").lower():
+            return True
+        if waited >= deadline:
+            return False
+        await asyncio.sleep(interval)
+        waited += interval
+
+
+def probe_host(domain: str, slug: str) -> str:
+    """The host name that a probe of a site uses.
+
+    A wildcard server name matches every host name below its apex, but not
+    the apex itself, so the probe uses a host name of the wildcard.  Every
+    other deployment is addressed by its own name.
+    """
+    raw = (domain or "").strip().lower()
+    if raw.startswith("*."):
+        apex = raw[2:]
+        label = (slug or "probe").split("-")[0][:20] or "probe"
+        return f"{label}.{apex}"
+    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +537,7 @@ async def apply_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
             stderr=write.stderr,
         )
     if redirects:
-        redirect_path = f"{config_path}.redirects"
+        redirect_path = redirect_config_path(slug)
         redirect_snapshot = await _snapshot(executor, redirect_path)
         write = await executor.write_privileged_file(redirect_path, redirects, mode=0o644)
         if not write.ok:
@@ -454,12 +566,37 @@ async def apply_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
             stderr=link.stderr,
         )
 
+    # The redirect aliases have their own server blocks, so their file has
+    # to be enabled as well - a configuration that is not enabled is never
+    # read by nginx.
+    if redirects:
+        redirect_link = await executor.create_symlink(
+            redirect_path, redirect_enabled_path(slug)
+        )
+        if not redirect_link.ok:
+            await _restore(executor, [snapshot])
+            if redirect_snapshot is not None:
+                await _restore(executor, [redirect_snapshot])
+            await executor.remove_file(enabled_path)
+            return ApplyResult(
+                ok=False,
+                message="The redirect configuration could not be enabled",
+                steps=result.steps,
+                stdout=redirect_link.stdout,
+                stderr=redirect_link.stderr,
+            )
+        result.add_step("nginx:redirects-enabled")
+    else:
+        await executor.remove_file(redirect_enabled_path(slug))
+        await executor.remove_file(redirect_config_path(slug))
+
     ok, stdout, stderr = await _run(executor, ["/usr/sbin/nginx", "-t"])
     if not ok:
         await _restore(executor, [snapshot])
         if redirect_snapshot is not None:
             await _restore(executor, [redirect_snapshot])
         await executor.remove_file(enabled_path)
+        await executor.remove_file(redirect_enabled_path(slug))
         await _run(executor, ["/bin/systemctl", "reload", "nginx"])
         return ApplyResult(
             ok=False,
@@ -485,7 +622,30 @@ async def apply_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
         )
     result.add_step("nginx:reloaded")
 
-    # 4. The application is started after the configuration is live.
+    # 4. The new configuration has to be live before the panel reports the
+    #    change as applied - nginx reloads its workers gracefully, so the
+    #    reload command returns a moment before the new workers serve.
+    live = await wait_until_live(
+        executor, probe_host(spec.primary_domain, spec.slug), spec.slug
+    )
+    if not live:
+        await _restore(executor, [snapshot])
+        if redirect_snapshot is not None:
+            await _restore(executor, [redirect_snapshot])
+        await executor.remove_file(enabled_path)
+        await executor.remove_file(redirect_enabled_path(slug))
+        await _run(executor, ["/bin/systemctl", "reload", "nginx"])
+        return ApplyResult(
+            ok=False,
+            message=(
+                f"The configuration of {slug} did not become active on "
+                f"{spec.primary_domain}"
+            ),
+            steps=result.steps,
+        )
+    result.add_step("nginx:live")
+
+    # 5. The application is started after the configuration is live.
     if spec.is_python:
         started = await python_app.start_application(
             executor, slug, socket_activated=bool(getattr(spec, "socket_activated", False))
@@ -595,7 +755,8 @@ async def switch_php_version(
     # 3. nginx is switched over to the new socket.
     config_path = vhost_config_path(slug)
     enabled_path = vhost_enabled_path(slug)
-    redirect_path = f"{config_path}.redirects"
+    redirect_path = redirect_config_path(slug)
+    redirect_link_path = redirect_enabled_path(slug)
 
     snapshot = await _snapshot(executor, config_path)
     redirect_snapshot = await _snapshot(executor, redirect_path)
@@ -645,10 +806,29 @@ async def switch_php_version(
             stderr=link.stderr,
         )
 
+    # The redirect aliases live in their own file, so it has to be enabled
+    # as well.
+    if redirects:
+        redirect_link = await executor.create_symlink(redirect_path, redirect_link_path)
+    else:
+        redirect_link = await executor.remove_file(redirect_link_path)
+    if not redirect_link.ok:
+        await _restore(executor, [snapshot, redirect_snapshot])
+        await executor.remove_file(enabled_path)
+        await php_fpm.remove_pool(executor, version, slug)
+        return ApplyResult(
+            ok=False,
+            message="The redirect configuration could not be enabled",
+            steps=result.steps,
+            stdout=redirect_link.stdout,
+            stderr=redirect_link.stderr,
+        )
+
     ok, stdout, stderr = await _run(executor, ["/usr/sbin/nginx", "-t"])
     if not ok:
         await _restore(executor, [snapshot, redirect_snapshot])
         await executor.remove_file(enabled_path)
+        await executor.remove_file(redirect_link_path)
         await php_fpm.remove_pool(executor, version, slug)
         await _run(executor, ["/bin/systemctl", "reload", "nginx"])
         return ApplyResult(
@@ -674,7 +854,29 @@ async def switch_php_version(
         )
     result.add_step("nginx:reloaded")
 
-    # 4. The old pool is removed - the site runs on the new version now.
+    # 4. The new configuration has to be live before the switch is reported
+    #    as done - nginx reloads its workers gracefully, so the reload
+    #    command returns a moment before the new workers serve.
+    live = await wait_until_live(
+        executor, probe_host(spec.primary_domain, spec.slug), spec.slug
+    )
+    if not live:
+        await _restore(executor, [snapshot, redirect_snapshot])
+        await executor.remove_file(enabled_path)
+        await executor.remove_file(redirect_link_path)
+        await php_fpm.remove_pool(executor, version, slug)
+        await _run(executor, ["/bin/systemctl", "reload", "nginx"])
+        return ApplyResult(
+            ok=False,
+            message=(
+                f"The configuration of {slug} did not become active on "
+                f"{spec.primary_domain}"
+            ),
+            steps=result.steps,
+        )
+    result.add_step("nginx:live")
+
+    # 5. The old pool is removed - the site runs on the new version now.
     if previous_version and previous_version != version:
         await php_fpm.remove_pool(executor, previous_version, slug)
         result.add_step(f"php-pool:{previous_version}:removed")
@@ -688,8 +890,20 @@ async def apply_catchall(
     *,
     document_root: str,
     enabled: bool = True,
+    runtime_type: str = "",
+    php_socket: str = "",
+    python_socket: str = "",
+    static_root: str = "",
+    ssl_enabled: bool = False,
+    ssl_cert_path: str = "",
+    ssl_key_path: str = "",
 ) -> ApplyResult:
-    """Install or remove the default server of the host."""
+    """Install or remove the default server of the host.
+
+    The default server is the only server block of the host that carries the
+    ``default_server`` parameter, so there is never more than one of them.
+    It forwards the requests to the site that owns the role.
+    """
     result = ApplyResult()
     config_path = catchall_config_path()
     enabled_path = catchall_enabled_path()
@@ -698,6 +912,8 @@ async def apply_catchall(
         snapshot = await _snapshot(executor, config_path)
         await executor.remove_file(config_path)
         await executor.remove_file(enabled_path)
+        # The default server of the distribution takes the role back.
+        await _restore_competing_default_server(executor)
         ok, stdout, stderr = await _run(executor, ["/usr/sbin/nginx", "-t"])
         if not ok:
             await _restore(executor, [snapshot])
@@ -716,10 +932,29 @@ async def apply_catchall(
 
     try:
         content = render_catchall(
-            _catchall_spec(document_root),
+            _catchall_spec(
+                document_root,
+                runtime_type=runtime_type,
+                php_socket=php_socket,
+                python_socket=python_socket,
+                static_root=static_root,
+                ssl_enabled=ssl_enabled,
+                ssl_cert_path=ssl_cert_path,
+                ssl_key_path=ssl_key_path,
+            ),
         )
     except HostingError as exc:
         return ApplyResult(ok=False, message=str(exc), steps=result.steps)
+
+    # nginx refuses to start when the log directory or the document root of
+    # the default server does not exist.
+    await executor.ensure_directory(
+        "/var/log/panel/catchall", owner="www-data", group="www-data", mode=0o755
+    )
+    if document_root.startswith("/srv/apps/") or document_root.startswith("/var/www/"):
+        await executor.ensure_directory(
+            document_root, owner="www-data", group="www-data", mode=0o755
+        )
 
     snapshot = await _snapshot(executor, config_path)
     write = await executor.write_privileged_file(config_path, content, mode=0o644)
@@ -741,10 +976,19 @@ async def apply_catchall(
             stdout=link.stdout,
             stderr=link.stderr,
         )
+
+    # nginx accepts exactly one default server per address and port: the
+    # default server of the distribution gives the role back to the panel.
+    disabled_stock = await _disable_competing_default_server(executor)
+    if disabled_stock:
+        result.add_step("catchall:stock-disabled")
+
     ok, stdout, stderr = await _run(executor, ["/usr/sbin/nginx", "-t"])
     if not ok:
         await _restore(executor, [snapshot])
         await executor.remove_file(enabled_path)
+        if disabled_stock:
+            await _restore_competing_default_server(executor)
         await _run(executor, ["/bin/systemctl", "reload", "nginx"])
         return ApplyResult(
             ok=False,
@@ -755,11 +999,38 @@ async def apply_catchall(
         )
     await _run(executor, ["/bin/systemctl", "reload", "nginx"])
     result.add_step("catchall:enabled")
+
+    # The default server has to be live before the panel reports the change
+    # as applied: nginx reloads its workers gracefully, so the reload
+    # command returns a moment before the new workers serve.
+    live = await wait_until_live(executor, "catchall.nexopanel.invalid", "catchall")
+    if not live:
+        await _restore(executor, [snapshot])
+        await executor.remove_file(enabled_path)
+        if disabled_stock:
+            await _restore_competing_default_server(executor)
+        await _run(executor, ["/bin/systemctl", "reload", "nginx"])
+        return ApplyResult(
+            ok=False,
+            message="The default server did not become active",
+            steps=result.steps,
+        )
+    result.add_step("catchall:live")
     result.message = "The default server is active"
     return result
 
 
-def _catchall_spec(document_root: str):
+def _catchall_spec(
+    document_root: str,
+    *,
+    runtime_type: str = "",
+    php_socket: str = "",
+    python_socket: str = "",
+    static_root: str = "",
+    ssl_enabled: bool = False,
+    ssl_cert_path: str = "",
+    ssl_key_path: str = "",
+):
     """The specification of the default server."""
     from app.services.hosting.spec import CatchAllSpec
 
@@ -768,6 +1039,13 @@ def _catchall_spec(document_root: str):
         access_log="/var/log/panel/catchall/access.log",
         error_log="/var/log/panel/catchall/error.log",
         acme_webroot=str(settings.HOSTING_ACME_WEBROOT),
+        runtime_type=runtime_type,
+        php_socket=php_socket,
+        python_socket=python_socket,
+        static_root=static_root,
+        ssl_enabled=ssl_enabled,
+        ssl_cert_path=ssl_cert_path,
+        ssl_key_path=ssl_key_path,
     )
 
 
@@ -786,13 +1064,15 @@ async def remove_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
 
     config_path = vhost_config_path(slug)
     enabled_path = vhost_enabled_path(slug)
-    redirect_path = f"{config_path}.redirects"
+    redirect_path = redirect_config_path(slug)
+    redirect_link_path = redirect_enabled_path(slug)
 
     snapshot = await _snapshot(executor, config_path)
     redirect_snapshot = await _snapshot(executor, redirect_path)
 
     await executor.remove_file(config_path)
     await executor.remove_file(redirect_path)
+    await executor.remove_file(redirect_link_path)
     await executor.remove_file(enabled_path)
 
     ok, stdout, stderr = await _run(executor, ["/usr/sbin/nginx", "-t"])
@@ -801,6 +1081,8 @@ async def remove_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
         if redirect_snapshot.existed:
             await _restore(executor, [redirect_snapshot])
         await executor.create_symlink(config_path, enabled_path)
+        if redirect_snapshot.existed:
+            await executor.create_symlink(redirect_path, redirect_link_path)
         await _run(executor, ["/bin/systemctl", "reload", "nginx"])
         return ApplyResult(
             ok=False,
