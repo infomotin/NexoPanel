@@ -25,6 +25,44 @@ To                         Action      From
 """
 
 
+def test_rule_source_matching_respects_network_scope_and_global_any():
+    rules = [
+        {
+            "port": "80",
+            "protocol": "tcp",
+            "action": "deny",
+            "source_ip": "any",
+            "comment": "",
+        },
+        {
+            "port": "80",
+            "protocol": "tcp",
+            "action": "allow",
+            "source_ip": "203.0.113.0/24",
+            "comment": "",
+        },
+    ]
+
+    assert (
+        firewall_module._first_matching_rule_action(
+            rules,
+            "tcp",
+            "80",
+            "203.0.113.10",
+        )
+        == "deny"
+    )
+    assert (
+        firewall_module._first_matching_rule_action(
+            rules,
+            "tcp",
+            "80",
+            "any",
+        )
+        == "deny"
+    )
+
+
 async def test_firewall_rule_edit_import_export_and_batch_delete(
     client: AsyncClient, admin_headers: dict[str, str]
 ):
@@ -124,6 +162,24 @@ async def test_firewall_rule_edit_import_export_and_batch_delete(
     ).json() == []
 
 
+async def test_firewall_rule_rejects_ufw_unsafe_comment(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+):
+    response = await client.post(
+        "/api/v1/firewall/rules",
+        headers=admin_headers,
+        json={
+            "port": "80",
+            "protocol": "tcp",
+            "action": "allow",
+            "source_ip": "any",
+            "comment": "Unsafe 'comment'",
+        },
+    )
+    assert response.status_code == 422
+
+
 async def test_firewall_import_accepts_bare_list(
     client: AsyncClient, admin_headers: dict[str, str]
 ):
@@ -184,6 +240,21 @@ def test_parse_ufw_rules_uses_live_rules_and_collapses_ipv6_duplicates():
     assert all(rule["source_ip"] == "any" for rule in rules)
     http_rule = next(rule for rule in rules if rule["port"] == "80")
     assert http_rule["comment"] == "HTTP web application"
+
+
+def test_ufw_source_rules_apply_to_addresses_within_their_networks():
+    global_rule = {"source_ip": "any"}
+
+    assert firewall_module._rule_source_matches(global_rule, "203.0.113.10")
+    assert firewall_module._rule_source_matches(
+        {"source_ip": "203.0.113.0/24"}, "203.0.113.10"
+    )
+    assert not firewall_module._rule_source_matches(
+        {"source_ip": "203.0.113.0/24"}, "198.51.100.10"
+    )
+    assert not firewall_module._rule_source_matches(
+        {"source_ip": "203.0.113.0/24"}, "any"
+    )
 
 
 async def test_firewall_rules_are_synchronized_from_live_ufw(

@@ -778,7 +778,26 @@ def _rule_matches(
 
 
 def _rule_source_matches(rule: dict[str, str], source_ip: str) -> bool:
-    return str(rule.get("source_ip", "any")).lower() == source_ip.lower()
+    """Whether a UFW source rule applies to the requested source.
+
+    A global ``any`` rule applies to every requested address. A specific
+    source rule only applies when it contains the requested address. When the
+    requested source is ``any``, the result describes global reachability, so
+    address-specific rules are intentionally excluded.
+    """
+    rule_source = str(rule.get("source_ip", "any")).lower()
+    requested_source = source_ip.lower()
+    if requested_source == "any":
+        return rule_source == "any"
+    if rule_source == "any":
+        return True
+
+    try:
+        requested_network = ipaddress.ip_network(requested_source, strict=False)
+        rule_network = ipaddress.ip_network(rule_source, strict=False)
+        return requested_network.subnet_of(rule_network)
+    except (TypeError, ValueError):
+        return False
 
 
 def _rule_exactly_matches_service(
