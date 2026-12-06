@@ -646,8 +646,9 @@ def _validate_ufw(args: list[str]) -> str | None:
         ufw [--force] enable | disable | reload | show
         ufw [--force] default <policy> <direction>
         ufw [--force] rule <allow|deny|reject> [proto <name>]
-                [from <ip>] [to any] [port <spec>]
+                [from <ip>] [to any] [port <spec>] [comment <text>]
         ufw [--force] rule delete <allow|deny|reject> [...same selectors...]
+                [comment <text>]
 
     The explicit ``rule`` keyword is required by ufw itself: ``allow``,
     ``deny`` and ``reject`` are ambiguous with ufw's ``default`` policy
@@ -741,6 +742,21 @@ def _validate_ufw(args: list[str]) -> str | None:
             else:
                 if not _is_ufw_source(value):
                     return "Invalid ufw source"
+            seen.add(arg)
+            index += 2
+            continue
+        if arg == "comment":
+            if index + 1 >= len(args):
+                return "ufw comment requires a value"
+            value = args[index + 1]
+            if (
+                not value.strip()
+                or len(value) > 255
+                or "#" in value
+                or "'" in value
+                or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            ):
+                return "Invalid ufw comment"
             seen.add(arg)
             index += 2
             continue

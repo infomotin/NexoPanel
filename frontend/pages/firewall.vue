@@ -117,7 +117,12 @@
           </button>
 
           <!-- Contextual Action Buttons -->
-          <button v-if="activeSection === 'rules'" @click="openAddRuleModal" class="np-btn-primary">
+          <button
+            v-if="activeSection === 'rules'"
+            @click="openAddRuleModal"
+            :disabled="!liveRuleMutationsAvailable"
+            class="np-btn-primary disabled:opacity-50"
+          >
             <Plus class="w-3.5 h-3.5" />
             <span>Add Port Rule</span>
           </button>
@@ -336,19 +341,26 @@
               </div>
             </div>
 
-            <div class="pt-2 border-t border-slate-100 flex items-center justify-between">
-              <span class="text-[10px] font-semibold flex items-center gap-1.5" :class="svc.enabled ? 'text-emerald-700' : 'text-slate-500'">
-                <span class="w-2 h-2 rounded-full" :class="svc.enabled ? 'bg-emerald-500' : 'bg-slate-300'"></span>
-                {{ svc.enabled ? 'Firewall Open' : 'Blocked' }}
+            <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+              <span
+                class="text-[10px] font-semibold flex items-center gap-1.5"
+                :class="svc.source === 'inactive' || svc.enabled === null ? 'text-amber-700' : svc.enabled ? 'text-emerald-700' : 'text-slate-500'"
+              >
+                <span
+                  class="w-2 h-2 rounded-full"
+                  :class="svc.source === 'inactive' || svc.enabled === null ? 'bg-amber-500' : svc.enabled ? 'bg-emerald-500' : 'bg-slate-300'"
+                ></span>
+                {{ svc.source === 'inactive' ? 'Firewall Inactive' : svc.enabled === null ? 'State Unknown' : svc.enabled ? 'Firewall Open' : 'Blocked' }}
               </span>
 
               <button
                 @click="toggleService(svc.key, !svc.enabled)"
-                :disabled="busy === `svc-${svc.key}`"
+                :disabled="busy === `svc-${svc.key}` || !serviceCanToggle(svc)"
                 :class="svc.enabled ? 'text-rose-700 border-rose-200 hover:bg-rose-50' : 'text-emerald-700 border-emerald-200 hover:bg-emerald-50'"
                 class="px-2.5 py-1 rounded border text-[11px] font-semibold transition-colors disabled:opacity-50"
               >
                 <span v-if="busy === `svc-${svc.key}`">Updating...</span>
+                <span v-else-if="!serviceCanToggle(svc)">Unavailable</span>
                 <span v-else>{{ svc.enabled ? 'Close Port' : 'Allow Traffic' }}</span>
               </button>
             </div>
@@ -399,19 +411,20 @@
                   <span v-if="p.firewall_status === 'allowed'" class="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded font-bold uppercase text-[10px]">Allowed</span>
                   <span v-else-if="p.firewall_status === 'blocked'" class="bg-rose-50 text-rose-700 px-2 py-0.5 rounded font-bold uppercase text-[10px]">Blocked</span>
                   <span v-else-if="p.firewall_status === 'loopback_only'" class="bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium uppercase text-[10px]">Loopback Only</span>
+                  <span v-else-if="p.firewall_status === 'unknown'" class="bg-amber-50 text-amber-700 px-2 py-0.5 rounded font-medium uppercase text-[10px]">Unknown</span>
                   <span v-else class="bg-amber-50 text-amber-700 px-2 py-0.5 rounded font-medium uppercase text-[10px]">Default Policy</span>
                 </td>
                 <td class="text-right">
                   <div class="flex items-center justify-end gap-1.5">
                     <button
-                      v-if="p.firewall_status !== 'allowed'"
+                      v-if="!['allowed', 'unknown', 'loopback_only'].includes(p.firewall_status)"
                       @click="quickAllowPort(p.port, p.protocol, p.process)"
                       class="text-emerald-600 hover:text-emerald-800 hover:underline font-semibold"
                     >
                       Allow
                     </button>
                     <button
-                      v-if="p.firewall_status !== 'blocked'"
+                      v-if="!['blocked', 'unknown', 'loopback_only'].includes(p.firewall_status)"
                       @click="quickBlockPort(p.port, p.protocol, p.process)"
                       class="text-rose-600 hover:text-rose-800 hover:underline font-semibold"
                     >
@@ -438,7 +451,7 @@
             </div>
             <div class="flex items-center gap-1.5">
               <button
-                v-for="f in ['all', 'allow', 'deny']"
+                v-for="f in ['all', 'allow', 'deny', 'reject']"
                 :key="f"
                 @click="rulesActionFilter = f"
                 :class="rulesActionFilter === f ? 'bg-slate-800 text-white font-medium' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
@@ -458,7 +471,11 @@
           </div>
           <div class="flex items-center gap-2">
             <input ref="importFileInput" type="file" accept="application/json,.json" class="hidden" @change="importRulesFile" />
-            <button @click="importFileInput?.click()" :disabled="busy === 'import_rules'" class="np-btn-secondary">
+            <button
+              @click="importFileInput?.click()"
+              :disabled="busy === 'import_rules' || !liveRuleMutationsAvailable"
+              class="np-btn-secondary disabled:opacity-50"
+            >
               <Upload class="w-3.5 h-3.5" />
               <span>Import Rules</span>
             </button>
@@ -467,6 +484,13 @@
               <span>Export Rules</span>
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="liveRuleSourceWarning"
+          class="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
+        >
+          {{ liveRuleSourceWarning }}
         </div>
 
         <div
@@ -480,7 +504,7 @@
             </button>
             <button
               @click="batchDeleteRules"
-              :disabled="busy === 'batch_delete_rules'"
+              :disabled="busy === 'batch_delete_rules' || !liveRuleMutationsAvailable"
               class="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2.5 py-1 font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
             >
               <Trash2 class="w-3.5 h-3.5" />
@@ -547,13 +571,25 @@
                 <td class="text-slate-400 text-[10px]">{{ formatDate(r.created_at) }}</td>
                 <td class="text-right">
                   <div class="flex items-center justify-end gap-2">
-                    <button @click="openEditRule(r)" class="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 hover:underline">
+                    <button
+                      @click="openEditRule(r)"
+                      :disabled="!liveRuleMutationsAvailable"
+                      class="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 hover:underline disabled:opacity-40"
+                    >
                       <Pencil class="w-3 h-3" /> Edit
                     </button>
-                    <button @click="duplicateRule(r)" class="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline">
+                    <button
+                      @click="duplicateRule(r)"
+                      :disabled="!liveRuleMutationsAvailable"
+                      class="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline disabled:opacity-40"
+                    >
                       <Copy class="w-3 h-3" /> Duplicate
                     </button>
-                    <button @click="deleteRule(r.id)" class="inline-flex items-center gap-1 text-rose-600 hover:text-rose-800 hover:underline">
+                    <button
+                      @click="deleteRule(r.id)"
+                      :disabled="!liveRuleMutationsAvailable"
+                      class="inline-flex items-center gap-1 text-rose-600 hover:text-rose-800 hover:underline disabled:opacity-40"
+                    >
                       <Trash2 class="w-3 h-3" /> Delete
                     </button>
                   </div>
@@ -625,10 +661,10 @@
               <tr v-for="r in ipRules" :key="r.id" class="hover:bg-slate-50/70">
                 <td>
                   <span
-                    :class="r.action === 'deny' ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'"
+                    :class="r.action === 'allow' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'"
                     class="px-2 py-0.5 rounded uppercase text-[10px] font-bold"
                   >
-                    {{ r.action === 'deny' ? 'BLOCKED' : 'ALLOWED' }}
+                    {{ r.action === 'allow' ? 'ALLOWED' : 'BLOCKED' }}
                   </span>
                 </td>
                 <td class="font-mono font-bold text-slate-900">{{ r.source_ip }}</td>
@@ -889,6 +925,7 @@
               <select v-model="ruleForm.action" class="np-input font-semibold">
                 <option value="allow">ALLOW (Accept)</option>
                 <option value="deny">DENY (Drop)</option>
+                <option value="reject">REJECT (Reject)</option>
               </select>
             </div>
           </div>
@@ -1243,12 +1280,30 @@ const sectionSubtitle = computed(() => {
   }
 })
 
+const liveRuleMutationsAvailable = computed(() => {
+  return ['live_ufw', 'mock'].includes(fwStatus.value.rule_source)
+})
+
+const liveRuleSourceWarning = computed(() => {
+  const source = fwStatus.value.rule_source
+  if (source === 'inactive') {
+    return 'UFW is inactive. The table shows the last known rule mirror; live rule mutations are disabled until UFW is active.'
+  }
+  if (source === 'unsupported') {
+    return 'The complete live UFW rule listing is unsupported. The table shows the last known rule mirror and live rule mutations are disabled.'
+  }
+  if (source === 'unavailable') {
+    return 'Live UFW state is unavailable. The table shows the last known rule mirror and live rule mutations are disabled.'
+  }
+  return ''
+})
+
 const blockedIps = computed(() => {
-  return rules.value.filter((r) => r.action === 'deny' || r.source_ip !== 'any')
+  return rules.value.filter((r) => r.action === 'deny' || r.action === 'reject' || r.source_ip !== 'any')
 })
 
 const ipRules = computed(() => {
-  return rules.value.filter((r) => r.port === 'any' || r.source_ip !== 'any' || r.action === 'deny')
+  return rules.value.filter((r) => r.port === 'any' || r.source_ip !== 'any' || r.action === 'deny' || r.action === 'reject')
 })
 
 const filteredRules = computed(() => {
@@ -1294,6 +1349,10 @@ const filteredServices = computed(() => {
   if (serviceFilter.value === 'All') return services.value
   return services.value.filter((s) => s.category.toLowerCase() === serviceFilter.value.toLowerCase())
 })
+
+function serviceCanToggle(service: any) {
+  return ['live_ufw', 'mock'].includes(service?.source) && service?.enabled !== null
+}
 
 const filteredLogs = computed(() => {
   return logs.value.filter((l) => {
@@ -1455,10 +1514,17 @@ async function updateDefaultPolicy(direction: string, policy: string) {
 async function toggleService(serviceKey: string, enable: boolean) {
   busy.value = `svc-${serviceKey}`
   try {
-    await apiFetch('/firewall/services/toggle', {
+    const result = await apiFetch<any>('/firewall/services/toggle', {
       method: 'POST',
       body: { service_key: serviceKey, enable, source_ip: 'any' },
     } as any)
+    if (result?.enabled !== enable) {
+      throw new Error(
+        enable
+          ? 'The service remains blocked by another UFW rule.'
+          : 'The service remains open because an external UFW rule still allows it.',
+      )
+    }
     notify(`Service port ${enable ? 'opened' : 'closed'} successfully`)
     await load()
   } catch (e: any) {

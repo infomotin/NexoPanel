@@ -521,6 +521,25 @@ def test_daemon_ufw_validator_accepts_the_command_shapes_the_panel_uses():
         command = _build_ufw_rule_command(action, port, protocol, source, delete=delete)
         assert _validate_ufw(command[1:]) is None, f"rejected: {command}"
 
+    commented = _build_ufw_rule_command(
+        "allow",
+        "80",
+        "tcp",
+        "any",
+        comment="Public web application",
+    )
+    assert _validate_ufw(commented[1:]) is None
+
+    commented_delete = _build_ufw_rule_command(
+        "allow",
+        "80",
+        "tcp",
+        "any",
+        comment="Public web application",
+        delete=True,
+    )
+    assert _validate_ufw(commented_delete[1:]) is None
+
 
 def test_ufw_rule_commands_include_the_required_rule_keyword():
     """ufw's allow/deny/reject are ambiguous with its `default` policy
@@ -576,6 +595,8 @@ def test_daemon_ufw_validator_still_rejects_hostile_arguments():
     assert _validate_ufw(["--force", "rule", "allow", "from", "not-an-ip", "to", "any"]) is not None
     assert _validate_ufw(["--force", "rule", "allow", "port", "99999", "to", "any"]) is not None
     assert _validate_ufw(["--force", "rule", "allow", "--exec=/bin/sh"]) is not None
+    assert _validate_ufw(["--force", "rule", "allow", "comment", "bad#comment"]) is not None
+    assert _validate_ufw(["--force", "rule", "allow", "comment", "bad'comment"]) is not None
     assert _validate_ufw(["reset"]) is not None
     assert _validate_ufw(["--force", "rule", "allow", "to", "192.168.1.1"]) is not None
     # The `rule` keyword may not be omitted: ufw would parse the command as

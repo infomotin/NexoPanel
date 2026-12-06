@@ -1,9 +1,12 @@
 """Firewall (UFW), Host OS Port Control, Services, GeoIP, Fail2Ban, and Live Logs API router."""
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,53 @@ from app.services.executor import get_node_executor
 router = APIRouter(prefix="/firewall", tags=["Firewall & Intrusion Prevention"])
 
 PORT_RE = re.compile(r"^(?:any|\d{1,5}(?::\d{1,5})?)$", re.IGNORECASE)
+UFW_RULE_ROW_RE = re.compile(
+    r"^(?P<target>\S+(?:\s+\(v6\))?)\s+"
+    r"(?P<action>ALLOW|DENY|REJECT|LIMIT)\s+"
+    r"(?P<direction>IN|OUT)\s+"
+    r"(?P<source>.+?)\s*$",
+    re.IGNORECASE,
+)
+UFW_RULE_ACTION_RE = re.compile(
+    r"\s+(?P<action>ALLOW|DENY|REJECT|LIMIT)\s+"
+    r"(?P<direction>IN|OUT|FWD)\s+",
+    re.IGNORECASE,
+)
+
+# UFW is the live source of truth. The database is synchronized from it so
+# rules created outside NexoPanel are immediately visible and manageable in
+# both the Firewall and Security pages.
+_firewall_sync_lock = asyncio.Lock()
+_firewall_mutation_lock = asyncio.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveUfwSnapshot:
+    """A classified view of the host's live UFW state."""
+
+    rules: list[dict[str, str]] | None
+    default_incoming: str
+    raw: str
+    active: bool
+    available: bool
+    complete: bool
+    source: str
+
+    @property
+    def authoritative(self) -> bool:
+        """Whether the rules safely represent the complete live listing."""
+        return self.rules is not None
+
+
+def _serialized_firewall_mutation(function):
+    """Serialize UFW/DB mutations within this control-plane process."""
+
+    @wraps(function)
+    async def wrapper(*args, **kwargs):
+        async with _firewall_mutation_lock:
+            return await function(*args, **kwargs)
+
+    return wrapper
 
 # ufw has no CLI support for blocking every ICMP type: its `proto` keyword
 # only accepts tcp/udp/igmp/esp/ah/gre/vrrp/ipv6, so `ufw deny proto icmp`
@@ -219,7 +269,7 @@ COUNTRY_CATALOG: list[dict[str, str]] = [
 class FirewallRuleCreate(BaseModel):
     port: str = Field(default="any", min_length=1, max_length=15)
     protocol: str = Field(default="tcp", pattern="^(tcp|udp|any)$")
-    action: str = Field(default="allow", pattern="^(allow|deny)$")
+    action: str = Field(default="allow", pattern="^(allow|deny|reject)$")
     source_ip: str = Field(default="any", max_length=64)
     comment: str = Field(default="", max_length=255)
 
@@ -240,6 +290,18 @@ class FirewallRuleCreate(BaseModel):
     @classmethod
     def check_source(cls, v: str) -> str:
         return validate_ip_or_network(v)
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, v: str) -> str:
+        comment = v.strip()
+        if "#" in comment:
+            raise ValueError("Comment must not contain '#'")
+        if "'" in comment:
+            raise ValueError("Comment must not contain a single quote")
+        if any(ord(character) < 32 or ord(character) == 127 for character in comment):
+            raise ValueError("Comment must not contain control characters")
+        return comment
 
 
 class FirewallRuleBatchDelete(BaseModel):
@@ -309,7 +371,7 @@ class UnbanIpRequest(BaseModel):
 async def _detect_listening_ports(executor: Any) -> list[dict[str, Any]]:
     """Scan real listening sockets on host OS via ss or netstat, fallback to mock if dev/test."""
     ports: list[dict[str, Any]] = []
-    res = await executor.run_command(["/usr/sbin/ss", "-H", "-tulnp"])
+    res = await executor.run_command(["/usr/bin/ss", "-H", "-tulnp"])
 
     if res.ok and res.stdout.strip():
         for line in res.stdout.splitlines():
@@ -363,7 +425,7 @@ async def _detect_listening_ports(executor: Any) -> list[dict[str, Any]]:
                 "state": state,
             })
 
-    if not ports or executor.use_mock:
+    if executor.use_mock:
         # Standard realistic host sockets for development and verification
         ports = [
             {"protocol": "tcp", "local_address": "0.0.0.0", "port": "22", "process": "sshd", "pid": "842", "state": "LISTEN"},
@@ -388,6 +450,7 @@ def _build_ufw_rule_command(
     protocol: str,
     source_ip: str,
     *,
+    comment: str = "",
     delete: bool = False,
 ) -> list[str]:
     """Build a UFW rule command from discrete argv elements.
@@ -410,6 +473,8 @@ def _build_ufw_rule_command(
     cmd.extend(["from", source_ip, "to", "any"])
     if port != "any":
         cmd.extend(["port", port])
+    if comment:
+        cmd.extend(["comment", comment])
     return cmd
 
 
@@ -421,6 +486,457 @@ def _rule_snapshot(rule: FirewallRuleCreate) -> dict[str, str]:
         "source_ip": rule.source_ip,
         "comment": rule.comment,
     }
+
+
+def _parse_ufw_rules_with_completeness(
+    raw: str,
+) -> tuple[list[dict[str, str]], bool]:
+    """Parse ingress rules and report whether every rule was representable.
+
+    UFW prints the IPv4 and IPv6 form of a rule as separate rows. They are
+    intentionally collapsed into one logical rule because NexoPanel manages
+    both address families with the same command.
+
+    The completeness flag is deliberately conservative. UFW can also emit
+    application profiles, comma-separated ports, ``limit`` actions and
+    interface/logging selectors. Those shapes cannot be safely reconstructed
+    by the panel's CRUD commands, so a listing containing one must not be
+    treated as an authoritative snapshot for destructive reconciliation.
+    """
+    rules_by_key: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    family_actions: dict[tuple[str, str, str], dict[str, str]] = {}
+    complete = True
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        rule_body, separator, comment = line.partition("#")
+        action_match = UFW_RULE_ACTION_RE.search(rule_body)
+        if action_match is None:
+            continue
+        if action_match.group("direction").upper() != "IN":
+            continue
+
+        match = UFW_RULE_ROW_RE.match(rule_body.strip())
+        if match is None:
+            complete = False
+            continue
+
+        action = match.group("action").lower()
+        if action not in {"allow", "deny", "reject"}:
+            complete = False
+            continue
+
+        target_text = match.group("target").strip()
+        source_text = match.group("source").strip()
+        family = (
+            "ipv6"
+            if "(v6)" in target_text.lower() or "(v6)" in source_text.lower()
+            else "ipv4"
+        )
+        target = re.sub(r"\s+\(v6\)$", "", target_text)
+        if "/" in target:
+            port, protocol = target.rsplit("/", 1)
+        else:
+            port, protocol = target, "any"
+        port = port.strip().lower()
+        protocol = protocol.strip().lower()
+        if port == "anywhere":
+            port = "any"
+        if not PORT_RE.fullmatch(port):
+            complete = False
+            continue
+        if protocol not in {"tcp", "udp", "any"}:
+            complete = False
+            continue
+
+        source_ip = re.sub(
+            r"\s+\(v6\)$", "", source_text
+        ).lower()
+        if "(log)" in source_ip:
+            complete = False
+            continue
+        if source_ip.startswith("anywhere"):
+            source_ip = "any"
+        else:
+            try:
+                source_ip = str(ipaddress.ip_network(source_ip, strict=False))
+            except ValueError:
+                complete = False
+                continue
+
+        selector = (port, protocol, source_ip)
+        actions_by_family = family_actions.setdefault(selector, {})
+        existing_action = actions_by_family.get(family)
+        if existing_action is not None and existing_action != action:
+            complete = False
+        actions_by_family[family] = action
+
+        comment_text = comment.strip() if separator else ""
+        if (
+            len(comment_text) > 255
+            or "#" in comment_text
+            or "'" in comment_text
+        ):
+            complete = False
+            continue
+
+        rule = {
+            "port": port,
+            "protocol": protocol,
+            "action": action,
+            "source_ip": source_ip,
+            "comment": comment_text,
+        }
+        key = (port, protocol, action, source_ip)
+        existing = rules_by_key.get(key)
+        if existing is None:
+            rules_by_key[key] = rule
+        elif not existing["comment"] and rule["comment"]:
+            existing["comment"] = rule["comment"]
+
+    # A single logical selector with different actions in the IPv4 and IPv6
+    # chains cannot be represented by one panel rule. Treat such a listing as
+    # incomplete instead of silently collapsing the two policies.
+    for family_actions_for_selector in family_actions.values():
+        if (
+            len(family_actions_for_selector) > 1
+            and len(set(family_actions_for_selector.values())) > 1
+        ):
+            complete = False
+
+    return list(rules_by_key.values()), complete
+
+
+def _parse_ufw_rules(raw: str) -> list[dict[str, str]]:
+    """Parse the user-defined ingress rules from ``ufw status verbose``."""
+    rules, _complete = _parse_ufw_rules_with_completeness(raw)
+    return rules
+
+
+def _parse_ufw_default_incoming(raw: str) -> str:
+    """Return UFW's incoming default policy."""
+    match = re.search(
+        r"Default:\s*([a-z]+)\s*\(incoming\)",
+        raw,
+        re.IGNORECASE,
+    )
+    return match.group(1).lower() if match else "deny"
+
+
+async def _read_live_ufw_snapshot(executor: Any) -> _LiveUfwSnapshot:
+    """Return a classified snapshot of the host's live UFW state.
+
+    ``rules`` is populated only when UFW is active and every listed ingress
+    rule has a shape the panel can safely reconstruct. Inactive, unavailable
+    and unsupported listings retain ``None`` so callers cannot mistake a
+    partial view for an authoritative rule set.
+    """
+    if getattr(executor, "use_mock", False):
+        return _LiveUfwSnapshot(
+            rules=None,
+            default_incoming="deny",
+            raw="",
+            active=True,
+            available=False,
+            complete=False,
+            source="mock",
+        )
+
+    result = await executor.run_command(
+        ["/usr/sbin/ufw", "status", "verbose"], timeout=20
+    )
+    raw = result.stdout or ""
+    default_incoming = _parse_ufw_default_incoming(raw)
+    if not result.ok:
+        return _LiveUfwSnapshot(
+            rules=None,
+            default_incoming=default_incoming,
+            raw=raw,
+            active=False,
+            available=False,
+            complete=False,
+            source="unavailable",
+        )
+
+    active = bool(
+        re.search(
+            r"^Status:\s*active\s*$",
+            raw,
+            re.IGNORECASE | re.MULTILINE,
+        )
+    )
+    if not active:
+        source = (
+            "inactive"
+            if re.search(
+                r"^Status:\s*inactive\s*$",
+                raw,
+                re.IGNORECASE | re.MULTILINE,
+            )
+            else "unsupported"
+        )
+        return _LiveUfwSnapshot(
+            rules=None,
+            default_incoming=default_incoming,
+            raw=raw,
+            active=False,
+            available=True,
+            complete=False,
+            source=source,
+        )
+
+    rules, complete = _parse_ufw_rules_with_completeness(raw)
+    if not complete:
+        return _LiveUfwSnapshot(
+            rules=None,
+            default_incoming=default_incoming,
+            raw=raw,
+            active=True,
+            available=True,
+            complete=False,
+            source="unsupported",
+        )
+    return _LiveUfwSnapshot(
+        rules=rules,
+        default_incoming=default_incoming,
+        raw=raw,
+        active=True,
+        available=True,
+        complete=True,
+        source="live_ufw",
+    )
+
+
+async def _database_firewall_rules(
+    db: AsyncSession,
+    node_id: str,
+) -> list[dict[str, str]]:
+    rows = (
+        await db.execute(
+            select(FirewallRule).where(FirewallRule.node_id == node_id)
+        )
+    ).scalars().all()
+    return [
+        {
+            "port": row.port,
+            "protocol": row.protocol,
+            "action": row.action,
+            "source_ip": row.source_ip,
+            "comment": row.comment,
+        }
+        for row in rows
+    ]
+
+
+def _port_spec_covers(rule_port: str, wanted_port: str) -> bool:
+    """Whether a UFW port selector covers the requested port or range."""
+    if rule_port == "any":
+        return True
+
+    if ":" in wanted_port:
+        wanted_start_raw, wanted_end_raw = wanted_port.split(":", 1)
+        if ":" not in rule_port:
+            return False
+        rule_start_raw, rule_end_raw = rule_port.split(":", 1)
+        try:
+            rule_start = int(rule_start_raw)
+            rule_end = int(rule_end_raw)
+            wanted_start = int(wanted_start_raw)
+            wanted_end = int(wanted_end_raw)
+        except ValueError:
+            return False
+        return rule_start <= wanted_start and rule_end >= wanted_end
+
+    try:
+        wanted = int(wanted_port)
+    except ValueError:
+        return False
+    if ":" in rule_port:
+        rule_start_raw, rule_end_raw = rule_port.split(":", 1)
+        try:
+            return int(rule_start_raw) <= wanted <= int(rule_end_raw)
+        except ValueError:
+            return False
+    return rule_port == wanted_port
+
+
+def _rule_matches(
+    rule: dict[str, str],
+    wanted_protocol: str,
+    wanted_port: str,
+) -> bool:
+    rule_protocol = str(rule.get("protocol", "any")).lower()
+    if wanted_protocol == "any":
+        if rule_protocol != "any":
+            return False
+    elif rule_protocol not in {"any", wanted_protocol.lower()}:
+        return False
+    return _port_spec_covers(str(rule.get("port", "any")), wanted_port)
+
+
+def _rule_source_matches(rule: dict[str, str], source_ip: str) -> bool:
+    return str(rule.get("source_ip", "any")).lower() == source_ip.lower()
+
+
+def _rule_exactly_matches_service(
+    rule: dict[str, str],
+    protocol: str,
+    port: str,
+) -> bool:
+    """Whether a rule uses the exact selector managed by a service toggle.
+
+    A broader range may keep a service reachable, but removing that unrelated
+    range when the service is disabled would also close ports outside the
+    service. Only exact protocol/port selectors are safe to remove.
+    """
+    return (
+        str(rule.get("protocol", "any")).lower() == protocol.lower()
+        and str(rule.get("port", "any")).lower() == port.lower()
+    )
+
+
+def _first_matching_rule_action(
+    rules: list[dict[str, str]],
+    protocol: str,
+    port: str,
+    source_ip: str = "any",
+) -> str | None:
+    """Return the first matching UFW action, respecting rule order."""
+    for rule in rules:
+        if (
+            _rule_source_matches(rule, source_ip)
+            and _rule_matches(rule, protocol, port)
+        ):
+            return str(rule.get("action", "")).lower()
+    return None
+
+
+def _service_is_enabled(
+    rules: list[dict[str, str]],
+    service: dict[str, Any],
+    default_incoming: str,
+    source_ip: str = "any",
+) -> bool:
+    """Whether every service port is effectively allowed by UFW."""
+    for port in service["ports"]:
+        action = _first_matching_rule_action(
+            rules,
+            service["protocol"],
+            port,
+            source_ip,
+        )
+        if action == "allow":
+            continue
+        if action in {"deny", "reject"}:
+            return False
+        if default_incoming != "allow":
+            return False
+    return True
+
+
+def _ufw_delete_succeeded(result: Any) -> bool:
+    """Whether UFW actually removed a rule rather than reporting a no-op."""
+    if not result.ok:
+        return False
+    output = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    return (
+        "could not delete non-existent rule" not in output
+        and "skipping deleting existing rule" not in output
+    )
+
+
+def _ufw_add_succeeded(result: Any) -> bool:
+    """Whether UFW actually added a rule rather than skipping a duplicate."""
+    if not result.ok:
+        return False
+    output = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    return "skipping adding existing rule" not in output
+
+
+async def _synchronise_firewall_rules(
+    db: AsyncSession,
+    executor: Any,
+) -> _LiveUfwSnapshot:
+    """Mirror the live UFW rule set into NexoPanel's managed-rule table."""
+    node_id = getattr(executor, "node_id", "local-node-01")
+
+    async with _firewall_sync_lock:
+        # Read while holding the lock so an older snapshot cannot overwrite a
+        # newer one after concurrent requests have completed.
+        snapshot = await _read_live_ufw_snapshot(executor)
+        if snapshot.rules is None:
+            return snapshot
+        live_rules = snapshot.rules
+
+        live_by_key: dict[tuple[str, str, str], dict[str, str]] = {}
+        for rule in live_rules:
+            key = (rule["port"], rule["protocol"], rule["source_ip"])
+            live_by_key.setdefault(key, rule)
+
+        rows = (
+            await db.execute(
+                select(FirewallRule).where(FirewallRule.node_id == node_id)
+            )
+        ).scalars().all()
+        rows_by_key: dict[tuple[str, str, str], FirewallRule] = {}
+        for row in rows:
+            key = (row.port, row.protocol, row.source_ip)
+            rows_by_key.setdefault(key, row)
+
+        for live_rule in live_by_key.values():
+            key = (
+                live_rule["port"],
+                live_rule["protocol"],
+                live_rule["source_ip"],
+            )
+            row = rows_by_key.get(key)
+            if row is None:
+                db.add(
+                    FirewallRule(
+                        node_id=node_id,
+                        port=live_rule["port"],
+                        protocol=live_rule["protocol"],
+                        action=live_rule["action"],
+                        source_ip=live_rule["source_ip"],
+                        comment=live_rule["comment"],
+                    )
+                )
+            else:
+                row.action = live_rule["action"]
+                if row.comment != live_rule["comment"]:
+                    row.comment = live_rule["comment"]
+
+        for row in rows:
+            key = (row.port, row.protocol, row.source_ip)
+            canonical = rows_by_key.get(key)
+            if key not in live_by_key or canonical is not row:
+                await db.delete(row)
+
+        await db.commit()
+
+    return snapshot
+
+
+def _require_authoritative_live_ufw(snapshot: _LiveUfwSnapshot) -> None:
+    """Reject live mutations when UFW cannot provide a safe rule snapshot."""
+    if snapshot.authoritative:
+        return
+    details = {
+        "inactive": "UFW is inactive; no live rule state was changed",
+        "unsupported": (
+            "The complete live UFW rule listing is unsupported or unavailable; "
+            "no live rule state was changed"
+        ),
+        "unavailable": "Live UFW state is unavailable; no live rule state was changed",
+        "mock": "The mock executor cannot provide live UFW state",
+    }
+    raise HTTPException(
+        status_code=503,
+        detail=details.get(snapshot.source, "Live UFW state is unavailable"),
+    )
 
 
 def _ufw_icmp_blocked(raw: str) -> bool:
@@ -533,13 +1049,12 @@ async def get_firewall_status(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     executor = get_node_executor()
-    res = await executor.run_command(["/usr/sbin/ufw", "status", "verbose"])
-
-    raw = res.stdout
-    active = "Status: active" in raw or executor.use_mock
+    snapshot = await _read_live_ufw_snapshot(executor)
+    raw = snapshot.raw
+    active = snapshot.active or executor.use_mock
 
     # Parse default policies
-    default_incoming = "deny"
+    default_incoming = snapshot.default_incoming
     default_outgoing = "allow"
     logging = "low"
     m_default = re.search(r"Default:\s*([a-z]+)\s*\(incoming\),\s*([a-z]+)\s*\(outgoing\)", raw, re.IGNORECASE)
@@ -551,13 +1066,31 @@ async def get_firewall_status(
     if m_logging:
         logging = m_logging.group(1).strip()
 
-    # Query rule counts
-    rule_count = (await db.execute(select(func.count(FirewallRule.id)))).scalar() or 0
-    blocked_ips_count = (
-        await db.execute(
-            select(func.count(FirewallRule.id)).where(FirewallRule.action == "deny")
+    # Query rule counts from a complete live UFW rule set whenever it is
+    # available. An inactive firewall does not enumerate its retained rules.
+    live_rules = snapshot.rules
+    if live_rules is not None:
+        rule_count = len(live_rules)
+        blocked_ips_count = sum(
+            1 for rule in live_rules if rule["action"] in {"deny", "reject"}
         )
-    ).scalar() or 0
+    else:
+        node_id = getattr(executor, "node_id", "local-node-01")
+        rule_count = (
+            await db.execute(
+                select(func.count(FirewallRule.id)).where(
+                    FirewallRule.node_id == node_id
+                )
+            )
+        ).scalar() or 0
+        blocked_ips_count = (
+            await db.execute(
+                select(func.count(FirewallRule.id)).where(
+                    FirewallRule.node_id == node_id,
+                    FirewallRule.action.in_(("deny", "reject")),
+                )
+            )
+        ).scalar() or 0
     country_blocks_count = (await db.execute(select(func.count(CountryBlock.id)))).scalar() or 0
 
     # ufw's own status output only lists rules it manages through its CLI, so
@@ -587,6 +1120,8 @@ async def get_firewall_status(
         "icmp_blocked": icmp_blocked,
         "rule_count": rule_count,
         "blocked_ips_count": blocked_ips_count,
+        "rule_source": snapshot.source,
+        "rules_complete": snapshot.complete,
         "country_blocks_count": country_blocks_count,
     }
 
@@ -844,28 +1379,53 @@ async def get_listening_ports(
     """Return active host sockets and cross-reference with configured firewall rules."""
     executor = get_node_executor()
     raw_ports = await _detect_listening_ports(executor)
+    snapshot = await _read_live_ufw_snapshot(executor)
+    source = snapshot.source
+    rules = snapshot.rules
 
-    rules = (await db.execute(select(FirewallRule))).scalars().all()
-    allowed_ports = {r.port for r in rules if r.action == "allow"}
-    denied_ports = {r.port for r in rules if r.action == "deny"}
+    # The mock executor has no live UFW stream, so its database mirror remains
+    # useful for development. A real unsupported or unavailable listing must
+    # never be presented as an authoritative effective state.
+    if rules is None and source == "mock":
+        node_id = getattr(executor, "node_id", "local-node-01")
+        rules = await _database_firewall_rules(db, node_id)
 
     result: list[dict[str, Any]] = []
     for item in raw_ports:
         port = str(item.get("port", ""))
         addr = str(item.get("local_address", ""))
+        protocol = str(item.get("protocol", "tcp"))
 
         if addr in ("127.0.0.1", "::1", "localhost"):
             status_text = "loopback_only"
-        elif port in denied_ports:
-            status_text = "blocked"
-        elif port in allowed_ports:
+        elif source == "inactive":
+            # An inactive firewall does not filter incoming traffic.
             status_text = "allowed"
+        elif source == "live_ufw":
+            action = _first_matching_rule_action(rules or [], protocol, port)
+            if action == "allow":
+                status_text = "allowed"
+            elif action in {"deny", "reject"}:
+                status_text = "blocked"
+            elif snapshot.default_incoming == "allow":
+                status_text = "allowed"
+            else:
+                status_text = "blocked"
+        elif source == "mock":
+            action = _first_matching_rule_action(rules or [], protocol, port)
+            if action == "allow":
+                status_text = "allowed"
+            elif action in {"deny", "reject"}:
+                status_text = "blocked"
+            else:
+                status_text = "unconfigured"
         else:
-            status_text = "unconfigured"
+            status_text = "unknown"
 
         result.append({
             **item,
             "firewall_status": status_text,
+            "firewall_source": source,
         })
     return result
 
@@ -876,24 +1436,66 @@ async def list_services(
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     """Return common server services with their firewall status."""
-    rules = (await db.execute(select(FirewallRule))).scalars().all()
-    rule_map = {f"{r.port}:{r.protocol}:{r.source_ip}": r for r in rules}
+    executor = get_node_executor()
+    snapshot = await _read_live_ufw_snapshot(executor)
+    source = snapshot.source
+    rules = snapshot.rules
+
+    # The mock executor has no live UFW stream, so its database mirror remains
+    # useful for development. A real unsupported or unavailable listing must
+    # never be presented as an authoritative effective state.
+    if rules is None and source == "mock":
+        node_id = getattr(executor, "node_id", "local-node-01")
+        rules = await _database_firewall_rules(db, node_id)
+
+    node_id = getattr(executor, "node_id", "local-node-01")
+    database_rules = (
+        await db.execute(
+            select(FirewallRule).where(FirewallRule.node_id == node_id)
+        )
+    ).scalars().all()
 
     services_out: list[dict[str, Any]] = []
     for svc in PREDEFINED_SERVICES:
-        # A service is enabled if all its primary ports are allowed
-        all_enabled = True
-        matched_rule_ids = []
-        for p in svc["ports"]:
-            # Check for exact port or proto match
-            found = False
-            for r in rules:
-                if r.port == p and r.action == "allow":
-                    found = True
-                    matched_rule_ids.append(r.id)
-                    break
-            if not found:
-                all_enabled = False
+        # A service is enabled if every primary port is effectively allowed.
+        # This includes rules created outside NexoPanel.
+        if source == "live_ufw":
+            all_enabled: bool | None = _service_is_enabled(
+                rules or [],
+                svc,
+                snapshot.default_incoming,
+            )
+        elif source == "inactive":
+            # No firewall is enforcing traffic, so the service is not filtered.
+            all_enabled = True
+        elif source == "mock":
+            all_enabled = _service_is_enabled(
+                rules or [],
+                svc,
+                snapshot.default_incoming,
+            )
+        else:
+            all_enabled = None
+        matched_rule_ids = [
+            row.id
+            for row in database_rules
+            if row.action == "allow"
+            and row.source_ip == "any"
+            and any(
+                _rule_matches(
+                    {
+                        "port": row.port,
+                        "protocol": row.protocol,
+                        "action": row.action,
+                        "source_ip": row.source_ip,
+                        "comment": row.comment,
+                    },
+                    svc["protocol"],
+                    port,
+                )
+                for port in svc["ports"]
+            )
+        ]
 
         services_out.append({
             "key": svc["key"],
@@ -904,11 +1506,13 @@ async def list_services(
             "description": svc["description"],
             "enabled": all_enabled,
             "rule_ids": matched_rule_ids,
+            "source": source,
         })
     return services_out
 
 
 @router.post("/services/toggle")
+@_serialized_firewall_mutation
 async def toggle_service(
     body: ServiceToggleRequest,
     request: Request,
@@ -921,65 +1525,169 @@ async def toggle_service(
         raise HTTPException(status_code=404, detail="Service definition not found")
 
     executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
+    live_rules = snapshot.rules
+    default_incoming = snapshot.default_incoming
+    if live_rules is None:
+        live_rules = await _database_firewall_rules(db, node_id)
+
+    database_rules = (
+        await db.execute(
+            select(FirewallRule).where(FirewallRule.node_id == node_id)
+        )
+    ).scalars().all()
+    service_comment = f"Service: {svc['name']}"
 
     if body.enable:
-        # Create rules for each port
         for port in svc["ports"]:
-            # Check if already exists
-            existing = (
-                await db.execute(
-                    select(FirewallRule).where(
-                        FirewallRule.port == port,
-                        FirewallRule.protocol == svc["protocol"],
-                        FirewallRule.action == "allow",
-                        FirewallRule.source_ip == body.source_ip,
+            action = _first_matching_rule_action(
+                live_rules,
+                svc["protocol"],
+                port,
+                body.source_ip,
+            )
+            if action == "allow":
+                continue
+            if action in {"deny", "reject"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Port {port} is blocked by an earlier UFW rule; "
+                        "the service was not enabled"
+                    ),
+                )
+            if default_incoming == "allow":
+                continue
+
+            cmd = _build_ufw_rule_command(
+                "allow",
+                port,
+                svc["protocol"],
+                body.source_ip,
+                comment=service_comment,
+            )
+            res = await executor.run_command(cmd)
+            if not _ufw_add_succeeded(res) and not executor.use_mock:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"UFW service rule failed: {res.stderr or res.stdout}",
+                )
+
+            live_rules.append(
+                {
+                    "port": port,
+                    "protocol": svc["protocol"],
+                    "action": "allow",
+                    "source_ip": body.source_ip,
+                    "comment": service_comment,
+                }
+            )
+            existing = next(
+                (
+                    row
+                    for row in database_rules
+                    if row.port == port
+                    and row.protocol == svc["protocol"]
+                    and row.action == "allow"
+                    and row.source_ip == body.source_ip
+                ),
+                None,
+            )
+            if existing is None:
+                db.add(
+                    FirewallRule(
+                        node_id=node_id,
+                        port=port,
+                        protocol=svc["protocol"],
+                        action="allow",
+                        source_ip=body.source_ip,
+                        comment=service_comment,
                     )
                 )
-            ).scalar_one_or_none()
-
-            if not existing:
-                cmd = _build_ufw_rule_command(
-                    "allow", port, svc["protocol"], body.source_ip
-                )
-                res = await executor.run_command(cmd)
-                if not res.ok and not executor.use_mock:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"UFW service rule failed: {res.stderr or res.stdout}",
-                    )
-
-                new_rule = FirewallRule(
-                    port=port,
-                    protocol=svc["protocol"],
-                    action="allow",
-                    source_ip=body.source_ip,
-                    comment=f"Service: {svc['name']}",
-                )
-                db.add(new_rule)
+            else:
+                existing.comment = service_comment
     else:
-        # Remove rules for this service
-        for port in svc["ports"]:
-            rules = (
-                await db.execute(
-                    select(FirewallRule).where(
-                        FirewallRule.port == port,
-                        FirewallRule.action == "allow",
-                        FirewallRule.comment == f"Service: {svc['name']}",
-                    )
-                )
-            ).scalars().all()
-            for r in rules:
-                cmd = _build_ufw_rule_command(
-                    "allow", r.port, r.protocol, r.source_ip, delete=True
-                )
-                res = await executor.run_command(cmd)
-                if not res.ok and not executor.use_mock:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"UFW service rule removal failed: {res.stderr or res.stdout}",
-                    )
-                await db.delete(r)
+        # Only remove rules owned by this panel service. External rules may
+        # intentionally keep the same service open, so they are reported as
+        # the effective state instead of being deleted as a side effect.
+        managed_keys: set[tuple[str, str, str, str]] = {
+            (row.port, row.protocol, row.action, row.source_ip)
+            for row in database_rules
+            if row.comment == service_comment
+        }
+        managed_keys.update(
+            (
+                rule["port"],
+                rule["protocol"],
+                rule["action"],
+                rule["source_ip"],
+            )
+            for rule in live_rules
+            if rule.get("comment") == service_comment
+        )
 
+        rules_to_remove: dict[tuple[str, str, str, str], dict[str, str]] = {}
+        for rule in live_rules:
+            key = (
+                rule["port"],
+                rule["protocol"],
+                rule["action"],
+                rule["source_ip"],
+            )
+            if (
+                key not in managed_keys
+                or rule["action"] != "allow"
+                or rule["port"] == "any"
+                or not _rule_source_matches(rule, body.source_ip)
+            ):
+                continue
+            if any(
+                _rule_exactly_matches_service(rule, svc["protocol"], port)
+                for port in svc["ports"]
+            ):
+                rules_to_remove[key] = rule
+
+        for rule in rules_to_remove.values():
+            cmd = _build_ufw_rule_command(
+                rule["action"],
+                rule["port"],
+                rule["protocol"],
+                rule["source_ip"],
+                comment=rule.get("comment", ""),
+                delete=True,
+            )
+            res = await executor.run_command(cmd)
+            if not _ufw_delete_succeeded(res) and not executor.use_mock:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"UFW service rule removal failed: {res.stderr or res.stdout}",
+                )
+
+        live_rules = [
+            rule
+            for rule in live_rules
+            if (
+                rule["port"],
+                rule["protocol"],
+                rule["action"],
+                rule["source_ip"],
+            )
+            not in rules_to_remove
+        ]
+        for row in database_rules:
+            key = (row.port, row.protocol, row.action, row.source_ip)
+            if key in rules_to_remove:
+                await db.delete(row)
+
+    enabled = _service_is_enabled(
+        live_rules,
+        svc,
+        default_incoming,
+        body.source_ip,
+    )
     await record_audit_event(
         db,
         actor=actor,
@@ -987,9 +1695,15 @@ async def toggle_service(
         permission="firewall:write",
         action="toggle_service",
         target_resource=f"service:{svc['key']}:{body.enable}",
+        after_state={"enabled": enabled},
     )
     await db.commit()
-    return {"ok": True, "service": svc["name"], "enabled": body.enable}
+    return {
+        "ok": enabled == body.enable,
+        "service": svc["name"],
+        "requested": body.enable,
+        "enabled": enabled,
+    }
 
 
 @router.get("/rules")
@@ -997,7 +1711,16 @@ async def list_firewall_rules(
     _: User = Depends(require_permission("firewall:read")),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    rules = (await db.execute(select(FirewallRule).order_by(FirewallRule.id.desc()))).scalars().all()
+    executor = get_node_executor()
+    await _synchronise_firewall_rules(db, executor)
+    node_id = getattr(executor, "node_id", "local-node-01")
+    rules = (
+        await db.execute(
+            select(FirewallRule)
+            .where(FirewallRule.node_id == node_id)
+            .order_by(FirewallRule.id.desc())
+        )
+    ).scalars().all()
     return [
         {
             "id": r.id,
@@ -1013,6 +1736,7 @@ async def list_firewall_rules(
 
 
 @router.post("/rules", status_code=status.HTTP_201_CREATED)
+@_serialized_firewall_mutation
 async def create_firewall_rule(
     body: FirewallRuleCreate,
     request: Request,
@@ -1020,15 +1744,43 @@ async def create_firewall_rule(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
+    existing = (
+        await db.execute(
+            select(FirewallRule).where(
+                FirewallRule.node_id == node_id,
+                FirewallRule.port == body.port,
+                FirewallRule.protocol == body.protocol,
+                FirewallRule.source_ip == body.source_ip,
+            )
+        )
+    ).scalars().first()
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A firewall rule with the same port, protocol and source already "
+                f"exists (id {existing.id})"
+            ),
+        )
+
     cmd = _build_ufw_rule_command(
-        body.action, body.port, body.protocol, body.source_ip
+        body.action,
+        body.port,
+        body.protocol,
+        body.source_ip,
+        comment=body.comment,
     )
 
     res = await executor.run_command(cmd)
-    if not res.ok and not executor.use_mock:
+    if not _ufw_add_succeeded(res) and not executor.use_mock:
         raise HTTPException(status_code=500, detail=f"UFW rule failed: {res.stderr or res.stdout}")
 
     rule = FirewallRule(
+        node_id=node_id,
         port=body.port,
         protocol=body.protocol,
         action=body.action,
@@ -1056,7 +1808,15 @@ async def create_firewall_rule(
     }
 
 
-def _exportable_rule(rule: FirewallRule) -> dict[str, str]:
+def _exportable_rule(rule: FirewallRule | dict[str, str]) -> dict[str, str]:
+    if isinstance(rule, dict):
+        return {
+            "port": rule["port"],
+            "protocol": rule["protocol"],
+            "action": rule["action"],
+            "source_ip": rule["source_ip"],
+            "comment": rule.get("comment", ""),
+        }
     return {
         "port": rule.port,
         "protocol": rule.protocol,
@@ -1072,8 +1832,15 @@ async def export_firewall_rules(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Export a portable, versioned representation of the firewall rules."""
+    executor = get_node_executor()
+    await _synchronise_firewall_rules(db, executor)
+    node_id = getattr(executor, "node_id", "local-node-01")
     rules = (
-        await db.execute(select(FirewallRule).order_by(FirewallRule.id.asc()))
+        await db.execute(
+            select(FirewallRule)
+            .where(FirewallRule.node_id == node_id)
+            .order_by(FirewallRule.id.asc())
+        )
     ).scalars().all()
     return {
         "version": "1.0",
@@ -1083,6 +1850,7 @@ async def export_firewall_rules(
 
 
 @router.post("/rules/import")
+@_serialized_firewall_mutation
 async def import_firewall_rules(
     body: dict[str, Any] | list[dict[str, Any]],
     request: Request,
@@ -1098,10 +1866,14 @@ async def import_firewall_rules(
         raise HTTPException(status_code=400, detail="Import payload must contain a 'rules' list")
 
     executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
     imported_ids: list[int] = []
     skipped_details: list[dict[str, Any]] = []
     error_details: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
 
     for index, raw_rule in enumerate(raw_rules):
         try:
@@ -1120,7 +1892,6 @@ async def import_firewall_rules(
         rule_key = (
             rule_data.port,
             rule_data.protocol,
-            rule_data.action,
             rule_data.source_ip,
         )
         if rule_key in seen:
@@ -1135,9 +1906,9 @@ async def import_firewall_rules(
         existing = (
             await db.execute(
                 select(FirewallRule).where(
+                    FirewallRule.node_id == node_id,
                     FirewallRule.port == rule_data.port,
                     FirewallRule.protocol == rule_data.protocol,
-                    FirewallRule.action == rule_data.action,
                     FirewallRule.source_ip == rule_data.source_ip,
                 )
             )
@@ -1155,9 +1926,10 @@ async def import_firewall_rules(
             rule_data.port,
             rule_data.protocol,
             rule_data.source_ip,
+            comment=rule_data.comment,
         )
         res = await executor.run_command(cmd)
-        if not res.ok and not executor.use_mock:
+        if not _ufw_add_succeeded(res) and not executor.use_mock:
             error_details.append({
                 "index": index,
                 "rule": _rule_snapshot(rule_data),
@@ -1166,6 +1938,7 @@ async def import_firewall_rules(
             continue
 
         rule = FirewallRule(
+            node_id=node_id,
             port=rule_data.port,
             protocol=rule_data.protocol,
             action=rule_data.action,
@@ -1203,6 +1976,7 @@ async def import_firewall_rules(
 
 
 @router.post("/rules/batch-delete")
+@_serialized_firewall_mutation
 async def batch_delete_firewall_rules(
     body: FirewallRuleBatchDelete | list[int],
     request: Request,
@@ -1213,22 +1987,36 @@ async def batch_delete_firewall_rules(
     ids = body.ids if isinstance(body, FirewallRuleBatchDelete) else body
     unique_ids = list(dict.fromkeys(ids))
     executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
     results: list[dict[str, Any]] = []
     deleted_count = 0
 
     for rule_id in unique_ids:
         rule = (
-            await db.execute(select(FirewallRule).where(FirewallRule.id == rule_id))
+            await db.execute(
+                select(FirewallRule).where(
+                    FirewallRule.id == rule_id,
+                    FirewallRule.node_id == node_id,
+                )
+            )
         ).scalar_one_or_none()
         if not rule:
             results.append({"id": rule_id, "ok": False, "deleted": False, "error": "Rule not found"})
             continue
 
         cmd = _build_ufw_rule_command(
-            rule.action, rule.port, rule.protocol, rule.source_ip, delete=True
+            rule.action,
+            rule.port,
+            rule.protocol,
+            rule.source_ip,
+            comment=rule.comment,
+            delete=True,
         )
         res = await executor.run_command(cmd)
-        if not res.ok and not executor.use_mock:
+        if not _ufw_delete_succeeded(res) and not executor.use_mock:
             results.append({
                 "id": rule_id,
                 "ok": False,
@@ -1265,6 +2053,7 @@ async def batch_delete_firewall_rules(
 
 
 @router.put("/rules/{rule_id}")
+@_serialized_firewall_mutation
 async def update_firewall_rule(
     rule_id: int,
     body: FirewallRuleCreate,
@@ -1273,8 +2062,18 @@ async def update_firewall_rule(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Replace an existing UFW and database rule as one logical operation."""
+    executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
     rule = (
-        await db.execute(select(FirewallRule).where(FirewallRule.id == rule_id))
+        await db.execute(
+            select(FirewallRule).where(
+                FirewallRule.id == rule_id,
+                FirewallRule.node_id == node_id,
+            )
+        )
     ).scalar_one_or_none()
     if not rule:
         raise HTTPException(status_code=404, detail="Firewall rule not found")
@@ -1288,10 +2087,10 @@ async def update_firewall_rule(
     duplicate = (
         await db.execute(
             select(FirewallRule).where(
+                FirewallRule.node_id == node_id,
                 FirewallRule.id != rule_id,
                 FirewallRule.port == validated.port,
                 FirewallRule.protocol == validated.protocol,
-                FirewallRule.action == validated.action,
                 FirewallRule.source_ip == validated.source_ip,
             )
         )
@@ -1299,7 +2098,10 @@ async def update_firewall_rule(
     if duplicate:
         raise HTTPException(
             status_code=409,
-            detail=f"An identical firewall rule already exists (id {duplicate.id})",
+            detail=(
+                "A firewall rule with the same port, protocol and source already "
+                f"exists (id {duplicate.id})"
+            ),
         )
 
     before = {
@@ -1309,9 +2111,14 @@ async def update_firewall_rule(
         "source_ip": rule.source_ip,
         "comment": rule.comment,
     }
-    old_spec = (rule.port, rule.protocol, rule.action, rule.source_ip)
-    new_spec = (validated.port, validated.protocol, validated.action, validated.source_ip)
-    executor = get_node_executor()
+    old_spec = (rule.port, rule.protocol, rule.action, rule.source_ip, rule.comment)
+    new_spec = (
+        validated.port,
+        validated.protocol,
+        validated.action,
+        validated.source_ip,
+        validated.comment,
+    )
 
     if old_spec != new_spec:
         # Remove the old selector first. Adding first is unsafe when only the
@@ -1321,10 +2128,15 @@ async def update_firewall_rule(
         # rule before returning an error.
         delete_result = await executor.run_command(
             _build_ufw_rule_command(
-                rule.action, rule.port, rule.protocol, rule.source_ip, delete=True
+                rule.action,
+                rule.port,
+                rule.protocol,
+                rule.source_ip,
+                comment=rule.comment,
+                delete=True,
             )
         )
-        if not delete_result.ok and not executor.use_mock:
+        if not _ufw_delete_succeeded(delete_result) and not executor.use_mock:
             raise HTTPException(
                 status_code=500,
                 detail=f"Failed to remove the previous UFW rule: {delete_result.stderr or delete_result.stdout}",
@@ -1336,15 +2148,17 @@ async def update_firewall_rule(
                 validated.port,
                 validated.protocol,
                 validated.source_ip,
+                comment=validated.comment,
             )
         )
-        if not add_result.ok and not executor.use_mock:
+        if not _ufw_add_succeeded(add_result) and not executor.use_mock:
             await executor.run_command(
                 _build_ufw_rule_command(
                     rule.action,
                     rule.port,
                     rule.protocol,
                     rule.source_ip,
+                    comment=rule.comment,
                 )
             )
             raise HTTPException(
@@ -1381,23 +2195,40 @@ async def update_firewall_rule(
 
 
 @router.delete("/rules/{rule_id}")
+@_serialized_firewall_mutation
 async def delete_firewall_rule(
     rule_id: int,
     request: Request,
     actor: User = Depends(require_permission("firewall:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    rule = (await db.execute(select(FirewallRule).where(FirewallRule.id == rule_id))).scalar_one_or_none()
+    executor = get_node_executor()
+    node_id = getattr(executor, "node_id", "local-node-01")
+    snapshot = await _synchronise_firewall_rules(db, executor)
+    if not executor.use_mock:
+        _require_authoritative_live_ufw(snapshot)
+    rule = (
+        await db.execute(
+            select(FirewallRule).where(
+                FirewallRule.id == rule_id,
+                FirewallRule.node_id == node_id,
+            )
+        )
+    ).scalar_one_or_none()
     if not rule:
         raise HTTPException(status_code=404, detail="Firewall rule not found")
 
-    executor = get_node_executor()
     cmd = _build_ufw_rule_command(
-        rule.action, rule.port, rule.protocol, rule.source_ip, delete=True
+        rule.action,
+        rule.port,
+        rule.protocol,
+        rule.source_ip,
+        comment=rule.comment,
+        delete=True,
     )
 
     res = await executor.run_command(cmd)
-    if not res.ok and not executor.use_mock:
+    if not _ufw_delete_succeeded(res) and not executor.use_mock:
         raise HTTPException(
             status_code=500,
             detail=f"Failed to delete UFW rule: {res.stderr or res.stdout}",

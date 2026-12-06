@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.firewall import _read_live_ufw_snapshot
 from app.core.audit import record_audit_event
 from app.core.config import settings
 from app.core.rbac import require_permission
@@ -289,7 +290,7 @@ async def _fail2ban_jails(executor: Any) -> list[str]:
 
 async def _listening_tcp_ports(executor: Any) -> set[int]:
     """Ports currently bound, used to reject an SSH port change that collides."""
-    res = await executor.run_command(["/usr/sbin/ss", "-H", "-ltnp"], timeout=20)
+    res = await executor.run_command(["/usr/bin/ss", "-H", "-ltnp"], timeout=20)
     ports: set[int] = set()
     if not res.ok:
         return ports
@@ -326,8 +327,11 @@ async def get_security_overview(
     ssh_state = await _ssh_service_state(executor)
     jails = await _fail2ban_jails(executor)
 
-    ufw = await executor.run_command(["/usr/sbin/ufw", "status"], timeout=20)
-    ufw_active = ufw.ok and "Status: active" in (ufw.stdout or "")
+    ufw_snapshot = await _read_live_ufw_snapshot(executor)
+    ufw_active = ufw_snapshot.active
+    default_incoming = ufw_snapshot.default_incoming
+    live_firewall_rules = ufw_snapshot.rules or []
+    firewall_source = ufw_snapshot.source
 
     banned_total = 0
     banned_ips: list[dict[str, Any]] = []
@@ -367,9 +371,16 @@ async def get_security_overview(
             "status": "active" if ufw_active else "inactive",
             "healthy": ufw_active,
             "detail": (
-                "Host firewall is enforcing rules."
-                if ufw_active
-                else "Host firewall is installed but not enforcing rules."
+                (
+                    f"Host firewall is enforcing {len(live_firewall_rules)} live "
+                    f"ingress rule(s) with incoming default '{default_incoming}'."
+                )
+                if ufw_active and firewall_source == "live_ufw"
+                else (
+                    "Host firewall is active, but its complete live rule listing is unavailable."
+                    if ufw_active
+                    else "Host firewall is installed but not enforcing rules."
+                )
             ),
         },
         {
@@ -494,7 +505,12 @@ async def get_security_overview(
             "permit_root_login": permit_root,
             "max_auth_tries": int(effective.get("maxauthtries", "6") or 6),
         },
-        "firewall": {"active": ufw_active},
+        "firewall": {
+            "active": ufw_active,
+            "rule_count": len(live_firewall_rules) if firewall_source == "live_ufw" else None,
+            "default_incoming": default_incoming,
+            "source": firewall_source,
+        },
         "fail2ban": {"jails": jails, "banned_total": banned_total, "banned_ips": banned_ips},
         "events": {
             "total": len(events),

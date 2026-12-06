@@ -209,6 +209,13 @@
           </div>
         </div>
 
+        <div
+          v-if="liveRuleSourceWarning"
+          class="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
+        >
+          {{ liveRuleSourceWarning }}
+        </div>
+
         <!-- Toolbar -->
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="relative w-64">
@@ -218,7 +225,7 @@
           <div class="flex flex-wrap items-center gap-1.5">
             <div class="flex items-center gap-1.5">
               <button
-                v-for="f in ['all', 'allow', 'deny']"
+                v-for="f in ['all', 'allow', 'deny', 'reject']"
                 :key="f"
                 @click="rulesActionFilter = f"
                 :class="rulesActionFilter === f ? 'bg-slate-800 text-white font-medium' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
@@ -228,18 +235,27 @@
             <button @click="exportRules" class="np-btn-secondary inline-flex items-center gap-1.5">
               <Download class="w-3.5 h-3.5" /><span>Export</span>
             </button>
-            <button @click="importInput?.click()" class="np-btn-secondary inline-flex items-center gap-1.5">
+            <button
+              @click="importInput?.click()"
+              :disabled="!liveRuleMutationsAvailable"
+              class="np-btn-secondary inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
               <Upload class="w-3.5 h-3.5" /><span>Import</span>
             </button>
             <input ref="importInput" type="file" accept="application/json,.json" class="hidden" @change="importRules" />
             <button
               v-if="selectedRuleIds.length"
               @click="batchDelete"
-              class="np-btn-danger inline-flex items-center gap-1.5"
+              :disabled="!liveRuleMutationsAvailable"
+              class="np-btn-danger inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <Trash2 class="w-3.5 h-3.5" /><span>Delete ({{ selectedRuleIds.length }})</span>
             </button>
-            <button @click="openRuleModal()" class="np-btn-primary inline-flex items-center gap-1.5">
+            <button
+              @click="openRuleModal()"
+              :disabled="!liveRuleMutationsAvailable"
+              class="np-btn-primary inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
               <Plus class="w-3.5 h-3.5" /><span>Add Rule</span>
             </button>
           </div>
@@ -697,6 +713,7 @@
               <select v-model="ruleForm.action" class="np-input font-semibold">
                 <option value="allow">ALLOW (Accept)</option>
                 <option value="deny">DENY (Drop)</option>
+                <option value="reject">REJECT (Reject)</option>
               </select>
             </div>
           </div>
