@@ -186,3 +186,45 @@ def test_the_environment_of_a_binding():
     assert environment["DB_DATABASE"] == "shop"
     assert environment["DB_USERNAME"] == "shop"
     assert environment["DB_PASSWORD"] == "s3cret"
+
+
+def test_the_daemon_accepts_the_connection_of_the_panel():
+    """The daemon accepts the arguments of the database client."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "daemon" / "nexopanel_daemon.py"
+    spec = importlib.util.spec_from_file_location("nexopanel_daemon_database_test", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    # The health check of a site connects with the account of the database.
+    assert (
+        module._validate_db_client(
+            [
+                "-N",
+                "-s",
+                "--socket=/run/mysqld/mysqld.sock",
+                "--user=shop",
+                "--database",
+                "shop",
+                "-e",
+                "SELECT 1",
+            ]
+        )
+        is None
+    )
+    # A remote host is refused.
+    assert (
+        module._validate_db_client(["--host=db.example.com", "-e", "SELECT 1"])
+        is not None
+    )
+    # A database name that is not an identifier is refused.
+    assert (
+        module._validate_db_client(
+            ["--database", "shop; DROP DATABASE other", "-e", "SELECT 1"]
+        )
+        is not None
+    )
+

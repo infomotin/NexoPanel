@@ -122,13 +122,14 @@ allowlist of paths, binaries and argument shapes.
 ## 5. PHP
 
 * The supported versions are the ones the panel is configured for
-  (`HOSTING_PHP_VERSIONS`, 7.0 … 8.4 by default); every other value is
+  (`HOSTING_PHP_VERSIONS`, 7.0 … 8.5 by default); every other value is
   refused.
 * Every application gets its own pool in
   `/etc/php/<VER>/fpm/pool.d/<slug>.conf` and its own socket
   `/run/php/php<VER>-fpm-<slug>.sock`.
-* The socket is owned by `www-data` with the mode `0660`, so the web server
-  may use it without world permissions.
+* The pool runs under the account of the application and the socket belongs to
+  `www-data` with the mode `0660`, so the web server may use it without world
+  permissions.
 * The pool restricts the application with `open_basedir` (its own root plus
   the temporary directories) and allows the operator to override
   `memory_limit`, `upload_max_filesize`, `post_max_size`,
@@ -164,11 +165,16 @@ is removed and the site stays on the old version.
 * `RuntimeDirectory=apps/%i` with `RuntimeDirectoryMode=0750` creates the
   runtime directory of the application, and `www-data` is a member of the
   group of the application. The socket therefore belongs to the application
-  group with the mode `0660` and is reachable for the web server without
-  world permissions - the classic `502 / Permission denied` cannot occur.
+  group and is reachable for the web server without world permissions - the
+  classic `502 / Permission denied` cannot occur.
 * The server modes are `gunicorn_wsgi` (`--umask 007`), `gunicorn_asgi`
   (`uvicorn.workers.UvicornWorker`) and `uvicorn_asgi` (with the systemd
-  socket unit `panel-py@<slug>.socket`, `SocketMode=0660`).
+  socket unit `panel-py@<slug>.socket`, `SocketMode=0660`, `UMask=0007`).
+* The socket activated mode hands the socket of systemd to the server
+  (`--fd 3`), so the socket is created by systemd and its permissions never
+  depend on the umask of the application. The service does not manage the
+  runtime directory in that mode - otherwise it would remove the socket on
+  every restart.
 * The entry point is validated as `module:callable`.
 
 ## 7. SSL
@@ -200,7 +206,9 @@ is removed and the site stays on the old version.
   over to the client through `MYSQL_PWD`, so it never appears in the process
   list.
 * The connection parameters are written into the environment file of the
-  application (`/srv/apps/<slug>/.env`, mode `0640`):
+  application (`/srv/apps/<slug>/.env`, mode `0640`). The file exists for a
+  PHP site as well, so every application finds its database in the same
+  place:
 
   ```
   DB_HOST=127.0.0.1
@@ -250,7 +258,7 @@ reported.
 | `routing_http` / `routing_https` | the domain is answered by the local nginx (`Host`/SNI routing) |
 | `php_pool` | the pool exists and `php-fpm<VER> -t` accepts it |
 | `application_service` | `systemctl is-active panel-py@<slug>` |
-| `application_socket` | the socket exists and has a mode the web server may use |
+| `application_socket` | the socket exists and the web server account may really connect to it (the host answers the question, the mode alone would not tell) |
 | `database` | the application may reach its database |
 
 The routing check is pinned to the loopback interface, so it verifies the
@@ -268,7 +276,10 @@ may change the host. It enforces:
   `nginx -t`, `certbot certonly …`, `mariadb …` with a loopback target),
 * the account operations (`ensure_app_user`, `run_as_app_user`), which may
   only create a virtual environment and install the requirements of the
-  application inside `/srv/apps/`.
+  application inside `/srv/apps/`,
+* the reachability check of a socket (`check_socket_access`), which answers
+  for the account of the web server whether it may connect to the socket of
+  an application.
 
 `/etc/nexopanel/` is deliberately **not** part of the generic write
 allowlist: the agent environment of the panel is protected from the hosting
@@ -285,6 +296,6 @@ plane.
 | `HOSTING_ACME_WEBROOT` | `/var/www/_letsencrypt` | the web root of the ACME challenge |
 | `HOSTING_RUNNER_PATH` | `/usr/lib/nexopanel/panel-py-runner` | the runner of the Python units |
 | `HOSTING_ACME_HOOK_PATH` | `/usr/lib/nexopanel/panel-acme-dns-hook` | the DNS-01 hook |
-| `HOSTING_PHP_VERSIONS` | 7.0 … 8.4 | the PHP versions the panel may use |
-| `HOSTING_PYTHON_VERSIONS` | 3.8 … 3.13 | the Python versions the panel may use |
+| `HOSTING_PHP_VERSIONS` | 7.0 … 8.5 | the PHP versions the panel may use |
+| `HOSTING_PYTHON_VERSIONS` | 3.9 … 3.14 | the Python versions the panel may use |
 | `HOSTING_CERTBOT_EMAIL` | – | the contact address of the certificates |

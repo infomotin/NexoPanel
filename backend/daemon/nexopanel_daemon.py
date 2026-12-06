@@ -322,6 +322,7 @@ DB_CLIENT_FLAGS = {
     "--username",
     "-d",
     "--dbname",
+    "--database",
     "--tuples-only",
     "-B",
     "-F",
@@ -693,7 +694,7 @@ def _validate_db_client(args: list[str], *, allow_sql: bool = True) -> str | Non
             skip_next = True
             value_flag = None
             continue
-        if arg in {"-U", "--username", "-d", "--dbname", "-F"}:
+        if arg in {"-U", "--username", "-d", "--dbname", "--database", "-F"}:
             skip_next = True
             value_flag = arg
             continue

@@ -111,11 +111,12 @@ web process never writes to `/etc` itself.
   `requirements.txt` or `pyproject.toml` with a bounded timeout.
 * Uses `panel-py@<slug>.service` with `RuntimeDirectory=apps/%i`,
   `RuntimeDirectoryMode=0750`, `User=<app_user>`, `SupplementaryGroups=www-data`
-  and either Gunicorn `--umask 007` on
-  `/run/apps/<slug>/app.sock` or Uvicorn `--uds` with `.socket` activation.
+  and either Gunicorn `--umask 007` on `/run/apps/<slug>/app.sock` or Uvicorn
+  with the socket of systemd (`--fd 3`) and the `.socket` activation.
 * `RuntimeDirectory` is removed automatically with the unit, so the 502
   "Permission denied" class of failure is prevented structurally rather than
-  patched after the fact.
+  patched after the fact. A socket activated service does not manage the
+  directory - the socket unit owns it.
 * `entry_point` is validated as `module:callable`; `restart` and `reload`
   are separate audited actions.
 
