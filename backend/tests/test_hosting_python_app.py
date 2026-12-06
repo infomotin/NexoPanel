@@ -1,6 +1,8 @@
 """Tests for the Python application hosting."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from app.services.executor import ExecutionResult
@@ -13,6 +15,7 @@ from app.services.hosting.python_app import (
     render_env_file,
     render_service_dropin,
     render_service_unit,
+    render_socket_dropin,
     render_socket_unit,
     socket_path,
     unit_name,
@@ -129,6 +132,103 @@ def test_the_socket_unit_uses_the_runtime_directory():
     assert "ListenStream=/run/apps/%i/app.sock" in unit
     assert "SocketMode=0660" in unit
     assert "RuntimeDirectoryMode=0750" in unit
+    # The socket is created by systemd, so its permissions follow the umask
+    # of the unit and never become world readable.
+    assert "UMask=0007" in unit
+
+
+def test_the_socket_dropin_does_not_add_a_second_socket():
+    dropin = render_socket_dropin(python_spec())
+    assert "SocketUser=panel-pyapp" in dropin
+    assert "SocketGroup=panel-pyapp" in dropin
+    assert "SocketMode=0660" in dropin
+    # A second listening socket would make systemd pass two sockets to the
+    # application.
+    assert "ListenStream" not in dropin
+
+
+def test_a_socket_activated_application_does_not_manage_the_runtime_directory():
+    dropin = render_service_dropin(python_spec(socket_activated=True))
+    # The socket unit owns the runtime directory.  A service that manages the
+    # directory itself would remove the socket on every restart.
+    assert "RuntimeDirectory=\n" in dropin
+
+
+def test_an_application_with_its_own_socket_keeps_the_runtime_directory():
+    dropin = render_service_dropin(python_spec())
+    assert "RuntimeDirectory=" not in dropin
+
+
+def test_the_runner_uses_the_socket_of_systemd():
+    """A socket activated application uses the socket of systemd."""
+    from app.services.hosting.templates import read_static
+
+    runner = read_static("panel_py_runner.py")
+    assert "def socket_activation_fd()" in runner
+    assert '"--fd"' in runner
+    assert "LISTEN_FDS" in runner
+    assert "LISTEN_PID" in runner
+
+
+def _load_runner():
+    """Import the runner of the Python applications as a module."""
+    import importlib.util
+
+    from app.services.hosting.templates import read_static
+
+    source = read_static("panel_py_runner.py")
+    spec = importlib.util.spec_from_loader("panel_py_runner_under_test", loader=None)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(source, "panel_py_runner.py", "exec"), module.__dict__)  # noqa: S102
+    return module
+
+
+def _runner_config() -> dict[str, str]:
+    return {
+        "APP_MODE": "uvicorn_asgi",
+        "APP_ENTRY": "app:app",
+        "APP_SOCKET": "/run/apps/pyapp/app.sock",
+        "APP_VENV": "/srv/apps/pyapp/venv",
+        "APP_WORKERS": "2",
+    }
+
+
+def test_the_runner_binds_the_socket_of_the_application(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.delenv("LISTEN_PID", raising=False)
+    monkeypatch.delenv("LISTEN_FDS", raising=False)
+    command = runner.build_command("/srv/apps/pyapp", _runner_config())
+    assert "--uds" in command
+    assert "/run/apps/pyapp/app.sock" in command
+
+
+def test_the_runner_uses_the_socket_that_systemd_passed(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    command = runner.build_command("/srv/apps/pyapp", _runner_config())
+    assert "--fd" in command
+    assert command[command.index("--fd") + 1] == "3"
+    assert "--uds" not in command
+
+
+def test_the_runner_ignores_a_socket_of_another_process(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid() + 1))
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    command = runner.build_command("/srv/apps/pyapp", _runner_config())
+    assert "--uds" in command
+
+
+def test_the_runner_refuses_an_invalid_socket_path(monkeypatch):
+    runner = _load_runner()
+    monkeypatch.delenv("LISTEN_PID", raising=False)
+    monkeypatch.delenv("LISTEN_FDS", raising=False)
+    config = _runner_config()
+    config["APP_SOCKET"] = "/etc/passwd"
+    with pytest.raises(SystemExit):
+        runner.build_command("/srv/apps/pyapp", config)
 
 
 def test_the_dropin_binds_the_application_to_its_own_account():

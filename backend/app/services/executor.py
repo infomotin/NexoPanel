@@ -17,6 +17,60 @@ from typing import Any
 from app.core.config import settings
 
 
+def _account_permission_bits(info: os.stat_result, uid: int, gids: set[int]) -> int:
+    """The permission bits an account has on a file."""
+    if info.st_uid == uid:
+        return (info.st_mode >> 6) & 0o7
+    if info.st_gid in gids:
+        return (info.st_mode >> 3) & 0o7
+    return info.st_mode & 0o7
+
+
+def _local_socket_access_report(path: str, user_name: str) -> dict[str, Any]:
+    """Check whether an account may connect to a Unix socket of this host.
+
+    This is the fallback for a development installation without the
+    privileged daemon: the panel and the daemon run on the same host, so the
+    accounts of the host are known here as well.
+    """
+    try:
+        account = pwd.getpwnam(user_name)
+    except KeyError:
+        return {"ok": False, "detail": f"The account {user_name} does not exist"}
+    gids = {account.pw_gid, *os.getgrouplist(account.pw_name, account.pw_gid)}
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except OSError:
+        return {"ok": False, "detail": f"The socket {path} does not exist"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"ok": False, "detail": f"{path} is a symbolic link"}
+    if not stat.S_ISSOCK(info.st_mode):
+        return {"ok": False, "detail": f"{path} is not a socket"}
+    for parent in target.parents:
+        if parent == parent.parent:
+            break
+        try:
+            parent_info = parent.lstat()
+        except OSError:
+            return {"ok": False, "detail": f"{parent} cannot be read"}
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return {"ok": False, "detail": f"{parent} is not a directory"}
+        if not _account_permission_bits(parent_info, account.pw_uid, gids) & 0o1:
+            return {"ok": False, "detail": f"The account {user_name} may not enter {parent}"}
+    if not _account_permission_bits(info, account.pw_uid, gids) & 0o2:
+        return {
+            "ok": False,
+            "detail": f"The account {user_name} may not connect to {path}",
+            "mode": oct(info.st_mode & 0o7777),
+        }
+    return {
+        "ok": True,
+        "detail": f"The account {user_name} may connect to {path}",
+        "mode": oct(info.st_mode & 0o7777),
+    }
+
+
 def _copy_regular_files(source: Path, destination: Path) -> int:
     """Copy the regular files of *source* into *destination*.
 
@@ -217,6 +271,19 @@ class NodeExecutor(ABC):
 
     async def stat_path(self, path: str) -> dict[str, Any] | None:
         """The metadata of a file of the hosting configuration roots."""
+        return None
+
+    async def check_socket_access(
+        self,
+        path: str,
+        *,
+        user: str = "www-data",
+    ) -> dict[str, Any] | None:
+        """Whether an account of the host may connect to a Unix socket.
+
+        The report contains the verdict (``ok``) and a human readable
+        ``detail``.  ``None`` means that the host could not answer.
+        """
         return None
 
     async def write_acme_credentials(
@@ -775,6 +842,28 @@ class LocalNodeExecutor(NodeExecutor):
             }
         res = await self._send_daemon_request({"op": "stat_path", "path": path})
         if not res.ok or not res.stdout:
+            return None
+        try:
+            payload = json.loads(res.stdout)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    async def check_socket_access(
+        self,
+        path: str,
+        *,
+        user: str = "www-data",
+    ) -> dict[str, Any] | None:
+        if self.use_mock:
+            return None
+        if not self.socket_path.exists():
+            return _local_socket_access_report(path, user)
+        res = await self._send_daemon_request(
+            {"op": "check_socket_access", "path": path, "user": user},
+            timeout=30,
+        )
+        if not res.stdout:
             return None
         try:
             payload = json.loads(res.stdout)

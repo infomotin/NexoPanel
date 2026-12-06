@@ -737,6 +737,20 @@ def test_the_daemon_accepts_the_certbot_actions_of_the_panel():
     assert daemon._validate_certbot(["import", "--cert-name", "example.com"]) is not None
 
 
+def test_the_daemon_accepts_the_systemd_actions_of_the_panel():
+    daemon = _load_daemon_module()
+    assert daemon._validate_systemctl(["daemon-reload"]) is None
+    assert daemon._validate_systemctl(["restart", "panel-py@shop.service"]) is None
+    assert daemon._validate_systemctl(["enable", "panel-py@shop.socket"]) is None
+    # `--now` starts or stops the unit together with the action.
+    assert daemon._validate_systemctl(["enable", "--now", "panel-py@shop.socket"]) is None
+    assert daemon._validate_systemctl(["disable", "--now", "panel-py@shop.socket"]) is None
+    # An unknown action or a unit that is not a unit is refused.
+    assert daemon._validate_systemctl(["poweroff", "panel-py@shop.service"]) is not None
+    assert daemon._validate_systemctl(["restart", "../../etc/passwd"]) is not None
+    assert daemon._validate_systemctl(["restart", "panel-py@shop.service", "extra"]) is not None
+
+
 @pytest.mark.asyncio
 async def test_the_certificate_of_a_site_is_revoked(client, admin_headers):
     created = await client.post(

@@ -15,7 +15,20 @@ from app.services.executor import NodeExecutor
 from app.services.hosting import php_fpm, python_app
 
 # The modes a Unix socket may have so that the web server can connect to it.
-SOCKET_MODE_RE = re.compile(r"^0?6[0-7][0-7]$")
+# The socket belongs to the account of the application, so the web server
+# needs the group or the world permission to write to it.
+SOCKET_MODE_RE = re.compile(r"^0o?[0-7]{3,4}$")
+
+
+def _socket_is_group_or_world_writable(mode: str) -> bool:
+    """May an account that is not the owner write to the socket?"""
+    if not SOCKET_MODE_RE.match(mode.strip()):
+        return False
+    try:
+        value = int(mode.strip(), 8)
+    except ValueError:
+        return False
+    return bool(value & 0o022)
 
 
 @dataclass
@@ -154,7 +167,13 @@ async def check_php_pool(executor: NodeExecutor, version: str, slug: str) -> Che
 
 
 async def check_socket(executor: NodeExecutor, slug: str) -> CheckResult:
-    """The Unix socket of the application has to exist and to be reachable."""
+    """The Unix socket of the application has to exist and to be reachable.
+
+    The socket belongs to the account of the application and the web server
+    account is a member of its group, so the socket is reachable without
+    world permissions.  The check asks the host whether the web server may
+    really connect to it - the mode of the socket alone would not tell.
+    """
     path = python_app.socket_path(slug)
     info = await executor.stat_path(path)
     if info is None:
@@ -170,8 +189,27 @@ async def check_socket(executor: NodeExecutor, slug: str) -> CheckResult:
             ok=False,
             detail=f"{path} is not a socket",
         )
+
+    report = await executor.check_socket_access(path, user=python_app.WEB_USER)
+    if report is not None:
+        ok = bool(report.get("ok"))
+        detail = str(report.get("detail") or "")
+        mode = str(report.get("mode") or "")
+        if ok:
+            return CheckResult(
+                name="application_socket",
+                ok=True,
+                detail=detail or f"The socket {path} is available (mode {mode})",
+            )
+        return CheckResult(
+            name="application_socket",
+            ok=False,
+            detail=detail or f"The socket {path} is not reachable for the web server",
+        )
+
+    # The host could not answer: fall back to the mode of the socket.
     mode = str(info.get("mode", ""))
-    if not SOCKET_MODE_RE.match(mode):
+    if not _socket_is_group_or_world_writable(mode):
         return CheckResult(
             name="application_socket",
             ok=False,

@@ -553,9 +553,13 @@ def _validate_systemctl(args: list[str]) -> str | None:
     # required after a systemd unit file has been written or changed.
     if args in (["daemon-reload"], ["daemon-reload", "--system"]):
         return None
-    if len(args) != 2:
+    # `--now` starts or stops the unit together with the action.
+    if len(args) == 3 and args[1] == "--now":
+        action, unit = args[0], args[2]
+    elif len(args) == 2:
+        action, unit = args
+    else:
         return "systemctl expects exactly <action> <unit>"
-    action, unit = args
     if action not in SYSTEMCTL_ACTIONS:
         return f"Unsupported systemd action: {action}"
     if not SERVICE_UNIT_RE.match(unit):
@@ -2059,6 +2063,72 @@ async def _ensure_group_members(group: str, members: list[str]) -> list[str]:
     return added
 
 
+def _account_permission_bits(info: os.stat_result, uid: int, gids: set[int]) -> int:
+    """The permission bits an account has on a file.
+
+    The owner bits win over the group bits and the group bits win over the
+    permissions of everybody else - exactly like the kernel decides.
+    """
+    if info.st_uid == uid:
+        return (info.st_mode >> 6) & 0o7
+    if info.st_gid in gids:
+        return (info.st_mode >> 3) & 0o7
+    return info.st_mode & 0o7
+
+
+def _socket_access_report(path: str, user_name: str) -> dict[str, Any]:
+    """Check whether an account may connect to a Unix socket.
+
+    The web server account connects to the socket of an application, so the
+    socket has to be writable for it and every directory on the way has to be
+    traversable.  The daemon performs the check, because it knows the
+    accounts and the groups of the host.
+    """
+    try:
+        account = pwd.getpwnam(user_name)
+    except KeyError:
+        return {"ok": False, "detail": f"The account {user_name} does not exist"}
+    gids = {account.pw_gid, *os.getgrouplist(account.pw_name, account.pw_gid)}
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except OSError:
+        return {"ok": False, "detail": f"The socket {path} does not exist"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"ok": False, "detail": f"{path} is a symbolic link"}
+    if not stat.S_ISSOCK(info.st_mode):
+        return {"ok": False, "detail": f"{path} is not a socket"}
+
+    # Every directory on the way to the socket has to be traversable.
+    for parent in target.parents:
+        if parent == parent.parent:
+            break
+        try:
+            parent_info = parent.lstat()
+        except OSError:
+            return {"ok": False, "detail": f"{parent} cannot be read"}
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return {"ok": False, "detail": f"{parent} is not a directory"}
+        if not _account_permission_bits(parent_info, account.pw_uid, gids) & 0o1:
+            return {
+                "ok": False,
+                "detail": f"The account {user_name} may not enter {parent}",
+            }
+
+    # Connecting to a Unix socket needs write permission on the socket.
+    if not _account_permission_bits(info, account.pw_uid, gids) & 0o2:
+        return {
+            "ok": False,
+            "detail": f"The account {user_name} may not connect to {path}",
+            "mode": oct(info.st_mode & 0o7777),
+        }
+    return {
+        "ok": True,
+        "detail": f"The account {user_name} may connect to {path}",
+        "mode": oct(info.st_mode & 0o7777),
+    }
+
+
 def _open_regular_file_for_write(target: Path, mode: int) -> int:
     """Open a file for writing without following symlinks.
 
@@ -2589,6 +2659,23 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                     "size": info.st_size,
                 }
             ),
+            "stderr": "",
+        }
+
+    if op == "check_socket_access":
+        # The web server account connects to the socket of an application.
+        # The daemon knows the accounts of the host, so it can answer the
+        # question without guessing from the mode of the socket.
+        path_str = str(payload.get("path", ""))
+        user_name = str(payload.get("user", "www-data"))
+        if not _is_allowed_path(path_str, HOSTING_READ_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        if not APP_ACCOUNT_RE.match(user_name):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid account name: {user_name}"}
+        report = _socket_access_report(path_str, user_name)
+        return {
+            "returncode": 0 if report.get("ok") else 1,
+            "stdout": json.dumps(report),
             "stderr": "",
         }
 

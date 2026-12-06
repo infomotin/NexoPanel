@@ -139,6 +139,18 @@ def python_binary(version: str) -> str:
     return f"/usr/bin/python{validate_python_version(version)}"
 
 
+def interpreter_installed(version: str) -> bool:
+    """Whether the interpreter of a version is installed on the host.
+
+    The panel only offers a version whose interpreter exists, because the
+    virtual environment of an application is built with it.
+    """
+    try:
+        return Path(python_binary(version)).is_file()
+    except HostingError:
+        return False
+
+
 def quote_env_value(value: str) -> str:
     """Quote a value so a systemd environment file reads it back unchanged."""
     if re.fullmatch(r"[A-Za-z0-9_./+:@=-]+", value or ""):
@@ -218,23 +230,33 @@ def render_service_dropin(spec: PythonSpec) -> str:
     a drop-in next to the instance.
     """
     root = app_root(spec.slug)
-    return (
-        "[Service]\n"
-        f"User={spec.app_user}\n"
-        f"Group={spec.app_group}\n"
-        f"SupplementaryGroups={WEB_USER}\n"
-        f"WorkingDirectory={root}\n"
-        f"EnvironmentFile=-{root}/.env\n"
-        f"Environment=HOME={root}\n"
-        f"ReadWritePaths={root} /run/apps/{spec.slug}\n"
-    )
+    lines = [
+        "[Service]",
+        f"User={spec.app_user}",
+        f"Group={spec.app_group}",
+        f"SupplementaryGroups={WEB_USER}",
+        f"WorkingDirectory={root}",
+        f"EnvironmentFile=-{root}/.env",
+        f"Environment=HOME={root}",
+        f"ReadWritePaths={root} /run/apps/{spec.slug}",
+    ]
+    if spec.socket_activated:
+        # The socket unit owns the runtime directory.  A service that manages
+        # the directory itself would remove the socket of the application
+        # every time it is restarted.
+        lines.append("RuntimeDirectory=")
+    return "\n".join(lines) + "\n"
 
 
 def render_socket_dropin(spec: PythonSpec) -> str:
-    """Render the per-application drop-in of the systemd socket unit."""
+    """Render the per-application drop-in of the systemd socket unit.
+
+    The listening socket is defined by the template unit, so the drop-in only
+    carries the ownership of the socket.  A second ``ListenStream`` would
+    make systemd pass two sockets to the application.
+    """
     return (
         "[Socket]\n"
-        f"ListenStream={spec.app_socket}\n"
         f"SocketUser={spec.app_user}\n"
         f"SocketGroup={spec.app_group}\n"
         "SocketMode=0660\n"
@@ -339,6 +361,36 @@ async def ensure_directories(
     return StepResult(True, "The directories of the application are available")
 
 
+async def write_application_environment(
+    executor: NodeExecutor,
+    slug: str,
+    env_vars: dict[str, Any] | None = None,
+) -> StepResult:
+    """Write the environment file of an application.
+
+    The file carries the database credentials, so it is readable by the
+    account of the application and by its group only.  It is the place where
+    a PHP application finds the connection parameters of its database.
+    """
+    values = validate_env_vars(env_vars)
+    lines = ["# Managed by NexoPanel - application " + validate_slug(slug)]
+    for key in sorted(values):
+        lines.append(f"{key}={quote_env_value(values[key])}")
+    content = "\n".join(lines) + "\n"
+    result = await executor.write_privileged_file(
+        str(app_root(slug) / ".env"),
+        content,
+        mode=0o640,
+        owner=app_user(slug),
+        group=app_group(slug),
+    )
+    if not result.ok:
+        return StepResult(
+            False, "The environment file could not be written", result.stdout, result.stderr
+        )
+    return StepResult(True, "The environment file was written")
+
+
 async def write_environment(
     executor: NodeExecutor,
     spec: PythonSpec,
@@ -430,8 +482,22 @@ async def start_application(
 ) -> StepResult:
     """Start (or restart) the application."""
     if socket_activated:
+        # The socket unit owns the socket of the application.  systemd
+        # refuses to start the socket unit while its service is running, so
+        # the service is stopped before the socket is recreated.
+        enable_result = await executor.run_command(
+            ["/bin/systemctl", "enable", socket_unit_name(slug)], timeout=120
+        )
+        if not enable_result.ok:
+            return StepResult(
+                False,
+                "The application socket could not be enabled",
+                enable_result.stdout,
+                enable_result.stderr,
+            )
+        await executor.run_command(["/bin/systemctl", "stop", unit_name(slug)], timeout=120)
         socket_result = await executor.run_command(
-            ["/bin/systemctl", "enable", "--now", socket_unit_name(slug)], timeout=120
+            ["/bin/systemctl", "restart", socket_unit_name(slug)], timeout=120
         )
         if not socket_result.ok:
             return StepResult(
@@ -454,8 +520,13 @@ async def stop_application(
     executor: NodeExecutor, slug: str, *, socket_activated: bool = False) -> StepResult:
     """Stop the application."""
     if socket_activated:
+        # The socket is closed first, so no new request reaches the
+        # application while it is stopping.
         await executor.run_command(
-            ["/bin/systemctl", "disable", "--now", socket_unit_name(slug)], timeout=120
+            ["/bin/systemctl", "disable", socket_unit_name(slug)], timeout=120
+        )
+        await executor.run_command(
+            ["/bin/systemctl", "stop", socket_unit_name(slug)], timeout=120
         )
     result = await executor.run_command(
         ["/bin/systemctl", "stop", unit_name(slug)], timeout=120

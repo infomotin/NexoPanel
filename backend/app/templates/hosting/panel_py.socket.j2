@@ -12,6 +12,9 @@ Documentation=https://github.com/infomotin/NexoPanel
 [Socket]
 ListenStream=/run/apps/%i/app.sock
 SocketMode=0660
+# The socket is created by systemd, so its permissions follow the umask of
+# the unit: only the account of the application and its group may use it.
+UMask=0007
 RuntimeDirectory=apps/%i
 RuntimeDirectoryMode=0750
 RemoveOnStop=yes

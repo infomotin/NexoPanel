@@ -148,6 +148,20 @@ def prepare(app_root: str, config: dict[str, str]) -> None:
         fail(f"the dependency marker cannot be written: {exc.strerror}")
 
 
+def socket_activation_fd() -> int | None:
+    """The file descriptor of a socket that systemd passed to the process.
+
+    A socket activated unit receives the listening socket as the first file
+    descriptor.  The application server then uses that socket instead of
+    creating one itself, so systemd owns the socket and its permissions.
+    """
+    if os.environ.get("LISTEN_PID") != str(os.getpid()):
+        return None
+    if os.environ.get("LISTEN_FDS") != "1":
+        return None
+    return 3
+
+
 def build_command(app_root: str, config: dict[str, str]) -> list[str]:
     """Build the command line of the application server."""
     mode = config.get("APP_MODE", "gunicorn_wsgi")
@@ -202,8 +216,23 @@ def build_command(app_root: str, config: dict[str, str]) -> list[str]:
             entry,
         ]
     if mode == "uvicorn_asgi":
+        uvicorn = os.path.join(venv, "bin", "uvicorn")
+        inherited = socket_activation_fd()
+        if inherited is not None:
+            # The socket belongs to systemd: the server uses the descriptor
+            # instead of binding the path itself.
+            return [
+                uvicorn,
+                "--fd",
+                str(inherited),
+                "--workers",
+                workers,
+                "--app-dir",
+                app_root,
+                entry,
+            ]
         return [
-            os.path.join(venv, "bin", "uvicorn"),
+            uvicorn,
             "--uds",
             socket_path,
             "--workers",
