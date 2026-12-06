@@ -59,6 +59,7 @@ class SecretManager:
     def __init__(self, key_path: Path | None = None) -> None:
         self._key_path = key_path or settings.MASTER_KEY_PATH
         self._fernet: Fernet | None = None
+        self._key_material: bytes | None = None
 
     def _candidate_key_paths(self) -> list[Path]:
         candidates: list[Path] = [self._key_path]
@@ -116,6 +117,22 @@ class SecretManager:
         if self._fernet is None:
             self._fernet = Fernet(self._load_or_create_key())
         return self._fernet
+
+    def key_material(self) -> bytes:
+        """The master-key material of this installation.
+
+        The same source is used for the encrypted provider keys: the
+        ``NEXOPANEL_MASTER_KEY`` environment variable when it is set, then
+        the first readable key file. Callers that need a stable secret of
+        their own derive it from this material.
+
+        The material is cached. A key that could neither be read nor stored
+        would otherwise be generated again for every call, and a secret
+        derived from it could not be verified later.
+        """
+        if self._key_material is None:
+            self._key_material = self._load_or_create_key()
+        return self._key_material
 
     def encrypt(self, plaintext: str) -> str:
         return self.fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")

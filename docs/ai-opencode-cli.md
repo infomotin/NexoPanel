@@ -69,9 +69,10 @@ The value itself is stored twice, both times encrypted or root-owned:
 * in the panel database, encrypted with the panel master key
   (`AIProvider.api_key_encrypted`),
 * in `/etc/nexopanel/agent.env` (`root:nexopanel`, mode `0640`), written by the
-  privileged daemon. The daemon only accepts variables that match
-  `^[A-Z][A-Z0-9_]{0,63}$` and values without newlines; the password of the
-  agent server and the host/port settings are never touched.
+  privileged daemon. The daemon only accepts provider variables that match
+  `^NEXOPANEL_AGENT_PROVIDER_[A-Z0-9_]{1,48}$` and values without newlines;
+  the password of the agent server and the host/port settings are never
+  touched.
 
 The panel reads the environment file (it is group readable) to show whether a
 key is present; it never returns the value.
@@ -102,7 +103,10 @@ or fragment.
 `ai_models.sync_agent_config()` rebuilds `opencode.json` whenever the active
 local model changes. It reads the already connected gateways from the current
 configuration (`ai_opencode.current_extra_providers()`) and writes them back,
-so switching the local model never disconnects a gateway.
+so switching the local model never disconnects a gateway. The local provider
+is always registered independently of the cloud gateways. If the selected
+gateway is removed, both the default model in `opencode.json` and the saved
+agent model fall back to the local llama.cpp model.
 
 ## 3. The direct CLI access
 
@@ -119,34 +123,94 @@ prompt is passed through stdin and the command is restricted to an allowlist:
 | `run` | `run --standalone [--session ses_…] [--model provider/model] [--agent build]` |
 
 `--standalone` gives the invocation its own private server, so a panel run
-never collides with the background service of another user.
+never collides with the background service of another user. The primary agent
+can be `build` or `plan`; these are the two agents defined by the managed
+OpenCode configuration.
+
+A run with the local llama.cpp model receives a short instruction that keeps
+the task in the selected repository and asks it to inspect files with the
+available tools before changing them. Cloud-model prompts are unchanged. The
+managed OpenCode configuration disables the web-search tool because the panel
+does not configure a search provider; fetching an explicit URL remains
+available.
 
 ### 3.2 The working directories
 
 The CLI runs with the permissions of the panel worker (`nexopanel`), so it may
-only work in a directory the panel manages:
+only work in a source that the panel explicitly manages:
 
 * `/var/lib/nexopanel/workspace` - the agent workspace,
-* `/var/lib/nexopanel/deployments` - the deployment workspace, which holds the
-  source tree of every automated deployment,
-* `/srv/apps` - the isolated roots of hosted applications, and
-* `/var/www` - the roots of one-click applications.
+* a source tree below `/var/lib/nexopanel/deployments` that belongs to an
+  automated deployment,
+* an application root below `/srv/apps` that belongs to a hosted website, and
+* an application root below `/var/www` that belongs to a one-click application.
 
-The path is resolved before it is used, so a symlink cannot leave those roots,
-and it has to exist. `GET /ai/agent/workspaces` lists the directories, including
-the editable source tree of every deployment and the source root of every
-hosted application. The OpenCode CLI page groups these entries under **Work
-path**. **Save for agent sessions** stores the selected path, model and agent
-as the defaults used by agent chats.
+The broad roots are only a boundary. The submitted path must resolve to the
+exact source listed for a known deployment or application (or to the agent
+workspace), so a request cannot silently move the agent to another
+application below the same root. The path has to exist and a symlink cannot
+leave the managed roots.
+
+`GET /ai/agent/workspaces` lists these directories and groups them under
+**Work path** in the OpenCode CLI page. **Save for agent sessions** stores the
+selected path, model and agent as the defaults used by agent chats.
+
+Deployment source trees already belong to `nexopanel`. Hosted and one-click
+applications keep their own Unix owner and group. When one of these sources is
+saved or used, the privileged daemon applies a POSIX ACL for `nexopanel` to
+that selected source tree only. The application owner does not change, the
+source does not become world-writable, dependency and cache trees are skipped,
+and secret files are not granted to the agent. The following stays outside the
+grant:
+
+* the environment files (`.env`, `.env.*`) and other credential files
+  (`credentials*`, `secrets.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+  `wp-config.php`, `id_rsa*`, `.netrc`, `.npmrc`, `.pypirc`, …),
+* the credential directories of the developer tools (`.aws`, `.ssh`,
+  `.gnupg`, `.docker`, `.kube`),
+* the dependency and cache trees (`node_modules`, `venv`, `.venv`, `vendor`,
+  `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.tox`).
+
+Every granted directory receives the sticky bit, so the agent cannot unlink or
+rename an owner-owned entry such as a secret, a dependency tree or a directory
+that contains one of them; it can still edit the files and create new ones.
+POSIX ACLs have no per-entry delete protection, so the sticky bit of the
+whole tree is the price of that guarantee.
+The `acl` package is installed with NexoPanel and is required by the agent
+installer.
+
+The daemon walks the selected source entry by entry with pinned file
+descriptors and never follows a symbolic link. The ACL is applied to the
+opened inode, so a file that is replaced by a link between the scan and the
+update cannot redirect the grant to a file outside the source. Only the
+descriptors of the current path and a small batch of files stay open, so the
+grant does not depend on the file descriptor limit of the daemon. The
+directories are protected before the write access is granted, and a failed
+step restores the previous ACL byte by byte and the previous directory modes.
+
+The mask of the POSIX ACL is written explicitly instead of being recalculated
+by `setfacl`. The other accounts of the group class therefore keep the
+effective rights they had before the grant, and the owning group of a file
+does not receive more access than it had.
 
 The changes the agent makes in a deployment source tree are part of the next
 deployment, because the orchestrator builds the release from exactly that
-directory. Hosted applications keep their own Unix ownership; the normal Unix
-permissions still apply to the files the agent changes.
+directory. Changes in a hosted or one-click source tree are made in the live
+application source selected by the operator. Agent chats revalidate the saved
+source before every turn, so a source that was removed or replaced after it
+was saved cannot silently redirect the agent. The validation resolves the
+source in the database, so a saved application stays valid even when it is
+older than the bounded work-path list of the interface. The comparison uses
+the resolved path, so a source that is stored with another spelling - a
+trailing slash, a relative component or a symbolic link - stays selectable.
 
 The agent service itself is sandboxed by systemd (`ProtectSystem=strict`); the
 installer grants its sandbox access to its home, the workspace, the deployment
-workspace and the managed application roots.
+workspace and the managed application roots. Unix permissions and the narrow
+ACL still decide which application files the agent can actually change. The
+panel and privileged daemon receive the same configured application roots in
+their systemd drop-ins; a custom `NEXOPANEL_HOSTING_APP_ROOT` or
+`NEXOPANEL_WEB_ROOT_BASE` therefore uses the same boundary in both places.
 
 ### 3.3 The environment of the invocation
 
@@ -165,31 +229,41 @@ locale and the two environment files).
 
 ### 3.4 The sessions
 
-A run without a session starts a new one. A run with a session continues it,
-so the agent keeps its context:
+A run without a session starts a new one. The panel generates the id on the
+server and passes it to OpenCode, which creates the session when it does not
+exist yet. A later run with the same id continues that session and keeps its
+context:
 
 ```json
 POST /api/v1/ai/agent/cli/run
 {
   "command": "run",
   "prompt": "And now the tests",
-  "session_id": "ses_np1a2b3c4",
+  "session_id": "ses_<server-issued-id>",
   "model": "nexopanel-local/qwen2.5-1.5b-instruct-q4_k_m",
   "agent": "build",
   "working_dir": "/var/lib/nexopanel/workspace"
 }
 ```
 
-The session id is validated (`^ses_[A-Za-z0-9_-]{1,64}$`) because it is handed
-to the CLI as an argument. The console of the UI creates one with **New
-session** and sends it with every following run; the id of the last run is
-shown next to the exit code of the console.
+The session id is signed by the panel with the master key of the installation
+(`NEXOPANEL_MASTER_KEY` or the master key file). The key material is read
+once and kept for the lifetime of the panel process, so a session can always
+be verified. The id must match `^ses_[A-Za-z0-9_-]{1,64}$` and its signature
+must verify before it is handed to the CLI as an argument. The first id is
+always generated on the server; a client cannot choose an arbitrary session
+of the shared agent.
+**New session** clears the current id so the next run receives a fresh
+server-generated one; the id of the last run is shown next to the exit code of
+the console.
 
 ### 3.5 The audit trail
 
-Every CLI run is written to the audit trail (`ai.agent.cli.run`) with the
+Every CLI attempt is written to the audit trail (`ai.agent.cli.run`) with the
 command, the model, the agent, the session, the working directory, the exit
-code and the duration. The output itself is not stored in the audit trail.
+code and the duration. Rejected request fields, paths, models and sessions,
+timeouts and other runtime failures are recorded with the status `failed`. The
+prompt and the output itself are not stored in the audit trail.
 
 ## 4. The lifecycle of the agent
 
@@ -229,12 +303,20 @@ TimeoutStopSec=20
 Without `SuccessExitStatus=143` systemd reports the unit as *failed* after
 every stop, because the agent ends with the status 143.
 
+`scripts/install-agent.sh` writes the unit, keeps the existing provider keys
+of the agent environment and synchronizes the configured application roots
+with the panel and the privileged daemon through systemd drop-ins. The panel
+requires the daemon, so the installer restarts the daemon and starts the
+panel again afterwards. A service that cannot be restarted is reported as an
+error, so the installation never ends with a silently stopped panel.
+
 ## 5. API surface
 
 | Method | Path | Permission | Purpose |
 |---|---|---|---|
 | `GET` | `/ai/providers/presets` | `ai:read` | The catalogue of connectable gateways |
 | `GET` | `/ai/agent/providers` | `ai:read` | The gateways connected to the agent |
+| `DELETE` | `/ai/agent/providers/{agent-id}` | `ai:write` | Remove an orphaned gateway from the agent configuration |
 | `POST` | `/ai/providers/{id}/agent/connect` | `ai:write` | Connect a gateway with its API key |
 | `POST` | `/ai/providers/{id}/agent/disconnect` | `ai:write` | Remove a gateway from the agent |
 | `GET` | `/ai/agent/cli` | `ai:read` | The CLI state, the service state, the workspaces and the models |
@@ -246,7 +328,13 @@ every stop, because the agent ends with the status 143.
 
 A provider that is deleted in the panel is removed from the agent as well, and
 a new API key of a connected provider is pushed to the agent's environment
-file.
+file. Configuration and credential writes are checked and rolled back when
+possible. If the panel database cannot store a change, the agent files are
+restored as well, so both sides keep the previous state; only the provider
+keys of the agent environment are restored, because the other values belong
+to the agent service itself. If the agent service cannot be restarted after a
+change, the panel stops any stale process and reports the restart error; the
+next request starts the service from the already synchronized configuration.
 
 ## 6. Failure modes
 
@@ -254,10 +342,13 @@ file.
 |---|---|
 | The CLI is not installed | `400` - "The OpenCode CLI is not installed on this host." |
 | The working directory is outside the managed roots | `400` |
-| The command is not on the allowlist | `422` (request validation) |
-| The model references a provider that is not connected | `400` |
-| The session id is malformed | `400` - the id has to match `ses_[A-Za-z0-9_-]{1,64}` |
-| The daemon refuses the environment write | `422` - the error of the daemon |
+| The path is below a managed root but is not a listed application source | `400` - it has to be selected in **Work path** |
+| The selected application source no longer exists | `400` - the path is marked as missing in the selector |
+| The daemon cannot apply the source ACL | `400` - the grant is refused, the previous ACL is restored and the reason is returned |
+| The command is not on the allowlist | `422` (request validation; the attempt is audited) |
+| The model references a provider that is not connected | `400` - only a `run` validates the model; `models`, `help` and `version` stay available |
+| The session id is malformed or was not issued by the panel | `400` - the id must match `ses_[A-Za-z0-9_-]{1,64}` and carry a valid server signature |
+| The daemon refuses the environment write | `422` or `502` - the error of the daemon; a failed compensation is reported for manual reconciliation |
 | The CLI runs longer than the timeout | `400` - "The OpenCode CLI did not finish within the time limit." |
 | The CLI writes more than 512 KiB | The output is truncated to the newest bytes |
 | The agent is stopped and the automatic start is disabled | The chat reports "The OpenCode agent is stopped. Start it in AI → Settings." |

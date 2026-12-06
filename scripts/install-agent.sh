@@ -27,11 +27,11 @@ AGENT_UNIT="/etc/systemd/system/nexopanel-opencode.service"
 AGENT_WORKSPACE="/var/lib/nexopanel/workspace"
 # The source trees of the deployed applications. The coding agent may edit
 # them, so a redeployment ships the changes it made.
-DEPLOYMENT_WORKSPACE="${NEXOPANEL_DEPLOYMENT_WORKSPACE:-/var/lib/nexopanel/deployments}"
+DEPLOYMENT_WORKSPACE="${NEXOPANEL_DEPLOYMENT_WORKSPACE_DIR:-/var/lib/nexopanel/deployments}"
 # The application roots managed by the hosting plane. They are listed as
 # writable sandbox paths so an operator can attach a hosted application to
-# the coding agent. Unix ownership still decides which files the agent may
-# actually change.
+# the coding agent. The privileged daemon grants a narrow POSIX ACL only for
+# the application source that the operator selected.
 HOSTING_APP_ROOT="${NEXOPANEL_HOSTING_APP_ROOT:-/srv/apps}"
 WEB_ROOT_BASE="${NEXOPANEL_WEB_ROOT_BASE:-/var/www}"
 
@@ -80,6 +80,7 @@ err() { echo -e "\033[1;31m[FATAL]\033[0m $*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || err "install-agent.sh must be executed as root."
 command -v curl >/dev/null 2>&1 || err "curl is required."
 command -v systemctl >/dev/null 2>&1 || err "systemctl is required."
+command -v setfacl >/dev/null 2>&1 || err "setfacl is required (install the acl package)."
 [[ "$(uname -m)" == "x86_64" ]] || err "The prebuilt OpenCode binaries are x86_64 only."
 
 id -u nexopanel >/dev/null 2>&1 || err "The nexopanel user does not exist. Install NexoPanel first."
@@ -119,8 +120,14 @@ fi
 log "Writing ${AGENT_ENV_FILE}..."
 mkdir -p /etc/nexopanel
 OPENCODE_PASSWORD_VALUE=""
+PROVIDER_ENV_LINES=()
 if [[ -f "${AGENT_ENV_FILE}" ]]; then
   OPENCODE_PASSWORD_VALUE="$(grep -E '^OPENCODE_SERVER_PASSWORD=' "${AGENT_ENV_FILE}" | head -1 | cut -d= -f2-)"
+  # Reinstalling the agent must not erase the API keys of gateways that are
+  # already connected to OpenCode.
+  mapfile -t PROVIDER_ENV_LINES < <(
+    grep -E '^NEXOPANEL_AGENT_PROVIDER_[A-Z0-9_]{1,48}=' "${AGENT_ENV_FILE}" || true
+  )
 fi
 if [[ -z "${OPENCODE_PASSWORD_VALUE}" ]]; then
   OPENCODE_PASSWORD_VALUE="$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -139,6 +146,9 @@ OPENCODE_SERVER_PASSWORD=${OPENCODE_PASSWORD_VALUE}
 OPENCODE_HOST=${OPENCODE_HOST}
 OPENCODE_PORT=${OPENCODE_PORT}
 EOF
+if (( ${#PROVIDER_ENV_LINES[@]} > 0 )); then
+  printf '%s\n' "${PROVIDER_ENV_LINES[@]}" >> "${AGENT_ENV_FILE}"
+fi
 chown root:nexopanel "${AGENT_ENV_FILE}"
 chmod 0640 "${AGENT_ENV_FILE}"
 
@@ -176,7 +186,9 @@ LimitNOFILE=65536
 # Hardening: the agent needs its own home and the working directory it may
 # edit. Everything else on the host stays read-only. The deployment
 # workspace is writable as well, so the agent can work on the code of a
-# deployed application.
+# deployed application. Managed application roots are writable in the
+# sandbox; Unix permissions and the narrow ACL of the selected source limit
+# which files the agent can actually change.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -197,6 +209,49 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
+
+# The panel and the privileged daemon resolve the same paths. Keep them in
+# service drop-ins so a custom workspace or application root cannot leave the
+# UI, the agent and the ACL grant on different directories.
+if systemctl cat nexopanel.service >/dev/null 2>&1; then
+  PANEL_DROPIN_DIR="/etc/systemd/system/nexopanel.service.d"
+  PANEL_DROPIN="${PANEL_DROPIN_DIR}/opencode-agent.conf"
+  mkdir -p "${PANEL_DROPIN_DIR}"
+  cat > "${PANEL_DROPIN}" <<PANEL_ENV
+[Service]
+Environment=NEXOPANEL_AGENT_WORKSPACE=${AGENT_WORKSPACE}
+Environment=NEXOPANEL_DEPLOYMENT_WORKSPACE_DIR=${DEPLOYMENT_WORKSPACE}
+Environment=NEXOPANEL_HOSTING_APP_ROOT=${HOSTING_APP_ROOT}
+Environment=NEXOPANEL_WEB_ROOT_BASE=${WEB_ROOT_BASE}
+PANEL_ENV
+  chmod 0644 "${PANEL_DROPIN}"
+fi
+if systemctl cat nexopanel-daemon.service >/dev/null 2>&1; then
+  DAEMON_DROPIN_DIR="/etc/systemd/system/nexopanel-daemon.service.d"
+  DAEMON_DROPIN="${DAEMON_DROPIN_DIR}/opencode-agent.conf"
+  mkdir -p "${DAEMON_DROPIN_DIR}"
+  cat > "${DAEMON_DROPIN}" <<DAEMON_ENV
+[Service]
+Environment=NEXOPANEL_HOSTING_APP_ROOT=${HOSTING_APP_ROOT}
+Environment=NEXOPANEL_WEB_ROOT_BASE=${WEB_ROOT_BASE}
+DAEMON_ENV
+  chmod 0644 "${DAEMON_DROPIN}"
+fi
+systemctl daemon-reload
+# The panel requires the daemon. Restarting the daemon stops the panel, so the
+# panel is started again explicitly instead of only being restarted when it
+# happens to be active. A failed restart is reported instead of being hidden:
+# an installation that ends with a stopped panel is not usable.
+if systemctl cat nexopanel-daemon.service >/dev/null 2>&1; then
+  if ! systemctl restart nexopanel-daemon.service >/dev/null 2>&1; then
+    err "The privileged daemon could not be restarted."
+  fi
+fi
+if systemctl cat nexopanel.service >/dev/null 2>&1; then
+  if ! systemctl restart nexopanel.service >/dev/null 2>&1; then
+    err "The panel service could not be restarted."
+  fi
+fi
 
 if [[ "$ENABLE_AT_BOOT" -eq 1 ]]; then
   log "Enabling nexopanel-opencode (the agent starts with the host)..."

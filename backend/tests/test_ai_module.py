@@ -9,7 +9,6 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
-from app.core.config import settings
 from app.services import ai_skills
 from app.services.ai_agent import (
     COMPACT_SYSTEM_PROMPT,
@@ -18,7 +17,7 @@ from app.services.ai_agent import (
     mask_secret,
     provider_models,
 )
-from app.services import ai_local, ai_models, ai_opencode
+from app.services import ai_agent_providers, ai_local, ai_models, ai_opencode
 
 
 # --------------------------------------------------------------------------
@@ -538,6 +537,9 @@ def test_agent_config_registers_the_local_model_without_a_secret():
     assert provider["models"]["nexopanel-local"]["capabilities"]["tools"] is True
     assert provider["models"]["nexopanel-local"]["limit"]["context"] == 16384
     assert config["model"] == "nexopanel-local/nexopanel-local"
+    # No search provider is configured for the panel, so the search tool is
+    # removed instead of letting a small local model fail a coding task.
+    assert config["websearch"] is False
     # The dangerous shell commands stay blocked.
     rules = {(rule["action"], rule["resource"]): rule["effect"] for rule in config["permissions"]}
     assert rules[("shell", "rm -rf /*")] == "deny"
@@ -583,11 +585,39 @@ def test_cli_environment_carries_the_key_of_the_local_engine(tmp_path, monkeypat
 
 def test_cli_session_ids_are_validated():
     assert ai_opencode.validate_session_id("") == ""
-    assert ai_opencode.validate_session_id("ses_abc123") == "ses_abc123"
-    for invalid in ("abc", "ses_", "ses_a b", "ses_a;rm -rf /", "x" * 100):
+    issued = ai_opencode.new_session_id()
+    assert issued.startswith("ses_")
+    assert ai_opencode.validate_session_id(issued) == issued
+    for invalid in (
+        "abc",
+        "ses_",
+        "ses_abc123",
+        "ses_a b",
+        "ses_a;rm -rf /",
+        "x" * 100,
+    ):
         with pytest.raises(ai_opencode.AgentError):
             ai_opencode.validate_session_id(invalid)
-    assert ai_opencode.new_session_id().startswith("ses_")
+
+
+def test_cli_session_ids_use_the_configured_master_key(monkeypatch):
+    """The signing key follows the master key of the installation."""
+    from app.core import security
+
+    monkeypatch.setenv("NEXOPANEL_MASTER_KEY", "panel-master-key-for-the-tests")
+    monkeypatch.setattr(security, "secret_manager", security.SecretManager())
+    issued = ai_opencode.new_session_id()
+    assert ai_opencode.validate_session_id(issued) == issued
+
+    # The master key of an installation is stable. A session therefore stays
+    # valid for the lifetime of the panel process.
+    monkeypatch.setenv("NEXOPANEL_MASTER_KEY", "another-master-key")
+    assert ai_opencode.validate_session_id(issued) == issued
+
+    # Another installation with another master key cannot use the session.
+    monkeypatch.setattr(security, "secret_manager", security.SecretManager())
+    with pytest.raises(ai_opencode.AgentError):
+        ai_opencode.validate_session_id(issued)
 
 
 def test_cli_argv_carries_the_session():
@@ -668,12 +698,28 @@ async def test_status_reports_the_on_demand_behaviour(monkeypatch):
 
     monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
     monkeypatch.setattr(ai_opencode, "_get", fake_get)
+    monkeypatch.setattr(
+        ai_opencode,
+        "read_agent_config",
+        lambda: {
+            "model": "nexopanel-local/local-model",
+            "providers": {
+                ai_opencode.LOCAL_PROVIDER_ID: {
+                    "models": {"local-model": {"modelID": "local-model"}}
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(ai_opencode, "connected_providers", lambda: [])
 
     state = await ai_opencode.status()
     assert state["running"] is False
     assert state["on_demand"] is True
     assert state["autostart"] is True
     assert state["idle_stop_seconds"] == ai_opencode.settings.AI_AGENT_IDLE_STOP_SECONDS
+    # The local model remains visible while the on-demand service is stopped.
+    assert state["model"] == "local-model"
+    assert state["agent_model"] == "nexopanel-local/local-model"
     assert "stopped" in state["detail"].lower()
 
 
@@ -750,8 +796,13 @@ async def test_agent_endpoints_require_authentication(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_agent_settings_can_be_changed(client: AsyncClient, admin_headers):
-    work_path = str(settings.WEB_ROOT_BASE)
+async def test_agent_settings_can_be_changed(
+    client: AsyncClient, admin_headers, tmp_path, monkeypatch
+):
+    workspace = tmp_path / "agent-workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(ai_agent_providers, "AGENT_WORKSPACE_DIR", workspace)
+    work_path = str(workspace)
     resp = await client.put(
         "/api/v1/ai/agent",
         headers=admin_headers,

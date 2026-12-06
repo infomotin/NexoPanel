@@ -533,6 +533,7 @@ async def run_agent_chat(
     user_message: str,
     model: str,
     settings_row: AISettings,
+    working_dir: str = "",
     agent_session_id: str | None = None,
     conversation_title: str = "",
 ) -> dict[str, Any]:
@@ -542,7 +543,7 @@ async def run_agent_chat(
     working directory on this server. The panel only stores the answer and
     the tool calls it reported.
     """
-    working_dir = (settings_row.agent_working_dir or "").strip() or ai_opencode.DEFAULT_WORKING_DIR
+    directory = (working_dir or settings_row.agent_working_dir or "").strip() or ai_opencode.DEFAULT_WORKING_DIR
     agent = (settings_row.agent_name or "").strip() or "build"
     timeout = max(60, min(int(settings_row.agent_timeout or 900), 3600))
 
@@ -558,7 +559,7 @@ async def run_agent_chat(
             title=conversation_title or (user_message.strip().splitlines() or ["New Chat"])[0][:80],
             message=user_message,
             model=model or ai_opencode.configured_model() or "nexopanel-local",
-            working_dir=working_dir,
+            working_dir=directory,
             agent=agent,
             timeout=timeout,
         )
@@ -606,11 +607,32 @@ async def run_chat(
 
     if (provider.kind or "").lower() == ai_opencode.OPENCODE_PROVIDER_KIND:
         # Full agentic mode: the OpenCode CLI agent owns the session, its
-        # tools and its context.
+        # tools and its context. Revalidate the saved source before every turn:
+        # an application may have been replaced or removed since it was saved,
+        # and a hosted source needs its narrow ACL before the agent can use it.
+        from app.services.ai_agent_providers import (
+            AgentProviderError,
+            validate_managed_working_directory,
+        )
+
+        requested_directory = (
+            (settings_row.agent_working_dir or "").strip()
+            or ai_opencode.DEFAULT_WORKING_DIR
+        )
+        try:
+            working_dir = await validate_managed_working_directory(
+                db,
+                requested_directory,
+                executor=executor,
+                grant_access=True,
+            )
+        except AgentProviderError as exc:
+            raise ProviderError(str(exc)) from exc
         return await run_agent_chat(
             user_message=user_message,
             model=model,
             settings_row=settings_row,
+            working_dir=str(working_dir),
             agent_session_id=agent_session_id,
             conversation_title=conversation_title,
         )

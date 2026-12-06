@@ -201,6 +201,18 @@ class NodeExecutor(ABC):
     @abstractmethod
     async def install_tree(self, source: str, destination: str, *, owner: str | None = None, group: str | None = None) -> ExecutionResult: ...
 
+    async def grant_agent_source_access(self, path: str) -> ExecutionResult:
+        """Grant the coding agent access to one managed application source.
+
+        The privileged daemon applies a POSIX ACL for the panel account. The
+        regular worker cannot change the ownership of an application tree.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Granting coding-agent source access requires the privileged daemon",
+        )
+
     async def write_agent_env(
         self, values: dict[str, str], remove: list[str] | None = None
     ) -> ExecutionResult:
@@ -746,6 +758,14 @@ class LocalNodeExecutor(NodeExecutor):
             )
         return await self._send_daemon_request(
             {"op": "install_source_tree", "source": source, "destination": destination}
+        )
+
+    async def grant_agent_source_access(self, path: str) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="granted", stderr="")
+        return await self._send_daemon_request(
+            {"op": "grant_agent_source_access", "path": path},
+            timeout=120,
         )
 
     async def write_agent_env(

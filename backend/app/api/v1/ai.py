@@ -15,10 +15,11 @@ Security notes:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -267,6 +268,102 @@ async def _clear_default_flag(db: AsyncSession, keep_id: int | None = None) -> N
             provider.is_default = False
 
 
+async def _fallback_after_agent_provider_removal(
+    db: AsyncSession,
+    provider_id: str,
+) -> str:
+    """Use the local model when the removed gateway was selected."""
+    settings_row = await ai_agent.get_settings_row(db)
+    if not ai_opencode.model_uses_provider(
+        str(settings_row.agent_model or ""),
+        provider_id,
+    ):
+        return str(settings_row.agent_model or "")
+    fallback = ai_opencode.local_agent_model()
+    if fallback:
+        settings_row.agent_model = fallback
+    return fallback
+
+
+async def _restart_opencode_agent() -> dict[str, Any]:
+    """Restart the agent and make sure a failed restart leaves no stale process."""
+    executor = get_node_executor()
+    result = await executor.run_command(
+        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    )
+    if result.ok:
+        return {"restarted": True, "error": "", "stopped": False}
+    # A failed restart may leave the old process running with the previous
+    # environment. Stop it explicitly; the next request starts it from the
+    # configuration that was already written.
+    stopped = await executor.run_command(
+        ["/bin/systemctl", "stop", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    )
+    detail = (result.stderr or result.stdout or "").strip()[:200]
+    if not stopped.ok:
+        stop_detail = (stopped.stderr or stopped.stdout or "").strip()[:200]
+        detail = (detail + "; the stale agent could not be stopped: " + stop_detail).strip(
+            "; "
+        )
+    return {
+        "restarted": False,
+        "error": detail or "the agent service could not be restarted",
+        "stopped": stopped.ok,
+    }
+
+
+async def _compensate_agent_state(
+    previous_config: dict[str, Any],
+    previous_env: dict[str, str],
+    executor: Any,
+) -> list[str]:
+    """Restore the agent configuration and environment after a failed commit.
+
+    The database transaction and the files of the agent are changed
+    separately. When the transaction cannot be stored, the agent files are
+    restored so both sides keep the previous state.
+    """
+    errors: list[str] = []
+    if ai_opencode.read_agent_config() != previous_config:
+        if not ai_opencode.write_agent_config(previous_config):
+            errors.append("the previous OpenCode configuration could not be restored")
+    current_env = ai_opencode.read_agent_env()
+    # The daemon only manages the provider keys of the agent environment.
+    # The other values belong to the agent service and are never written
+    # through this path.
+    managed = {
+        key: value
+        for key, value in previous_env.items()
+        if key.startswith("NEXOPANEL_AGENT_PROVIDER_")
+    }
+    removed = [
+        key
+        for key in current_env
+        if key.startswith("NEXOPANEL_AGENT_PROVIDER_") and key not in managed
+    ]
+    if managed or removed:
+        try:
+            result = await executor.write_agent_env(managed, remove=removed)
+        except Exception as exc:  # noqa: BLE001 - reported as a reconciliation error
+            errors.append(f"the previous agent environment could not be restored: {exc}")
+        else:
+            if not result.ok:
+                detail = (result.stderr or result.stdout or "").strip()[:200]
+                errors.append(
+                    "the previous agent environment could not be restored"
+                    + (f": {detail}" if detail else "")
+                )
+    # The running agent may have picked up the changed files. Restart it so
+    # the restored state is the one that is used.
+    restart = await _restart_opencode_agent()
+    if not restart.get("restarted"):
+        errors.append(
+            "the agent service could not be restarted after the compensation: "
+            + str(restart.get("error") or "unknown error")
+        )
+    return errors
+
+
 class _LocalProviderProxy:
     """A minimal stand-in for an :class:`AIProvider` row.
 
@@ -418,11 +515,53 @@ async def update_provider(
 
     before = {"name": provider.name, "kind": provider.kind, "is_enabled": provider.is_enabled}
 
+    # Validate the request before changing the environment or the OpenCode
+    # configuration. A rejected field must not leave a new credential behind.
     if body.name is not None:
         name = body.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="Provider name must not be empty")
-        provider.name = name
+        duplicate = (
+            await db.execute(
+                select(AIProvider).where(
+                    AIProvider.name == name,
+                    AIProvider.id != provider_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A provider named '{name}' already exists",
+            )
+
+    # A connected provider keeps its key in the agent's environment file.
+    # Update that file before the database row so a daemon failure cannot
+    # leave the panel and the agent with different credentials.
+    agent_sync: dict[str, Any] = {}
+    binding = ai_agent_providers.agent_binding(provider)
+    previous_agent_key = ""
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
+    if binding.get("env_name"):
+        previous_agent_key = previous_env.get(binding["env_name"], "")
+    if body.api_key is not None and binding.get("env_name"):
+        key = body.api_key.strip()
+        if not key:
+            raise HTTPException(
+                status_code=409,
+                detail="Disconnect the provider from the OpenCode agent before clearing its key.",
+            )
+        result = await get_node_executor().write_agent_env({binding["env_name"]: key})
+        if not result.ok:
+            raise HTTPException(
+                status_code=502,
+                detail="The API key could not be updated for the OpenCode agent.",
+            )
+        agent_sync = {"agent_key_updated": True}
+
+    if body.name is not None:
+        provider.name = body.name.strip()
     if body.kind is not None:
         provider.kind = body.kind
     if body.base_url is not None:
@@ -444,29 +583,50 @@ async def update_provider(
         if body.is_default:
             await _clear_default_flag(db, keep_id=provider.id)
 
-    # A connected provider keeps its key in the agent's environment file, so
-    # a new key has to be pushed to the agent as well.
-    agent_sync: dict[str, Any] = {}
-    binding = ai_agent_providers.agent_binding(provider)
+    if binding.get("agent_provider_id"):
+        try:
+            ai_agent_providers.refresh_connected_provider(provider)
+        except ai_agent_providers.AgentProviderError as exc:
+            # Keep the agent and the panel on the same provider definition.
+            # Check both compensating writes: silently ignoring a failed
+            # rollback would leave the credential and the configuration out of
+            # sync.
+            compensation_errors: list[str] = []
+            if ai_opencode.read_agent_config() != previous_config and not ai_opencode.write_agent_config(
+                previous_config
+            ):
+                compensation_errors.append(
+                    "the previous OpenCode configuration could not be restored"
+                )
+            if body.api_key is not None and binding.get("env_name"):
+                executor = get_node_executor()
+                if previous_agent_key:
+                    restored = await executor.write_agent_env(
+                        {binding["env_name"]: previous_agent_key}
+                    )
+                else:
+                    restored = await executor.write_agent_env(
+                        {}, remove=[binding["env_name"]]
+                    )
+                if not restored.ok:
+                    compensation_errors.append(
+                        "the previous API key could not be restored"
+                    )
+            detail = str(exc)
+            if compensation_errors:
+                detail += "; manual reconciliation is required: " + ", ".join(
+                    compensation_errors
+                )
+            raise HTTPException(status_code=422, detail=detail) from exc
+
     if body.api_key is not None and binding.get("env_name"):
-        key = body.api_key.strip()
-        if key:
-            result = await get_node_executor().write_agent_env({binding["env_name"]: key})
-        else:
-            result = await get_node_executor().write_agent_env(
-                {}, remove=[binding["env_name"]]
-            )
-        if result.ok:
-            # The agent reads the environment file when it starts.
-            restart = await get_node_executor().run_command(
-                ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
-            )
-            agent_sync = {
-                "agent_key_updated": True,
-                "agent_restarted": bool(restart.ok),
-            }
-        else:
-            agent_sync = {"agent_key_updated": False}
+        # The running process reads the environment file when it starts. The
+        # configuration and the credential are now in sync, so it is safe to
+        # ask the service to pick up the new key.
+        restart = await _restart_opencode_agent()
+        agent_sync["agent_restarted"] = restart["restarted"]
+        if restart.get("error"):
+            agent_sync["agent_restart_error"] = restart["error"]
 
     await record_audit_event(
         db,
@@ -484,7 +644,24 @@ async def update_provider(
             **agent_sync,
         },
     )
-    await db.commit()
+    agent_changed = bool(binding.get("agent_provider_id")) or (
+        body.api_key is not None and bool(binding.get("env_name"))
+    )
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors: list[str] = []
+        if agent_changed:
+            errors = await _compensate_agent_state(
+                previous_config,
+                previous_env,
+                get_node_executor(),
+            )
+        detail = "The provider could not be stored in the panel database."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
     await db.refresh(provider)
     return _provider_payload(provider)
 
@@ -503,16 +680,20 @@ async def delete_provider(
 
     name = provider.name
     binding = ai_agent_providers.agent_binding(provider)
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
     if binding.get("agent_provider_id"):
         # A provider that is connected to the coding agent is removed from
         # the agent configuration and its key is dropped from the agent.
         try:
             await ai_agent_providers.disconnect_provider(provider)
-            await get_node_executor().run_command(
-                ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
-            )
-        except ai_agent_providers.AgentProviderError:
-            pass
+        except ai_agent_providers.AgentProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        await _fallback_after_agent_provider_removal(
+            db,
+            str(binding.get("agent_provider_id") or ""),
+        )
+        restart = await _restart_opencode_agent()
     await db.delete(provider)
 
     await record_audit_event(
@@ -524,7 +705,21 @@ async def delete_provider(
         target_resource=f"ai-provider:{provider_id}",
         before_state={"name": name},
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors: list[str] = []
+        if binding.get("agent_provider_id"):
+            errors = await _compensate_agent_state(
+                previous_config,
+                previous_env,
+                get_node_executor(),
+            )
+        detail = "The provider was removed, but the panel database could not store it."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
     return {"deleted": True, "id": provider_id}
 
 
@@ -1346,7 +1541,11 @@ async def update_agent(
         directory = body.working_dir.strip()
         if directory:
             try:
-                validated = ai_agent_providers.validate_working_directory(directory)
+                validated = await ai_agent_providers.validate_managed_working_directory(
+                    db,
+                    directory,
+                    grant_access=True,
+                )
             except ai_agent_providers.AgentProviderError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             settings_row.agent_working_dir = str(validated)
@@ -1354,15 +1553,15 @@ async def update_agent(
             settings_row.agent_working_dir = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
     if body.model is not None:
         try:
-            model = ai_providers.validate_model_reference(body.model)
-        except ai_providers.ProviderPresetError as exc:
+            model = ai_agent_providers.validate_agent_model(body.model)
+        except ai_agent_providers.AgentProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         settings_row.agent_model = model
     if body.agent is not None:
-        agent = body.agent.strip()
-        if agent and agent not in {"build", "plan", "general", "explore"}:
-            raise HTTPException(status_code=400, detail="Unknown agent.")
-        settings_row.agent_name = agent or "build"
+        try:
+            settings_row.agent_name = ai_agent_providers.validate_agent_name(body.agent)
+        except ai_agent_providers.AgentProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.timeout is not None:
         settings_row.agent_timeout = body.timeout
 
@@ -1510,6 +1709,68 @@ async def list_agent_providers(
     }
 
 
+@router.delete("/agent/providers/{provider_id}")
+async def delete_configured_agent_provider(
+    provider_id: str,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Remove a gateway that exists only in the agent configuration.
+
+    This is the cleanup path for an orphaned entry after the panel database was
+    reset. The database-backed disconnect endpoint remains the normal path.
+    """
+    bound = await ai_agent_providers.connected_providers(db)
+    if any(entry.get("agent_provider_id") == provider_id for entry in bound):
+        raise HTTPException(
+            status_code=409,
+            detail="This gateway is still connected to a panel provider row.",
+        )
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
+    try:
+        payload = await ai_agent_providers.remove_configured_provider(provider_id)
+    except ai_agent_providers.AgentProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await _fallback_after_agent_provider_removal(db, provider_id)
+
+    restart = await _restart_opencode_agent()
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.provider.agent.cleanup",
+        target_resource=f"ai-agent-provider:{provider_id}",
+        after_state={
+            "provider_id": payload.get("provider_id"),
+            "agent_restarted": bool(restart.get("restarted")),
+            "agent_restart_error": str(restart.get("error") or ""),
+        },
+    )
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors = await _compensate_agent_state(
+            previous_config,
+            previous_env,
+            get_node_executor(),
+        )
+        detail = "The gateway was removed, but the panel database could not store it."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
+    return {
+        "deleted": True,
+        "provider_id": payload.get("provider_id"),
+        "agent": ai_opencode.connected_providers(),
+        "agent_restarted": bool(restart.get("restarted")),
+        "agent_restart_error": str(restart.get("error") or ""),
+    }
+
+
 @router.post("/providers/{provider_id}/agent/connect")
 async def connect_agent_provider(
     provider_id: int,
@@ -1530,6 +1791,8 @@ async def connect_agent_provider(
 
     before = ai_agent_providers.agent_binding(provider)
     key = body.api_key.strip()
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
     try:
         payload = await ai_agent_providers.connect_provider(
             provider,
@@ -1549,9 +1812,7 @@ async def connect_agent_provider(
 
     # The running agent reads the environment file when it starts, so it has
     # to be restarted to pick the new key up.
-    restart = await get_node_executor().run_command(
-        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
-    )
+    restart = await _restart_opencode_agent()
 
     await record_audit_event(
         db,
@@ -1565,15 +1826,29 @@ async def connect_agent_provider(
             "preset_id": payload.get("preset_id"),
             "agent_provider_id": payload.get("agent_provider_id"),
             "env_name": payload.get("env_name"),
-            "agent_restarted": bool(restart.ok),
+            "agent_restarted": bool(restart.get("restarted")),
+            "agent_restart_error": str(restart.get("error") or ""),
         },
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors = await _compensate_agent_state(
+            previous_config,
+            previous_env,
+            get_node_executor(),
+        )
+        detail = "The gateway was connected, but the panel database could not store it."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
     await db.refresh(provider)
     return {
         "provider": _provider_payload(provider),
         "agent": ai_opencode.connected_providers(),
-        "agent_restarted": bool(restart.ok),
+        "agent_restarted": bool(restart.get("restarted")),
+        "agent_restart_error": str(restart.get("error") or ""),
     }
 
 
@@ -1590,14 +1865,18 @@ async def disconnect_agent_provider(
         raise HTTPException(status_code=404, detail="Provider not found")
 
     before = ai_agent_providers.agent_binding(provider)
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
     try:
         payload = await ai_agent_providers.disconnect_provider(provider)
     except ai_agent_providers.AgentProviderError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    restart = await get_node_executor().run_command(
-        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    await _fallback_after_agent_provider_removal(
+        db,
+        str(before.get("agent_provider_id") or ""),
     )
+
+    restart = await _restart_opencode_agent()
 
     await record_audit_event(
         db,
@@ -1609,15 +1888,29 @@ async def disconnect_agent_provider(
         before_state=before,
         after_state={
             "preset_id": payload.get("preset_id"),
-            "agent_restarted": bool(restart.ok),
+            "agent_restarted": bool(restart.get("restarted")),
+            "agent_restart_error": str(restart.get("error") or ""),
         },
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors = await _compensate_agent_state(
+            previous_config,
+            previous_env,
+            get_node_executor(),
+        )
+        detail = "The gateway was disconnected, but the panel database could not store it."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
     await db.refresh(provider)
     return {
         "provider": _provider_payload(provider),
         "agent": ai_opencode.connected_providers(),
-        "agent_restarted": bool(restart.ok),
+        "agent_restarted": bool(restart.get("restarted")),
+        "agent_restart_error": str(restart.get("error") or ""),
     }
 
 
@@ -1632,14 +1925,15 @@ async def get_agent_cli(
     """The state of the OpenCode CLI and the directories it may work in."""
     info = ai_opencode.cli_info()
     directories = await ai_agent_providers.working_directories(db)
-    connected = await ai_agent_providers.connected_providers(db)
+    connected = ai_opencode.connected_providers()
     models: list[dict[str, str]] = []
     for entry in connected:
+        provider_id = str(entry.get("provider_id") or "")
         for model in entry.get("models") or []:
             models.append(
                 {
-                    "id": f"{entry['agent_provider_id']}/{model}",
-                    "provider": entry["agent_provider_id"],
+                    "id": f"{provider_id}/{model}",
+                    "provider": provider_id,
                     "model": model,
                 }
             )
@@ -1668,9 +1962,18 @@ async def get_agent_cli(
     }
 
 
-@router.post("/agent/cli/run")
+@router.post(
+    "/agent/cli/run",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": CliRunRequest.model_json_schema()}
+            },
+        }
+    },
+)
 async def run_agent_cli(
-    body: CliRunRequest,
     request: Request,
     actor: User = Depends(require_permission("ai:write")),
     db: AsyncSession = Depends(get_db),
@@ -1679,35 +1982,91 @@ async def run_agent_cli(
 
     The command is restricted to a small allowlist, the prompt is passed
     through stdin and the working directory must be a directory the panel
-    manages.  Every run is written to the audit trail.
+    manages. Every attempt is written to the audit trail, including a request
+    that the request model rejects.
     """
     try:
-        directory = ai_agent_providers.validate_working_directory(body.working_dir)
-    except ai_agent_providers.AgentProviderError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raw_body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed JSON is an audited attempt
+        raw_body = None
+    try:
+        body = CliRunRequest.model_validate(raw_body)
+    except ValidationError as exc:
+        attempted = raw_body if isinstance(raw_body, dict) else {}
+        errors = [
+            {
+                "type": str(error.get("type", "validation_error")),
+                "loc": list(error.get("loc", ())),
+                "msg": str(error.get("msg", "Invalid value")),
+            }
+            for error in exc.errors()
+        ]
+        raw_directory = attempted.get("working_dir")
+        requested_directory = (
+            raw_directory[:512] if isinstance(raw_directory, str) else ""
+        )
+        await record_audit_event(
+            db,
+            actor=actor,
+            request=request,
+            permission="ai:write",
+            action="ai.agent.cli.run",
+            target_resource=requested_directory or "unknown",
+            after_state={
+                "command": (
+                    attempted.get("command", "")[:64]
+                    if isinstance(attempted.get("command"), str)
+                    else ""
+                ),
+                "model": (
+                    attempted.get("model", "")[:256]
+                    if isinstance(attempted.get("model"), str)
+                    else ""
+                ),
+                "agent": (
+                    attempted.get("agent", "")[:64]
+                    if isinstance(attempted.get("agent"), str)
+                    else ""
+                ),
+                "session_id": (
+                    attempted.get("session_id", "")[:80]
+                    if isinstance(attempted.get("session_id"), str)
+                    else ""
+                ),
+                "error": "The CLI request is invalid.",
+            },
+            status="failed",
+        )
+        await db.commit()
+        raise HTTPException(status_code=422, detail=errors) from exc
 
+    requested_directory = body.working_dir.strip()
+    directory: Path | None = None
     agent = body.agent.strip()
-    if agent and agent not in {"build", "plan", "general", "explore"}:
-        raise HTTPException(status_code=400, detail="Unknown agent.")
-
     model = body.model.strip()
-    if model:
-        allowed = {ai_opencode.LOCAL_PROVIDER_ID}
-        for entry in await ai_agent_providers.connected_providers(db):
-            allowed.add(entry["agent_provider_id"])
-        provider_id, _, model_id = model.partition("/")
-        if not model_id or provider_id not in allowed:
-            raise HTTPException(
-                status_code=400,
-                detail="The model must reference a provider that is connected to the agent.",
-            )
-        if not ai_providers.MODEL_ID_RE.match(model_id):
-            raise HTTPException(status_code=400, detail="The model id is invalid.")
-
     session_id = body.session_id.strip()
     try:
-        if session_id:
-            session_id = ai_opencode.validate_session_id(session_id)
+        validation_path = requested_directory
+        if body.command != "run" and not validation_path:
+            # Listing models and reading help do not depend on an application
+            # source. Keep those read-only commands available even when the
+            # saved application path is temporarily unavailable.
+            validation_path = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
+        directory = await ai_agent_providers.validate_managed_working_directory(
+            db,
+            validation_path,
+            grant_access=True,
+        )
+        agent = ai_agent_providers.validate_agent_name(agent)
+        if body.command == "run":
+            # Only a coding run uses the selected model. The read-only
+            # commands keep working when the selected gateway was removed.
+            model = ai_agent_providers.validate_agent_model(model)
+        if body.command == "run" and not session_id:
+            # The CLI creates the session when this id does not exist yet. A
+            # server-generated id makes the first run addressable as well.
+            session_id = ai_opencode.new_session_id()
+        session_id = ai_opencode.validate_session_id(session_id)
         result = await ai_opencode.run_cli(
             command=body.command,
             prompt=body.prompt,
@@ -1717,7 +2076,43 @@ async def run_agent_cli(
             timeout=body.timeout,
             session_id=session_id,
         )
+    except ai_agent_providers.AgentProviderError as exc:
+        await record_audit_event(
+            db,
+            actor=actor,
+            request=request,
+            permission="ai:write",
+            action="ai.agent.cli.run",
+            target_resource=requested_directory or "unknown",
+            after_state={
+                "command": body.command,
+                "model": model,
+                "agent": agent,
+                "session_id": session_id,
+                "error": str(exc),
+            },
+            status="failed",
+        )
+        await db.commit()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ai_opencode.AgentError as exc:
+        await record_audit_event(
+            db,
+            actor=actor,
+            request=request,
+            permission="ai:write",
+            action="ai.agent.cli.run",
+            target_resource=str(directory or requested_directory or "unknown"),
+            after_state={
+                "command": body.command,
+                "model": model,
+                "agent": agent,
+                "session_id": session_id,
+                "error": str(exc),
+            },
+            status="failed",
+        )
+        await db.commit()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     await record_audit_event(
@@ -1917,16 +2312,30 @@ async def update_ai_settings(
         directory = body.agent_working_dir.strip()
         if directory:
             try:
-                validated = ai_agent_providers.validate_working_directory(directory)
+                validated = await ai_agent_providers.validate_managed_working_directory(
+                    db,
+                    directory,
+                    grant_access=True,
+                )
             except ai_agent_providers.AgentProviderError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             settings_row.agent_working_dir = str(validated)
         else:
             settings_row.agent_working_dir = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
     if body.agent_model is not None:
-        settings_row.agent_model = body.agent_model.strip()
+        try:
+            settings_row.agent_model = ai_agent_providers.validate_agent_model(
+                body.agent_model
+            )
+        except ai_agent_providers.AgentProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.agent_name is not None:
-        settings_row.agent_name = body.agent_name.strip() or "build"
+        try:
+            settings_row.agent_name = ai_agent_providers.validate_agent_name(
+                body.agent_name
+            )
+        except ai_agent_providers.AgentProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.agent_timeout is not None:
         settings_row.agent_timeout = body.agent_timeout
     if body.quota_input_tokens is not None:

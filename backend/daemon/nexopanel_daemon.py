@@ -24,8 +24,10 @@ import json
 import os
 import pwd
 import re
+import resource
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -148,6 +150,102 @@ HOSTING_READ_PREFIXES: tuple[str, ...] = (
     "/run/apps/",
     "/var/log/panel/",
     "/usr/lib/nexopanel/",
+)
+
+# Application sources that the coding agent may edit. The grant is made with
+# a POSIX ACL for the panel account only; it does not make the source world
+# writable and it leaves the application's own owner in place. The roots are
+# configurable so the panel and this daemon always enforce the same boundary.
+def _configured_agent_source_prefixes() -> tuple[str, ...]:
+    roots = (
+        os.environ.get("NEXOPANEL_HOSTING_APP_ROOT", "/srv/apps"),
+        os.environ.get("NEXOPANEL_WEB_ROOT_BASE", "/var/www"),
+    )
+    prefixes: list[str] = []
+    for raw in roots:
+        value = (raw or "").strip()
+        if not value:
+            continue
+        try:
+            resolved = Path(value).resolve(strict=False)
+        except OSError:
+            continue
+        # The filesystem root is never an application-source boundary.
+        if resolved == Path(resolved.anchor):
+            continue
+        prefix = f"{resolved}/"
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+    return tuple(prefixes)
+
+
+AGENT_SOURCE_PREFIXES: tuple[str, ...] = _configured_agent_source_prefixes()
+
+# Dependency and cache trees are managed by the application runtime. They are
+# large and do not belong to the source the operator asks the agent to edit.
+# The credential directories of the developer tools are excluded as well.
+AGENT_SOURCE_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".aws",
+        ".docker",
+        ".gnupg",
+        ".kube",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ssh",
+        ".tox",
+        ".venv",
+        "__pycache__",
+        "node_modules",
+        "venv",
+        "vendor",
+    }
+)
+
+# Secret material stays outside the ACL grant. The OpenCode configuration
+# denies the environment files as well, but the Unix permissions are the
+# authoritative boundary.
+AGENT_SOURCE_SECRET_FILES: frozenset[str] = frozenset(
+    {
+        ".env",
+        ".git-credentials",
+        ".htpasswd",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials.json",
+        "htpasswd",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+        "master.key",
+        "wp-config.php",
+    }
+)
+
+# Private keys, certificates and credential files are recognized by their
+# name, not only by an exact file name.
+AGENT_SOURCE_SECRET_SUFFIXES: tuple[str, ...] = (
+    ".env",
+    ".jks",
+    ".key",
+    ".keystore",
+    ".p12",
+    ".pem",
+    ".pfx",
+    ".ppk",
+)
+
+AGENT_SOURCE_SECRET_PREFIXES: tuple[str, ...] = (
+    ".env.",
+    "credential",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_rsa",
+    "secret.",
+    "secrets.",
 )
 
 # SSH daemon configuration. Deliberately narrower than ALLOWED_WRITE_PREFIXES:
@@ -2150,6 +2248,645 @@ def _open_regular_file_for_write(target: Path, mode: int) -> int:
     return fd
 
 
+def _is_agent_source_secret(name: str) -> bool:
+    """Is this file secret material that the agent must not receive?"""
+    lowered = (name or "").lower()
+    if not lowered:
+        return False
+    if lowered in AGENT_SOURCE_SECRET_FILES:
+        return True
+    if lowered.startswith(".env"):
+        return True
+    if any(lowered.endswith(suffix) for suffix in AGENT_SOURCE_SECRET_SUFFIXES):
+        return True
+    return any(lowered.startswith(prefix) for prefix in AGENT_SOURCE_SECRET_PREFIXES)
+
+
+# The source tree is walked with pinned file descriptors. ``O_NOFOLLOW``
+# rejects a symbolic link at the moment it is opened, and every later
+# operation uses the descriptor instead of the path, so an application owner
+# cannot swap a file for a link between the scan and the ACL update.
+_AGENT_SOURCE_DIR_FLAGS = (
+    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_SOURCE_FILE_FLAGS = (
+    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+)
+
+# The files of one directory are granted with a single call to ``setfacl``.
+# The batch keeps the number of open descriptors small and the number of
+# child processes reasonable for a large application tree.
+_AGENT_SOURCE_BATCH = 64
+
+
+def _agent_source_batch_size() -> int:
+    """How many files may be granted with one call to ``setfacl``.
+
+    The parent process and the child process of ``setfacl`` both hold the
+    descriptors of the batch, so the batch stays well below the file
+    descriptor limit of the daemon.
+    """
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return _AGENT_SOURCE_BATCH
+    if soft <= 0:
+        return _AGENT_SOURCE_BATCH
+    return max(4, min(_AGENT_SOURCE_BATCH, (soft - 16) // 2))
+
+
+class _AgentSourceError(RuntimeError):
+    """The ACL grant of an application source could not be completed."""
+
+
+class _AgentSourceState:
+    """The previous state of one entry of an application source."""
+
+    __slots__ = ("relative", "device", "inode", "is_dir", "acl", "mode")
+
+    def __init__(
+        self,
+        relative: str,
+        device: int,
+        inode: int,
+        is_dir: bool,
+        acl: bytes | None,
+        mode: int,
+    ) -> None:
+        self.relative = relative
+        self.device = device
+        self.inode = inode
+        self.is_dir = is_dir
+        self.acl = acl
+        self.mode = mode
+
+
+def _open_managed_source_directory(prefix: str, name: str) -> int | None:
+    """Open one application root below a managed root without following links.
+
+    The managed root itself is opened first and the application directory is
+    then opened relative to that descriptor. A symbolic link at the
+    application path is rejected instead of being resolved.
+    """
+    try:
+        root_fd = os.open(str(Path(prefix.rstrip("/"))), _AGENT_SOURCE_DIR_FLAGS)
+    except OSError:
+        return None
+    try:
+        child_fd = os.open(name, _AGENT_SOURCE_DIR_FLAGS, dir_fd=root_fd)
+    except OSError:
+        os.close(root_fd)
+        return None
+    os.close(root_fd)
+    return child_fd
+
+
+def _open_agent_source_child(
+    dir_fd: int,
+    name: str,
+    *,
+    directory: bool,
+) -> int | None:
+    """Open one entry of an application source without following a link."""
+    flags = _AGENT_SOURCE_DIR_FLAGS if directory else _AGENT_SOURCE_FILE_FLAGS
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.EMFILE, errno.ENFILE):
+            raise _AgentSourceError(
+                "The daemon ran out of file descriptors while scanning the "
+                "application source."
+            ) from exc
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            # The entry was replaced or removed while it was scanned.
+            return None
+        raise _AgentSourceError(
+            f"The application source entry could not be opened: {exc.strerror or exc}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if directory and not stat.S_ISDIR(info.st_mode):
+        os.close(fd)
+        return None
+    if not directory and not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None
+    return fd
+
+
+def _open_agent_source_relative(
+    root_fd: int,
+    relative: str,
+    *,
+    directory: bool,
+) -> int | None:
+    """Open an entry of the source by its relative path, without links."""
+    if not relative:
+        return os.dup(root_fd)
+    parts = relative.split("/")
+    current = os.dup(root_fd)
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            if last:
+                flags = (
+                    _AGENT_SOURCE_DIR_FLAGS if directory else _AGENT_SOURCE_FILE_FLAGS
+                )
+            else:
+                flags = _AGENT_SOURCE_DIR_FLAGS
+            child = os.open(part, flags, dir_fd=current)
+            info = os.fstat(child)
+            if last:
+                if directory and not stat.S_ISDIR(info.st_mode):
+                    os.close(child)
+                    return None
+                if not directory and not stat.S_ISREG(info.st_mode):
+                    os.close(child)
+                    return None
+                os.close(current)
+                return child
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(child)
+                return None
+            os.close(current)
+            current = child
+    except OSError:
+        os.close(current)
+        return None
+    os.close(current)
+    return None
+
+
+def _protect_agent_source_directory(fd: int) -> None:
+    """Keep the agent from replacing owner-owned entries in a source directory.
+
+    A write ACL on a directory also permits unlinking and renaming the files
+    below it. The sticky bit preserves that write access for new files while
+    the application owner keeps exclusive control over the existing entries,
+    including secrets and dependency trees.
+    """
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(errno.ENOTDIR, "Application source path is not a directory")
+    # Preserve the current permission bits: on an ACL-enabled file the group
+    # bits represent the ACL mask and must not be reduced.
+    os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_ISVTX)
+
+
+def _run_setfacl(
+    setfacl: str,
+    fds: list[int],
+    arguments: list[str],
+) -> subprocess.CompletedProcess[str]:
+    """Run ``setfacl`` against pinned descriptors.
+
+    ``/proc/self/fd/<fd>`` refers to the inode the descriptor was opened
+    with. The descriptor is inherited by the child process, so a path that is
+    replaced after the scan cannot redirect the update to another file.
+    """
+    return subprocess.run(
+        [
+            setfacl,
+            *arguments,
+            "--",
+            *(f"/proc/self/fd/{fd}" for fd in fds),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        pass_fds=tuple(fds),
+    )
+
+
+def _read_agent_source_acl(fd: int) -> bytes | None:
+    """The previous POSIX ACL of an entry, if it has one."""
+    try:
+        return os.getxattr(fd, "system.posix_acl_access")
+    except OSError:
+        return None
+
+
+def _agent_source_uid() -> int:
+    """The Unix id of the panel account that receives the grant."""
+    try:
+        return int(pwd.getpwnam("nexopanel").pw_uid)
+    except KeyError:
+        return -1
+
+
+# The tags of the Linux POSIX ACL format.
+_ACL_USER_OBJ = 0x01
+_ACL_USER = 0x02
+_ACL_GROUP_OBJ = 0x04
+_ACL_GROUP = 0x08
+_ACL_MASK = 0x10
+_ACL_OTHER = 0x20
+
+
+def _parse_acl(acl: bytes | None) -> list[tuple[int, int, int]] | None:
+    """Parse a Linux POSIX ACL xattr into its entries."""
+    if not acl or len(acl) < 4:
+        return None
+    try:
+        version, = struct.unpack_from("<I", acl, 0)
+        if version != 2:
+            return None
+        entries: list[tuple[int, int, int]] = []
+        offset = 4
+        while offset + 8 <= len(acl):
+            tag, permissions, entry_id = struct.unpack_from("<HHI", acl, offset)
+            offset += 8
+            entries.append((tag, permissions, entry_id))
+        return entries
+    except (struct.error, ValueError):
+        return None
+
+
+def _permission_string(permissions: int) -> str:
+    """The ``rwx`` text of the permission bits of an ACL entry."""
+    return "".join(
+        (
+            "r" if permissions & 0x04 else "-",
+            "w" if permissions & 0x02 else "-",
+            "x" if permissions & 0x01 else "-",
+        )
+    )
+
+
+def _permission_value(text: str) -> int:
+    """The permission bits of an ``rwx`` text."""
+    value = 0
+    if "r" in text:
+        value |= 0x04
+    if "w" in text:
+        value |= 0x02
+    if "x" in text:
+        value |= 0x01
+    return value
+
+
+def _acl_user_permissions(acl: bytes | None, uid: int) -> str | None:
+    """Read the permissions of one named user from a Linux POSIX ACL xattr."""
+    entries = _parse_acl(acl)
+    if not entries:
+        return None
+    for tag, permissions, entry_id in entries:
+        if tag == _ACL_USER and entry_id == uid:
+            return _permission_string(permissions)
+    return None
+
+
+def _agent_source_acl_plan(
+    acl: bytes | None,
+    mode: int,
+    desired: str,
+) -> tuple[tuple[str, ...], bool]:
+    """The ACL entries of one source entry and whether a change is needed.
+
+    The grant of the panel account must not widen the effective rights of
+    the application. ``setfacl`` recalculates the mask of the group class by
+    default, which would give the group and the other named accounts more
+    rights than they had before. The mask is therefore set explicitly and
+    the entries that were limited by the previous mask are narrowed to their
+    previous effective rights.
+    """
+    desired_value = _permission_value(desired)
+    entries = _parse_acl(acl)
+    group_obj = mode & 0o070
+    previous_mask: int | None = None
+    named: list[tuple[int, int, int]] = []
+    for tag, permissions, entry_id in entries or []:
+        if tag == _ACL_MASK:
+            previous_mask = permissions
+        elif tag == _ACL_GROUP_OBJ:
+            group_obj = permissions
+        elif tag in (_ACL_USER, _ACL_GROUP):
+            named.append((tag, permissions, entry_id))
+
+    uid = _agent_source_uid()
+    narrowing: list[str] = []
+    if previous_mask is None:
+        # A file without an extended ACL has no mask. The mask of the new
+        # entry keeps the permissions of the owning group, so the group does
+        # not receive any additional rights.
+        new_mask = group_obj | desired_value
+    else:
+        new_mask = previous_mask | desired_value
+        # Every other account of the group class keeps the rights it had
+        # under the previous mask.
+        narrowed_group = group_obj & previous_mask
+        if narrowed_group != group_obj:
+            narrowing.append(f"g::{_permission_string(narrowed_group)}")
+        for tag, permissions, entry_id in named:
+            if entry_id == uid:
+                continue
+            narrowed = permissions & previous_mask
+            if narrowed == permissions:
+                continue
+            prefix = "u" if tag == _ACL_USER else "g"
+            narrowing.append(f"{prefix}:{entry_id}:{_permission_string(narrowed)}")
+
+    plan = (
+        f"u:nexopanel:{desired}",
+        f"m::{_permission_string(new_mask)}",
+        *narrowing,
+    )
+    current = (
+        _acl_user_permissions(acl, uid) == desired
+        and not narrowing
+        and (previous_mask is None or previous_mask == new_mask)
+    )
+    return plan, not current
+
+
+class _AgentSourceGrant:
+    """Applies the narrow ACL of the panel account to one source tree.
+
+    The tree is processed entry by entry: every entry is opened with
+    ``O_NOFOLLOW``, updated through its pinned descriptor and closed again.
+    Only the directories of the current path and a small batch of files stay
+    open, so the grant does not depend on the file descriptor limit of the
+    daemon.
+    """
+
+    def __init__(self, setfacl: str, root_fd: int) -> None:
+        self.setfacl = setfacl
+        self.root_fd = root_fd
+        self.entries: list[_AgentSourceState] = []
+
+    def apply(self) -> int:
+        """Grant the access to the whole tree and return the entry count."""
+        self._grant_directory(self.root_fd, "")
+        return len(self.entries)
+
+    def _grant_directory(self, dir_fd: int, relative: str) -> None:
+        """Protect and grant one directory and everything below it."""
+        state = self._prepare_entry(dir_fd, relative, is_dir=True)
+        plan, needs_update = self._plan(state, "rwx")
+        if needs_update:
+            self._grant_batch([dir_fd], plan)
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return
+        files: list[str] = []
+        for name in names:
+            if name in (".", ".."):
+                continue
+            try:
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            mode = info.st_mode
+            if stat.S_ISLNK(mode):
+                # A link is never opened, so it can never redirect the grant
+                # to a file outside the selected source.
+                continue
+            child_relative = f"{relative}/{name}" if relative else name
+            if stat.S_ISDIR(mode):
+                if name in AGENT_SOURCE_EXCLUDED_DIRS:
+                    continue
+                child_fd = _open_agent_source_child(dir_fd, name, directory=True)
+                if child_fd is None:
+                    continue
+                try:
+                    self._grant_directory(child_fd, child_relative)
+                finally:
+                    os.close(child_fd)
+                continue
+            if not stat.S_ISREG(mode):
+                continue
+            if _is_agent_source_secret(name):
+                continue
+            files.append(name)
+        batch_size = _agent_source_batch_size()
+        for start in range(0, len(files), batch_size):
+            self._grant_files(
+                dir_fd,
+                files[start : start + batch_size],
+                relative,
+            )
+
+    def _grant_files(self, dir_fd: int, names: list[str], relative: str) -> None:
+        """Grant a small batch of files with one call to ``setfacl``.
+
+        The files of a batch can have different previous ACLs, so they are
+        grouped by the ACL entries they need. Every group is written with a
+        single call to ``setfacl``.
+        """
+        descriptors: list[int] = []
+        groups: dict[tuple[str, ...], list[int]] = {}
+        try:
+            for name in names:
+                file_fd = _open_agent_source_child(dir_fd, name, directory=False)
+                if file_fd is None:
+                    continue
+                child_relative = f"{relative}/{name}" if relative else name
+                state = self._prepare_entry(file_fd, child_relative, is_dir=False)
+                desired = "rwx" if state.mode & 0o111 else "rw-"
+                plan, needs_update = self._plan(state, desired)
+                if not needs_update:
+                    os.close(file_fd)
+                    continue
+                groups.setdefault(plan, []).append(file_fd)
+                descriptors.append(file_fd)
+            for plan, group in groups.items():
+                self._grant_batch(group, plan)
+        finally:
+            for fd in descriptors:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _prepare_entry(
+        self,
+        fd: int,
+        relative: str,
+        *,
+        is_dir: bool,
+    ) -> _AgentSourceState:
+        """Record the previous state and protect the entry."""
+        info = os.fstat(fd)
+        state = _AgentSourceState(
+            relative=relative,
+            device=info.st_dev,
+            inode=info.st_ino,
+            is_dir=is_dir,
+            acl=_read_agent_source_acl(fd),
+            mode=info.st_mode,
+        )
+        # The state is recorded before the entry is changed, so a failed
+        # update can be compensated as well.
+        self.entries.append(state)
+        if is_dir:
+            # The sticky bit is set before the write access is granted, so a
+            # partial grant can never replace an owner-owned entry.
+            _protect_agent_source_directory(fd)
+        return state
+
+    def _plan(
+        self,
+        state: _AgentSourceState,
+        desired: str,
+    ) -> tuple[tuple[str, ...], bool]:
+        """The ACL entries of one source entry and whether they are needed."""
+        return _agent_source_acl_plan(state.acl, state.mode, desired)
+
+    def _grant_batch(
+        self,
+        descriptors: list[int],
+        plan: tuple[str, ...],
+    ) -> None:
+        """Apply the ACL of the panel account to a batch of entries."""
+        try:
+            completed = _run_setfacl(
+                self.setfacl,
+                descriptors,
+                # The mask is set explicitly and is not recalculated, so the
+                # effective rights of the application stay unchanged.
+                ["-n", "-m", ",".join(plan)],
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _AgentSourceError(
+                f"The application source ACL could not be applied: {exc}"
+            ) from exc
+        if completed.returncode != 0:
+            detail = (
+                completed.stderr
+                or completed.stdout
+                or "The application source ACL could not be applied"
+            ).strip()[:200]
+            raise _AgentSourceError(detail)
+
+    def rollback(self) -> list[str]:
+        """Restore the previous state of every entry that was changed.
+
+        The previous ACL is restored byte by byte, so the mask of the file is
+        exactly the one it had before the grant. An entry that was replaced
+        while the grant ran is left alone.
+        """
+        errors: list[str] = []
+        for state in reversed(self.entries):
+            fd = _open_agent_source_relative(
+                self.root_fd, state.relative, directory=state.is_dir
+            )
+            if fd is None:
+                errors.append(f"{state.relative or '.'}: the entry is gone")
+                continue
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != (state.device, state.inode):
+                    errors.append(f"{state.relative or '.'}: the entry was replaced")
+                    continue
+                os.fchmod(fd, stat.S_IMODE(state.mode))
+                if state.acl is None:
+                    try:
+                        os.removexattr(fd, "system.posix_acl_access")
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                            errors.append(
+                                f"{state.relative or '.'}: {exc.strerror or exc}"
+                            )
+                else:
+                    os.setxattr(fd, "system.posix_acl_access", state.acl)
+            except OSError as exc:
+                errors.append(f"{state.relative or '.'}: {exc.strerror or exc}")
+            finally:
+                os.close(fd)
+        return errors
+
+
+def _grant_agent_source_access(path_str: str) -> dict[str, Any]:
+    """Grant the panel account access to one managed application source.
+
+    The operation is deliberately limited to one directory below the managed
+    application roots. Secret files and dependency trees are skipped, and
+    symbolic links are never followed. The grant is applied to pinned file
+    descriptors and is rolled back when a step fails.
+    """
+    raw = Path(path_str)
+    try:
+        resolved = raw.resolve(strict=True)
+    except OSError as exc:
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": f"Application source not found: {exc.strerror or exc}",
+        }
+    if not resolved.is_dir():
+        return {"returncode": 1, "stdout": "", "stderr": "Application source is not a directory"}
+    if raw.is_symlink():
+        return {
+            "returncode": 126,
+            "stdout": "",
+            "stderr": "Application source may not be a symbolic link",
+        }
+    permitted_prefix = ""
+    child_name = ""
+    for prefix in AGENT_SOURCE_PREFIXES:
+        root = Path(prefix.rstrip("/"))
+        try:
+            relative = resolved.relative_to(root)
+        except ValueError:
+            continue
+        # Only a direct application root may be granted. The panel resolves
+        # the exact source before it asks for the ACL.
+        if len(relative.parts) == 1:
+            permitted_prefix = prefix
+            child_name = relative.parts[0]
+            break
+    if not permitted_prefix:
+        return {
+            "returncode": 126,
+            "stdout": "",
+            "stderr": "Application source path is not permitted",
+        }
+
+    setfacl = shutil.which("setfacl")
+    if not setfacl:
+        return {
+            "returncode": 127,
+            "stdout": "",
+            "stderr": "The acl package is required for coding-agent application sources",
+        }
+
+    root_fd = _open_managed_source_directory(permitted_prefix, child_name)
+    if root_fd is None:
+        return {
+            "returncode": 126,
+            "stdout": "",
+            "stderr": "Application source path is not permitted",
+        }
+
+    grant = _AgentSourceGrant(setfacl, root_fd)
+    try:
+        count = grant.apply()
+    except _AgentSourceError as exc:
+        errors = grant.rollback()
+        detail = str(exc)
+        if errors:
+            detail += "; manual reconciliation is required: " + "; ".join(errors[:3])
+        return {"returncode": 1, "stdout": "", "stderr": detail}
+    except OSError as exc:
+        errors = grant.rollback()
+        detail = f"The application source ACL could not be applied: {exc}"
+        if errors:
+            detail += "; manual reconciliation is required: " + "; ".join(errors[:3])
+        return {"returncode": 1, "stdout": "", "stderr": detail}
+    finally:
+        os.close(root_fd)
+    return {
+        "returncode": 0,
+        "stdout": json.dumps({"path": str(resolved), "paths": count}),
+        "stderr": "",
+    }
+
+
 async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
     op = payload.get("op")
 
@@ -2416,6 +3153,12 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 "stderr": f"Write failed: {exc.strerror or exc}",
             }
         return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "grant_agent_source_access":
+        path = str(payload.get("path", ""))
+        if not path:
+            return {"returncode": 126, "stdout": "", "stderr": "Application source path is required"}
+        return _grant_agent_source_access(path)
 
     if op == "write_agent_env":
         # Update the environment file of the OpenCode agent. The API key of a

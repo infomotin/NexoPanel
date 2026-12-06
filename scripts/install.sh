@@ -104,7 +104,7 @@ echo "postfix postfix/main_mailer_type string 'Internet Site'" | debconf-set-sel
 
 log "Installing delegated OS services & runtime dependencies..."
 apt-get install -y -q \
-  ca-certificates curl git tar unzip gnupg lsb-release \
+  acl ca-certificates curl git tar unzip gnupg lsb-release \
   nginx php-fpm \
   postfix postfix-pcre dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd opendkim opendkim-tools \
   bind9 bind9-utils dnsutils \
@@ -290,6 +290,10 @@ User=root
 ExecStart=${NEXOPANEL_HOME}/venv/bin/python ${NEXOPANEL_HOME}/backend/daemon/nexopanel_daemon.py
 Restart=always
 RestartSec=3
+# The daemon scans application sources for the coding agent. The scan keeps
+# only the descriptors of the current path open, but a higher limit keeps the
+# service comfortable on hosts with many managed applications.
+LimitNOFILE=8192
 
 [Install]
 WantedBy=multi-user.target

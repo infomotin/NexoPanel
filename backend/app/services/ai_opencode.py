@@ -17,6 +17,9 @@ model changes, so the agent always talks to the model the operator selected.
 from __future__ import annotations
 
 import asyncio
+import errno
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -81,10 +84,10 @@ CLI_OUTPUT_MAX_BYTES = 512 * 1024
 # The CLI guidance keeps them in the selected source tree while still allowing
 # an explicit request for current internet information.
 LOCAL_MODEL_TASK_GUIDANCE = (
-    "Work directly in the local repository. Inspect the relevant files before "
-    "making a change. Do not use web search unless the task explicitly asks "
-    "for current internet information. If the requested change is clear, "
-    "complete it and briefly report what changed."
+    "Work directly in the local repository. Use the available file tools to "
+    "inspect the relevant files before making a change. Do not use web search "
+    "unless the task explicitly asks for current internet information. If the "
+    "requested change is clear, complete it and briefly report what changed."
 )
 
 # The maximum runtime of a CLI invocation.
@@ -96,8 +99,11 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 # The session id of the OpenCode CLI has to look like a session id of the
 # agent: it starts with "ses" and carries only characters that are safe in a
-# file name and in a command line.
+# file name and in a command line. The panel signs the id it issues, so a
+# client cannot choose an arbitrary session of the shared agent.
 SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]{1,64}$")
+_SESSION_NONCE_LENGTH = 24
+_SESSION_SIGNATURE_LENGTH = 32
 
 # The moment of the last request that needed the agent.  The service is
 # stopped again when the agent was idle for the configured time.
@@ -287,6 +293,10 @@ def build_agent_config(
         "$schema": "https://opencode.ai/config.json",
         "model": model or f"{LOCAL_PROVIDER_ID}/{model_id}",
         "default_agent": "build",
+        # A search provider is not configured by the panel. Leaving the tool
+        # available makes small local models waste a turn on a search that
+        # cannot succeed. Web fetches of an explicit URL remain available.
+        "websearch": False,
         "providers": providers,
         "permissions": [
             {"action": "read", "resource": "*.env", "effect": "deny"},
@@ -319,7 +329,12 @@ def build_agent_config(
 
 
 def write_agent_config(config: dict[str, Any]) -> bool:
-    """Write the agent configuration. Returns ``True`` when it changed."""
+    """Write the agent configuration. Returns ``True`` when it changed.
+
+    The replacement is atomic: a failed write cannot leave the agent with a
+    truncated configuration, and a provider rollback always has a complete
+    previous file to restore.
+    """
     try:
         current = AGENT_CONFIG_FILE.read_text(encoding="utf-8")
     except OSError:
@@ -327,12 +342,43 @@ def write_agent_config(config: dict[str, Any]) -> bool:
     payload = json.dumps(config, indent=2, sort_keys=False) + "\n"
     if current == payload:
         return False
+
+    temporary: Path | None = None
     try:
         AGENT_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        AGENT_CONFIG_FILE.write_text(payload, encoding="utf-8")
-        os.chmod(AGENT_CONFIG_FILE, 0o640)
+        temporary = AGENT_CONFIG_FILE.with_name(
+            f".{AGENT_CONFIG_FILE.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+        )
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(temporary, flags, 0o640)
+        try:
+            data = payload.encode("utf-8")
+            written = 0
+            while written < len(data):
+                count = os.write(fd, data[written:])
+                if count <= 0:
+                    raise OSError(errno.EIO, "The agent configuration could not be written")
+                written += count
+            os.fchmod(fd, 0o640)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, AGENT_CONFIG_FILE)
+        temporary = None
     except OSError:
         return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
     return True
 
 
@@ -359,6 +405,7 @@ def current_extra_providers() -> dict[str, Any]:
 def connected_providers() -> list[dict[str, Any]]:
     """The API-key based providers the agent currently knows about."""
     result: list[dict[str, Any]] = []
+    env_values = read_agent_env()
     for provider_id, provider in current_extra_providers().items():
         settings_block = provider.get("settings") or {}
         models = provider.get("models") or {}
@@ -374,7 +421,7 @@ def connected_providers() -> list[dict[str, Any]]:
                 "base_url": str(settings_block.get("baseURL") or ""),
                 "models": list(models.keys()),
                 "env_name": env_name,
-                "has_key": bool(env_name and read_agent_env().get(env_name)),
+                "has_key": bool(env_name and env_values.get(env_name)),
                 "package": str(provider.get("package") or ""),
             }
         )
@@ -395,6 +442,21 @@ def configured_agent_model() -> str:
     """The ``provider/model`` reference the agent uses by default."""
     config = read_agent_config()
     return str(config.get("model") or "")
+
+
+def local_agent_model() -> str:
+    """The full reference of the local llama.cpp model."""
+    model = configured_model()
+    return f"{LOCAL_PROVIDER_ID}/{model}" if model else ""
+
+
+def model_uses_provider(model: str, provider_id: str) -> bool:
+    """Does a model reference belong to one provider?"""
+    reference = (model or "").strip()
+    expected = (provider_id or "").strip()
+    if not reference or not expected:
+        return False
+    return reference.partition("/")[0] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +504,8 @@ def set_agent_provider(provider_id: str, entry: dict[str, Any]) -> bool:
         ordered[LOCAL_PROVIDER_ID] = local
     ordered.update(others)
     config["providers"] = ordered
+    if read_agent_config() == config:
+        return True
     return write_agent_config(config)
 
 
@@ -449,12 +513,26 @@ def remove_agent_provider(provider_id: str) -> bool:
     """Remove a provider from the agent configuration."""
     config = read_agent_config()
     providers = config.get("providers")
-    if not isinstance(providers, dict) or provider_id not in providers:
-        return False
-    remaining = {
-        key: value for key, value in providers.items() if key != provider_id
-    }
-    config["providers"] = remaining
+    if not isinstance(providers, dict):
+        providers = {}
+    local = providers.get(LOCAL_PROVIDER_ID)
+    changed = False
+    if provider_id in providers:
+        config["providers"] = {
+            key: value for key, value in providers.items() if key != provider_id
+        }
+        changed = True
+    # A removed gateway must not remain the default model. Fall back to the
+    # local llama.cpp provider so the agent remains usable without a cloud
+    # account. The repair also happens when the entry is already absent, for
+    # example when the configuration and the database disagree.
+    if model_uses_provider(str(config.get("model") or ""), provider_id):
+        local_models = local.get("models") if isinstance(local, dict) else None
+        if isinstance(local_models, dict) and local_models:
+            config["model"] = f"{LOCAL_PROVIDER_ID}/{next(iter(local_models))}"
+            changed = True
+    if not changed or read_agent_config() == config:
+        return True
     return write_agent_config(config)
 
 
@@ -650,11 +728,42 @@ async def run_cli(
     }
 
 
+def _session_signing_key() -> bytes:
+    """The stable secret used to sign panel-issued CLI session ids.
+
+    The master key is the canonical secret of the installation. It is
+    configured through ``NEXOPANEL_MASTER_KEY`` or through the master key
+    file, exactly like the encrypted provider keys. The password of the
+    agent service is only the last fallback.
+    """
+    try:
+        from app.core.security import secret_manager
+
+        material = secret_manager.key_material().strip()
+    except Exception:  # noqa: BLE001 - the fallback below decides the error
+        material = b""
+    if material:
+        return b"nexopanel-cli-session:" + material
+    password = agent_password()
+    if password:
+        return b"nexopanel-cli-session:" + password.encode("utf-8")
+    raise AgentError("The CLI session signing key is not available.")
+
+
+def _session_signature(nonce: str) -> str:
+    return hmac.new(
+        _session_signing_key(),
+        nonce.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()[:_SESSION_SIGNATURE_LENGTH]
+
+
 def validate_session_id(session_id: str) -> str:
-    """Check a session id of the OpenCode agent.
+    """Check a session id that the panel issued for the OpenCode agent.
 
     The id is handed to the CLI as an argument, so it is restricted to the
-    characters the agent itself uses.  An empty id means "a new session".
+    characters the agent itself uses. Its signature also proves that the
+    panel created it. An empty id means "a new session".
     """
     value = (session_id or "").strip()
     if not value:
@@ -664,12 +773,21 @@ def validate_session_id(session_id: str) -> str:
             "The session id is invalid: it has to start with 'ses_' and may "
             "only carry letters, digits, '-' and '_'."
         )
+    payload = value[4:]
+    expected_length = _SESSION_NONCE_LENGTH + _SESSION_SIGNATURE_LENGTH
+    if len(payload) != expected_length or not re.fullmatch(r"[0-9a-f]+", payload):
+        raise AgentError("The session id was not issued by the panel.")
+    nonce = payload[:_SESSION_NONCE_LENGTH]
+    signature = payload[_SESSION_NONCE_LENGTH:]
+    if not hmac.compare_digest(signature, _session_signature(nonce)):
+        raise AgentError("The session id was not issued by the panel.")
     return value
 
 
 def new_session_id() -> str:
-    """A fresh session id for a conversation with the agent."""
-    return f"ses_{secrets.token_hex(8)}"
+    """A fresh, signed session id for a conversation with the agent."""
+    nonce = secrets.token_hex(_SESSION_NONCE_LENGTH // 2)
+    return f"ses_{nonce}{_session_signature(nonce)}"
 
 
 # ---------------------------------------------------------------------------
@@ -929,6 +1047,17 @@ async def status() -> dict[str, Any]:
         result["detail"] = "The OpenCode agent is not installed on this host."
         return result
 
+    # The managed configuration is available even while the on-demand service
+    # is stopped. Report the local model and the connected gateways in that
+    # state as well, otherwise the panel looks as if no model were ready.
+    config = read_agent_config()
+    local_provider = (config.get("providers") or {}).get(LOCAL_PROVIDER_ID) or {}
+    local_models = local_provider.get("models") or {}
+    if local_models:
+        result["model"] = str(next(iter(local_models)))
+    result["agent_model"] = str(config.get("model") or "")
+    result["providers"] = connected_providers()
+
     try:
         info = _unwrap(await _get("/api/info", timeout=6.0))
         if isinstance(info, dict):
@@ -999,14 +1128,6 @@ async def status() -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - the catalog is optional
         pass
 
-    config = read_agent_config()
-    provider = (config.get("providers") or {}).get(LOCAL_PROVIDER_ID) or {}
-    models_conf = provider.get("models") or {}
-    if models_conf:
-        first = next(iter(models_conf))
-        result["model"] = first
-    result["agent_model"] = str(config.get("model") or "")
-    result["providers"] = connected_providers()
     result["detail"] = "The OpenCode agent is running."
     return result
 
