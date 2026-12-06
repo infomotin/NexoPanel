@@ -81,6 +81,26 @@ is_hosting_site() {
   grep -q '^# Managed by NexoPanel - application ' "$1" 2>/dev/null
 }
 
+# The account of an application.  A slug that is too long for an account name
+# is shortened with a digest, exactly like the panel does it.
+account_of_slug() {
+  local slug="$1"
+  local candidate="panel-$slug"
+  if [ "${#candidate}" -le 31 ]; then
+    printf '%s' "$candidate"
+    return
+  fi
+  local digest
+  digest="$(printf '%s' "$slug" | sha256sum | cut -c1-5)"
+  printf '%s-%s' "panel-${slug:0:19}" "$digest"
+}
+
+# Is the web server a member of the group of an application?
+group_has_member() {
+  local group="$1" member="$2"
+  getent group "$group" 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -qx "$member"
+}
+
 # ---------------------------------------------------------------------------
 # 1. The configuration of nginx
 # ---------------------------------------------------------------------------
@@ -188,13 +208,13 @@ if [ -d "$SITES_AVAILABLE" ]; then
         else
           fail "$instance has a running socket" "$python_socket does not exist"
         fi
-        account="panel-$instance"
+        account="$(account_of_slug "$instance")"
         if getent group "$account" >/dev/null 2>&1; then
           pass "$instance owns a dedicated group"
         else
           fail "$instance owns a dedicated group" "the group $account does not exist"
         fi
-        if getent group "$account" | grep -q "${WEB_USER}[, ]"; then
+        if group_has_member "$account" "$WEB_USER"; then
           pass "$WEB_USER may reach the socket of $instance"
         else
           fail "$WEB_USER may reach the socket of $instance" "$WEB_USER is not a member of $account"
