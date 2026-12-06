@@ -36,7 +36,6 @@ from app.core.audit import record_audit_event
 from app.core.config import settings
 from app.core.rbac import require_permission
 from app.core.security import secret_manager
-from app.core.validators import validate_domain
 from app.db.models import (
     Deployment,
     DeploymentCredential,
@@ -50,6 +49,15 @@ from app.db.models import (
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.drivers.webserver import NginxProvider
+from app.services.deployment_binding import (
+    BINDING_DOMAIN,
+    DeploymentBinding,
+    DeploymentBindingError,
+    address_is_local,
+    binding_of,
+    parse_binding,
+    port_is_available,
+)
 from app.services.deployment_orchestrator import (
     _write_secret_files,
     run_deployment,
@@ -89,11 +97,20 @@ class GitDeploymentCreate(BaseModel):
     repository_url: str = Field(min_length=8, max_length=2048)
     branch: str | None = Field(default=None, max_length=255)
     credential_id: int | None = None
+    # The kind of the route: a domain name on the standard web ports or a
+    # server address with its own port.
+    binding_type: Literal["domain", "ip_port"] | None = None
+    # The public port of an address based route.
+    bind_port: int | None = Field(default=None, ge=1, le=65535)
 
     @field_validator("domain")
     @classmethod
     def check_domain(cls, value: str) -> str:
-        return validate_domain(value)
+        # The route is validated in full by ``parse_binding``; the field
+        # validator only rejects an empty value.
+        if not (value or "").strip():
+            raise ValueError("A domain name or a server address is required")
+        return value.strip()
 
     @field_validator("name")
     @classmethod
@@ -153,6 +170,69 @@ class CredentialUpdate(BaseModel):
         if not cleaned or "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
             raise ValueError("Invalid credential metadata")
         return cleaned
+
+
+def _resolve_binding(
+    host: str,
+    port: int | None = None,
+    kind: str = "",
+) -> DeploymentBinding:
+    """Normalise the route of a deployment.
+
+    The route is either a domain name on the standard web ports or a server
+    address together with the port the application is served on.
+    """
+    try:
+        return parse_binding(host, port, kind=kind)
+    except DeploymentBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _assert_route_is_free(
+    db: AsyncSession,
+    binding: DeploymentBinding,
+) -> None:
+    """Refuse a route that another deployment already owns."""
+    existing = (
+        await db.execute(
+            select(Deployment).where(
+                Deployment.domain == binding.host,
+                Deployment.bind_port == binding.port,
+            )
+        )
+    ).scalars().first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A deployment already publishes {binding.route}; edit or retry "
+                "that deployment instead"
+            ),
+        )
+    if binding.has_dedicated_port:
+        # The web server binds one socket per address and port, so the
+        # address has to belong to the node and the port has to be free.
+        if binding.is_ip:
+            if not address_is_local(binding.host):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"The address {binding.host} is not assigned to this node; "
+                        "the web server cannot bind it"
+                    ),
+                )
+            probe_address = binding.host
+        else:
+            # A name based route answers on every address of the host.
+            probe_address = ""
+        if not port_is_available(probe_address, binding.port):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The port {binding.port} is already in use on "
+                    f"{binding.host}; choose another port"
+                ),
+            )
 
 
 def _workspace_root() -> Path:
@@ -289,13 +369,22 @@ async def _effective_plan_hash(
             if str(name)
         }
     )
+    identity: dict[str, Any] = {
+        "id": deployment.id,
+        "domain": deployment.domain,
+        "source_revision": deployment.source_revision,
+    }
+    # The route of an address based deployment carries its port, so the
+    # approval has to cover it.  Name based deployments keep the digest of
+    # the releases that were approved before the route became configurable.
+    if getattr(deployment, "binding_type", BINDING_DOMAIN) != BINDING_DOMAIN or (
+        getattr(deployment, "bind_port", 0) or 0
+    ):
+        identity["binding_type"] = getattr(deployment, "binding_type", BINDING_DOMAIN)
+        identity["bind_port"] = int(getattr(deployment, "bind_port", 0) or 0)
     return canonical_plan_hash(
         {
-            "deployment": {
-                "id": deployment.id,
-                "domain": deployment.domain,
-                "source_revision": deployment.source_revision,
-            },
+            "deployment": identity,
             "source_digest": deployment.source_digest,
             "plan": plan,
             "secret_names": secret_names,
@@ -334,11 +423,16 @@ async def _serialize_deployment(
     detected = deployment.detected_plan or {}
     detected_raw = detected.get("plan") if isinstance(detected, dict) else {}
     detection = detected.get("detection") if isinstance(detected, dict) else {}
+    binding = binding_of(deployment)
     return {
         "id": deployment.id,
         "node_id": deployment.node_id,
         "name": deployment.name,
         "domain": deployment.domain,
+        "binding_type": binding.kind,
+        "bind_port": binding.port,
+        "route": binding.route,
+        "url": binding.url,
         "source_type": deployment.source_type,
         "source_reference": deployment.source_reference,
         "source_branch": deployment.source_branch,
@@ -772,24 +866,16 @@ async def create_archive_deployment(
     file: UploadFile = File(...),
     name: str = Form(...),
     domain: str = Form(...),
+    binding_type: str | None = Form(default=None),
+    bind_port: int | None = Form(default=None),
     actor: User = Depends(require_permission("deployments:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     clean_name = name.strip()
     if not clean_name:
         raise HTTPException(status_code=400, detail="Deployment name may not be empty")
-    try:
-        clean_domain = validate_domain(domain)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    existing = (
-        await db.execute(select(Deployment).where(Deployment.domain == clean_domain))
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="A deployment already exists for this domain; edit or retry that deployment instead",
-        )
+    binding = _resolve_binding(domain, bind_port, kind=(binding_type or ""))
+    await _assert_route_is_free(db, binding)
 
     operation = _workspace_root() / f"ingest-{uuid.uuid4().hex}"
     operation.mkdir(mode=0o700, parents=True)
@@ -821,7 +907,9 @@ async def create_archive_deployment(
         deployment = Deployment(
             node_id=settings.LOCAL_NODE_ID,
             name=clean_name,
-            domain=clean_domain,
+            domain=binding.host,
+            binding_type=binding.kind,
+            bind_port=binding.port,
             source_type="archive",
             source_reference="archive upload",
             source_path=str(source_root),
@@ -846,6 +934,8 @@ async def create_archive_deployment(
             target_resource=f"deployment:{deployment.id}",
             after_state={
                 "domain": deployment.domain,
+                "binding_type": deployment.binding_type,
+                "bind_port": deployment.bind_port,
                 "runtime": deployment.runtime,
                 "runtime_version": deployment.runtime_version,
                 "plan_hash": deployment.plan_hash,
@@ -855,10 +945,10 @@ async def create_archive_deployment(
     except IntegrityError as exc:
         await db.rollback()
         shutil.rmtree(operation, ignore_errors=True)
-        if "domain" in str(exc).lower():
+        if "domain" in str(exc).lower() or "route" in str(exc).lower():
             raise HTTPException(
                 status_code=409,
-                detail="A deployment already exists for this domain",
+                detail="A deployment already exists for this route",
             ) from exc
         raise
     except Exception:
@@ -875,18 +965,10 @@ async def create_git_deployment(
     actor: User = Depends(require_permission("deployments:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    try:
-        clean_domain = validate_domain(body.domain)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    existing = (
-        await db.execute(select(Deployment).where(Deployment.domain == clean_domain))
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="A deployment already exists for this domain; edit or retry that deployment instead",
-        )
+    binding = _resolve_binding(
+        body.domain, body.bind_port, kind=(body.binding_type or "")
+    )
+    await _assert_route_is_free(db, binding)
 
     try:
         repository_url = validate_git_repository_url(body.repository_url)
@@ -930,7 +1012,9 @@ async def create_git_deployment(
         deployment = Deployment(
             node_id=settings.LOCAL_NODE_ID,
             name=body.name.strip(),
-            domain=clean_domain,
+            domain=binding.host,
+            binding_type=binding.kind,
+            bind_port=binding.port,
             source_type="git",
             source_reference=str(result.get("repository_url", repository_url)),
             source_branch=str(result.get("branch") or branch or ""),
@@ -956,6 +1040,8 @@ async def create_git_deployment(
             target_resource=f"deployment:{deployment.id}",
             after_state={
                 "domain": deployment.domain,
+                "binding_type": deployment.binding_type,
+                "bind_port": deployment.bind_port,
                 "repository": deployment.source_reference,
                 "branch": deployment.source_branch,
                 "runtime": deployment.runtime,
@@ -966,10 +1052,10 @@ async def create_git_deployment(
     except IntegrityError as exc:
         await db.rollback()
         shutil.rmtree(operation, ignore_errors=True)
-        if "domain" in str(exc).lower():
+        if "domain" in str(exc).lower() or "route" in str(exc).lower():
             raise HTTPException(
                 status_code=409,
-                detail="A deployment already exists for this domain",
+                detail="A deployment already exists for this route",
             ) from exc
         raise
     except Exception:
@@ -1000,6 +1086,18 @@ async def update_deployment_plan(
     deployment = await _get_deployment(db, deployment_id)
     if deployment.status == "deploying":
         raise HTTPException(status_code=409, detail="A running deployment cannot be edited")
+    binding = binding_of(deployment)
+    if body.plan.enable_tls and not binding.supports_tls:
+        # A certificate is issued for a name that is reachable on the standard
+        # HTTP port.  The route of this deployment is published under an
+        # address or on a port of its own, so it cannot receive one.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"The route {binding.route} cannot receive a certificate. "
+                "Disable TLS for this deployment."
+            ),
+        )
     current_hash = await _effective_plan_hash(db, deployment, deployment.plan or {})
     if body.expected_plan_hash != current_hash:
         raise HTTPException(status_code=409, detail="The plan changed; reload it before saving")
@@ -1517,8 +1615,9 @@ async def delete_deployment(
     if deployment.domain and deployment.vhost_managed:
         provider = NginxProvider(get_distro_driver())
         executor = get_node_executor(deployment.node_id)
-        enabled = provider.vhost_enabled_path(deployment.domain)
-        config = provider.vhost_config_path(deployment.domain)
+        binding = binding_of(deployment)
+        enabled = provider.vhost_enabled_path(binding.vhost_key)
+        config = provider.vhost_config_path(binding.vhost_key)
         try:
             original_config = deployment.original_vhost
             original_enabled = deployment.original_vhost_enabled
@@ -1570,14 +1669,16 @@ async def delete_deployment(
         )
 
     if deployment.vhost_managed or deployment.status == "succeeded":
-        site = (
-            await db.execute(select(Website).where(Website.domain == deployment.domain))
-        ).scalar_one_or_none()
-        if site:
-            await db.delete(site)
+        binding = binding_of(deployment)
+        if binding.supports_tls:
+            site = (
+                await db.execute(select(Website).where(Website.domain == binding.host))
+            ).scalar_one_or_none()
+            if site:
+                await db.delete(site)
         installed = (
             await db.execute(
-                select(InstalledApp).where(InstalledApp.domain == deployment.domain)
+                select(InstalledApp).where(InstalledApp.domain == binding.route)
             )
         ).scalar_one_or_none()
         if installed:
@@ -1590,7 +1691,12 @@ async def delete_deployment(
         permission="deployments:delete",
         action="delete_deployment",
         target_resource=f"deployment:{deployment.id}",
-        before_state={"domain": deployment.domain, "status": deployment.status},
+        before_state={
+            "domain": deployment.domain,
+            "binding_type": binding_of(deployment).kind,
+            "bind_port": binding_of(deployment).port,
+            "status": deployment.status,
+        },
     )
     source_path = Path(deployment.source_path) if deployment.source_path else None
     source_parent = source_path.parent if source_path is not None else None

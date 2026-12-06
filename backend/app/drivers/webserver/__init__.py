@@ -25,6 +25,15 @@ class VhostConfig:
     ssl_cert_path: str | None = None
     ssl_key_path: str | None = None
     force_https: bool = False
+    # The name of the configuration file.  It differs from the domain when
+    # the route is published under an address and a port, because two
+    # deployments may share an address.
+    vhost_name: str = ""
+    # The ``listen`` directives of the route.  An empty list keeps the
+    # standard web ports.
+    listen_directives: list[str] | None = None
+    # The ``listen`` directives of the secure route.
+    ssl_listen_directives: list[str] | None = None
 
 
 class WebServerProvider(ABC):
@@ -60,6 +69,16 @@ class NginxProvider(WebServerProvider):
 
     def render_vhost(self, config: VhostConfig) -> str:
         template = self._jinja.get_template("nginx_vhost.conf.j2")
+        listen_directives = list(
+            config.listen_directives
+            if config.listen_directives is not None
+            else ["80", "[::]:80"]
+        )
+        ssl_listen_directives = list(
+            config.ssl_listen_directives
+            if config.ssl_listen_directives is not None
+            else ["443 ssl http2", "[::]:443 ssl http2"]
+        )
         return template.render(
             domain=config.domain,
             server_names=" ".join([config.domain, *config.aliases]),
@@ -72,6 +91,9 @@ class NginxProvider(WebServerProvider):
             ssl_cert_path=config.ssl_cert_path,
             ssl_key_path=config.ssl_key_path,
             force_https=config.force_https,
+            vhost_name=config.vhost_name or config.domain,
+            listen_directives=listen_directives,
+            ssl_listen_directives=ssl_listen_directives,
         )
 
     def vhost_config_path(self, domain: str) -> str:

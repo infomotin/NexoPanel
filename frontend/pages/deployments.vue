@@ -90,7 +90,7 @@
             <thead>
               <tr>
                 <th>Application</th>
-                <th>Domain</th>
+                <th>Published under</th>
                 <th>Source</th>
                 <th>Runtime</th>
                 <th>Status</th>
@@ -120,7 +120,12 @@
                     <div class="font-semibold text-slate-800">{{ deployment.name || `Deployment ${deployment.id}` }}</div>
                     <div class="text-[10px] text-slate-400 font-mono mt-0.5">#{{ deployment.id }}</div>
                   </td>
-                  <td class="font-medium text-slate-700">{{ deployment.domain || '—' }}</td>
+                  <td class="font-medium text-slate-700">
+                    <div class="font-mono text-[11px]">{{ deploymentRoute(deployment) || '—' }}</div>
+                    <div v-if="deploymentBindingType(deployment) === 'ip_port'" class="text-[10px] text-slate-400 mt-0.5">
+                      server address and port
+                    </div>
+                  </td>
                   <td>
                     <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-slate-50 text-slate-600 border-slate-200 font-medium">
                       <GitBranch v-if="sourceType(deployment) === 'git'" class="w-3 h-3" />
@@ -225,8 +230,33 @@
                 <input v-model.trim="archiveForm.name" class="np-input" placeholder="My application" />
               </div>
               <div>
-                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Domain</label>
-                <input v-model.trim="archiveForm.domain" class="np-input" placeholder="app.example.com" />
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Published under</label>
+                <select v-model="archiveForm.binding_type" class="np-input">
+                  <option value="domain">Domain name</option>
+                  <option value="ip_port">Server address and port</option>
+                </select>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">
+                  {{ archiveForm.binding_type === 'ip_port' ? 'Server address' : 'Domain' }}
+                </label>
+                <input
+                  v-model.trim="archiveForm.domain"
+                  class="np-input font-mono"
+                  :placeholder="archiveForm.binding_type === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
+                />
+                <p class="text-[10px] text-slate-500 mt-1">
+                  {{ archiveForm.binding_type === 'ip_port'
+                    ? 'The application is served on this address of the node, on the port below.'
+                    : 'The application is served on the standard HTTP ports under this name.' }}
+                </p>
+              </div>
+              <div v-if="archiveForm.binding_type === 'ip_port'">
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Port</label>
+                <input v-model.number="archiveForm.bind_port" type="number" min="1024" max="65535" class="np-input font-mono" placeholder="8080" />
+                <p class="text-[10px] text-slate-500 mt-1">Every application may run on a port of its own.</p>
               </div>
             </div>
             <div>
@@ -248,8 +278,33 @@
                 <input v-model.trim="gitForm.name" class="np-input" placeholder="My application" />
               </div>
               <div>
-                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Domain</label>
-                <input v-model.trim="gitForm.domain" class="np-input" placeholder="app.example.com" />
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Published under</label>
+                <select v-model="gitForm.binding_type" class="np-input">
+                  <option value="domain">Domain name</option>
+                  <option value="ip_port">Server address and port</option>
+                </select>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">
+                  {{ gitForm.binding_type === 'ip_port' ? 'Server address' : 'Domain' }}
+                </label>
+                <input
+                  v-model.trim="gitForm.domain"
+                  class="np-input font-mono"
+                  :placeholder="gitForm.binding_type === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
+                />
+                <p class="text-[10px] text-slate-500 mt-1">
+                  {{ gitForm.binding_type === 'ip_port'
+                    ? 'The application is served on this address of the node, on the port below.'
+                    : 'The application is served on the standard HTTP ports under this name.' }}
+                </p>
+              </div>
+              <div v-if="gitForm.binding_type === 'ip_port'">
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Port</label>
+                <input v-model.number="gitForm.bind_port" type="number" min="1024" max="65535" class="np-input font-mono" placeholder="8080" />
+                <p class="text-[10px] text-slate-500 mt-1">Every application may run on a port of its own.</p>
               </div>
             </div>
             <div>
@@ -416,7 +471,7 @@
               </span>
             </div>
             <p class="text-[10px] text-slate-500 mt-0.5 truncate">
-              {{ reviewDetail?.name || 'Detected application' }} · {{ reviewDetail?.domain || 'No domain' }}
+              {{ reviewDetail?.name || 'Detected application' }} · {{ deploymentRoute(reviewDetail) || 'No route' }}
               <template v-if="planHash"> · Plan <code class="font-mono">{{ shortHash(planHash) }}</code></template>
             </p>
           </div>
@@ -631,6 +686,66 @@
             </div>
           </section>
 
+          <section v-if="isLaravelRust" class="rounded-lg border border-violet-200 bg-violet-50/40 p-3 space-y-3">
+            <div>
+              <h3 class="text-xs font-bold text-slate-800">Laravel application</h3>
+              <p class="text-[10px] text-slate-500 mt-0.5">
+                The options of the framework. They are part of the approved plan and run before the release serves traffic.
+              </p>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label class="flex items-start gap-2 rounded border border-slate-200 bg-white p-2.5 cursor-pointer">
+                <input v-model="reviewPlan.laravel.run_migrations" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !reviewPlan.database.enabled" />
+                <span>
+                  <span class="block font-semibold text-slate-700">Run migrations</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">Apply the database migrations of the release.</span>
+                </span>
+              </label>
+              <label class="flex items-start gap-2 rounded border border-slate-200 bg-white p-2.5 cursor-pointer">
+                <input v-model="reviewPlan.laravel.optimize" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" />
+                <span>
+                  <span class="block font-semibold text-slate-700">Build the caches</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">Cache the configuration, the routes and the views.</span>
+                </span>
+              </label>
+              <label class="flex items-start gap-2 rounded border border-slate-200 bg-white p-2.5 cursor-pointer">
+                <input v-model="reviewPlan.laravel.storage_link" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" />
+                <span>
+                  <span class="block font-semibold text-slate-700">Storage link</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">Publish the public storage directory.</span>
+                </span>
+              </label>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Log level</label>
+                <select v-model="reviewPlan.laravel.log_level" class="np-input" :disabled="!canEditPlan">
+                  <option value="debug">debug</option>
+                  <option value="info">info</option>
+                  <option value="notice">notice</option>
+                  <option value="warning">warning</option>
+                  <option value="error">error</option>
+                  <option value="critical">critical</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Cache store</label>
+                <input v-model.trim="reviewPlan.laravel.cache_store" class="np-input font-mono" placeholder="file" :disabled="!canEditPlan" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Session driver</label>
+                <input v-model.trim="reviewPlan.laravel.session_driver" class="np-input font-mono" placeholder="file" :disabled="!canEditPlan" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Queue connection</label>
+                <input v-model.trim="reviewPlan.laravel.queue_connection" class="np-input font-mono" placeholder="sync" :disabled="!canEditPlan" />
+              </div>
+            </div>
+            <p v-if="!reviewPlan.database.enabled" class="text-[10px] text-amber-700">
+              The migrations only run when the release has a database. Enable the database of the plan to migrate the schema.
+            </p>
+          </section>
+
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <section class="rounded-lg border border-slate-200 p-3 space-y-3">
               <div class="flex items-center justify-between">
@@ -695,25 +810,29 @@
               <h3 class="text-xs font-bold text-slate-800">Network & security</h3>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5 cursor-pointer">
-                <input v-model="reviewPlan.enable_tls" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" @change="onTlsChanged" />
+              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5" :class="routeSupportsTls ? 'cursor-pointer' : 'opacity-60'">
+                <input v-model="reviewPlan.enable_tls" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !routeSupportsTls" @change="onTlsChanged" />
                 <span>
                   <span class="block font-semibold text-slate-700">Enable TLS</span>
-                  <span class="block text-[10px] text-slate-500 mt-0.5">Issue a TLS certificate.</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">
+                    {{ routeSupportsTls ? 'Issue a TLS certificate.' : 'The route of this deployment cannot receive a certificate.' }}
+                  </span>
                 </span>
               </label>
-              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5 cursor-pointer">
-                <input v-model="reviewPlan.force_https" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !reviewPlan.enable_tls" />
+              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5" :class="routeSupportsTls && reviewPlan.enable_tls ? 'cursor-pointer' : 'opacity-60'">
+                <input v-model="reviewPlan.force_https" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !reviewPlan.enable_tls || !routeSupportsTls" />
                 <span>
                   <span class="block font-semibold text-slate-700">Force HTTPS</span>
                   <span class="block text-[10px] text-slate-500 mt-0.5">Redirect HTTP traffic.</span>
                 </span>
               </label>
-              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5 cursor-pointer">
-                <input v-model="reviewPlan.create_dns_record" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" />
+              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5" :class="routeSupportsTls ? 'cursor-pointer' : 'opacity-60'">
+                <input v-model="reviewPlan.create_dns_record" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !routeSupportsTls" />
                 <span>
                   <span class="block font-semibold text-slate-700">Create DNS record</span>
-                  <span class="block text-[10px] text-slate-500 mt-0.5">Point the domain to this node.</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">
+                    {{ routeSupportsTls ? 'Point the domain to this node.' : 'The route is published under a server address, so it has no DNS record.' }}
+                  </span>
                 </span>
               </label>
             </div>
@@ -980,6 +1099,15 @@ interface DeploymentPlan {
     port: number
     username: string
   }
+  laravel: {
+    run_migrations: boolean
+    optimize: boolean
+    storage_link: boolean
+    log_level: string
+    cache_store: string
+    session_driver: string
+    queue_connection: string
+  }
   enable_tls: boolean
   force_https: boolean
   create_dns_record: boolean
@@ -1001,6 +1129,10 @@ interface DeploymentDetail {
   id: DeploymentId
   name?: string
   domain?: string
+  binding_type?: string
+  bind_port?: number
+  route?: string
+  url?: string
   source_type?: string
   source?: unknown
   status?: string
@@ -1022,6 +1154,10 @@ interface DeploymentSummary {
   id: DeploymentId
   name?: string
   domain?: string
+  binding_type?: string
+  bind_port?: number
+  route?: string
+  url?: string
   source_type?: string
   source?: unknown
   status?: string
@@ -1112,16 +1248,25 @@ const newDeploymentTab = ref<'archive' | 'git'>('archive')
 const newDeploymentError = ref('')
 const isCreating = ref(false)
 const archiveFile = ref<File | null>(null)
-const archiveForm = reactive({ name: '', domain: '' })
+const archiveForm = reactive({
+  name: '',
+  domain: '',
+  binding_type: 'domain' as 'domain' | 'ip_port',
+  bind_port: 8080,
+})
 const gitForm = reactive<{
   name: string
   domain: string
+  binding_type: 'domain' | 'ip_port'
+  bind_port: number
   repository_url: string
   branch: string
   credential_id: DeploymentId | null
 }>({
   name: '',
   domain: '',
+  binding_type: 'domain',
+  bind_port: 8080,
   repository_url: '',
   branch: '',
   credential_id: null,
@@ -1178,6 +1323,7 @@ const filteredDeployments = computed(() => {
     return [
       deployment.name,
       deployment.domain,
+      deploymentRoute(deployment),
       deployment.status,
       sourceType(deployment),
       deploymentRuntime(deployment),
@@ -1212,6 +1358,14 @@ const availableRuntimeOptions = computed<Runtime[]>(() => {
 })
 const isRustRuntime = computed(() => reviewPlan.runtime === 'rust' || reviewPlan.runtime === 'laravel-rust')
 const isLaravelRust = computed(() => reviewPlan.runtime === 'laravel-rust')
+// A certificate is issued for a name that is reachable on the standard HTTP
+// port.  A route under a server address or on a port of its own cannot
+// receive one.
+const routeSupportsTls = computed(() => {
+  const bindingType = deploymentBindingType(reviewDetail.value)
+  const port = Number((reviewDetail.value as Record<string, unknown> | null)?.bind_port || 0)
+  return bindingType === 'domain' && !port
+})
 const planHash = computed(() => planHashFor(reviewDetail.value))
 const approvedPlanHash = computed(() => approvedPlanHashFor(reviewDetail.value))
 const planDirty = computed(() => savedPlanSnapshot.value !== JSON.stringify(buildPlanPayload()))
@@ -1288,6 +1442,15 @@ function defaultPlan(): DeploymentPlan {
       port: 25,
       username: '',
     },
+    laravel: {
+      run_migrations: false,
+      optimize: true,
+      storage_link: true,
+      log_level: 'info',
+      cache_store: 'file',
+      session_driver: 'file',
+      queue_connection: 'sync',
+    },
     enable_tls: true,
     force_https: true,
     create_dns_record: true,
@@ -1346,6 +1509,7 @@ function normalizePlan(input: unknown): DeploymentPlan {
   const source = input && typeof input === 'object' ? input as Record<string, any> : {}
   const database = source.database && typeof source.database === 'object' ? source.database : {}
   const mail = source.mail && typeof source.mail === 'object' ? source.mail : {}
+  const laravel = source.laravel && typeof source.laravel === 'object' ? source.laravel : {}
   const runtime = normalizeRuntime(source.runtime)
   const databaseEngine: DatabaseEngine = database.engine === 'postgresql' ? 'postgresql' : 'mariadb'
   const mailMode: MailMode = mail.mode === 'smtp' ? 'smtp' : 'local'
@@ -1392,6 +1556,23 @@ function normalizePlan(input: unknown): DeploymentPlan {
       host: mail.host == null ? '' : String(mail.host),
       port: Number.isInteger(mailPort) && mailPort > 0 && mailPort <= 65535 ? mailPort : 25,
       username: mail.username == null ? '' : String(mail.username),
+    },
+    laravel: {
+      run_migrations: Boolean(laravel.run_migrations),
+      optimize: laravel.optimize === undefined ? true : Boolean(laravel.optimize),
+      storage_link: laravel.storage_link === undefined ? true : Boolean(laravel.storage_link),
+      log_level: laravel.log_level == null || String(laravel.log_level).trim() === ''
+        ? 'info'
+        : String(laravel.log_level),
+      cache_store: laravel.cache_store == null || String(laravel.cache_store).trim() === ''
+        ? 'file'
+        : String(laravel.cache_store),
+      session_driver: laravel.session_driver == null || String(laravel.session_driver).trim() === ''
+        ? 'file'
+        : String(laravel.session_driver),
+      queue_connection: laravel.queue_connection == null || String(laravel.queue_connection).trim() === ''
+        ? 'sync'
+        : String(laravel.queue_connection),
     },
     enable_tls: source.enable_tls === undefined ? true : Boolean(source.enable_tls),
     force_https: source.force_https === undefined ? true : Boolean(source.force_https),
@@ -1650,6 +1831,7 @@ function buildPlanPayload(): DeploymentPlan {
     health_check_path: reviewPlan.health_check_path,
     database: { ...reviewPlan.database },
     mail: { ...reviewPlan.mail },
+    laravel: { ...reviewPlan.laravel },
     enable_tls: reviewPlan.enable_tls,
     force_https: reviewPlan.force_https,
     create_dns_record: reviewPlan.create_dns_record,
@@ -1689,6 +1871,11 @@ function onRuntimeChanged() {
     reviewPlan.database = sameDetectedRuntime
       ? { ...detected.database }
       : { enabled: false, engine: 'mariadb' }
+    // The Laravel options of the plan carry the decisions of the framework.
+    // They are taken from the detected source when it is the same runtime.
+    reviewPlan.laravel = runtime === 'laravel-rust'
+      ? { ...(sameDetectedRuntime ? detected.laravel : defaultPlan().laravel) }
+      : { ...defaultPlan().laravel }
     clearIncompatibleMaskedEnvironment(runtime, reviewPlan.database.enabled)
     reviewPlan.secret_names = canonicalSecretNames(
       runtime,
@@ -2013,6 +2200,13 @@ function applyReviewDetail(raw: any) {
     environmentRows.value = []
   }
 
+  // A route that is published under a server address or on a port of its own
+  // cannot receive a certificate, so the plan never asks for one.
+  if (!routeSupportsTls.value) {
+    reviewPlan.enable_tls = false
+    reviewPlan.force_https = false
+  }
+
   savedPlanSnapshot.value = JSON.stringify(buildPlanPayload())
 }
 
@@ -2062,8 +2256,12 @@ function resetNewDeploymentForm() {
   archiveFile.value = null
   archiveForm.name = ''
   archiveForm.domain = ''
+  archiveForm.binding_type = 'domain'
+  archiveForm.bind_port = 8080
   gitForm.name = ''
   gitForm.domain = ''
+  gitForm.binding_type = 'domain'
+  gitForm.bind_port = 8080
   gitForm.repository_url = ''
   gitForm.branch = ''
   gitForm.credential_id = null
@@ -2101,10 +2299,59 @@ function onArchiveSelected(event: Event) {
   archiveFile.value = input.files?.[0] || null
 }
 
+const IP_ADDRESS_RE = /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+$/
+
+function routeInputError(
+  bindingType: 'domain' | 'ip_port',
+  host: string,
+  port: number,
+): string {
+  // Validate the route of a new deployment in the browser.
+  const value = String(host || '').trim()
+  if (!value) {
+    return bindingType === 'ip_port'
+      ? 'The server address is required.'
+      : 'Application name and domain are required.'
+  }
+  if (bindingType === 'ip_port') {
+    if (!IP_ADDRESS_RE.test(value)) {
+      return 'Enter a valid IPv4 or IPv6 address of the node.'
+    }
+    if (!Number.isInteger(Number(port)) || Number(port) < 1024 || Number(port) > 65535) {
+      return 'The port must be an integer between 1024 and 65535.'
+    }
+    return ''
+  }
+  if (value.includes(':')) {
+    return 'A domain name cannot carry a port. Use the server address route.'
+  }
+  return ''
+}
+
+function deploymentRoute(deployment: DeploymentDetail | DeploymentSummary | null): string {
+  if (!deployment) return ''
+  const route = String((deployment as Record<string, unknown>).route || '').trim()
+  if (route) return route
+  const domain = String(deployment.domain || '').trim()
+  const port = Number((deployment as Record<string, unknown>).bind_port || 0)
+  if (!port) return domain
+  // An IPv6 literal is written in brackets, so the port can be told apart
+  // from the last group of the address.
+  if (domain.includes(':')) return `[${domain}]:${port}`
+  return `${domain}:${port}`
+}
+
+function deploymentBindingType(deployment: DeploymentDetail | DeploymentSummary | null): string {
+  if (!deployment) return 'domain'
+  const value = String((deployment as Record<string, unknown>).binding_type || '').trim()
+  return value || 'domain'
+}
+
 async function createArchiveDeployment() {
   newDeploymentError.value = ''
-  if (!archiveForm.name.trim() || !archiveForm.domain.trim()) {
-    newDeploymentError.value = 'Application name and domain are required.'
+  const routeError = routeInputError(archiveForm.binding_type, archiveForm.domain, archiveForm.bind_port)
+  if (!archiveForm.name.trim() || routeError) {
+    newDeploymentError.value = routeError || 'Application name and domain are required.'
     return
   }
   if (!archiveFile.value) {
@@ -2118,6 +2365,10 @@ async function createArchiveDeployment() {
     body.append('file', archiveFile.value, archiveFile.value.name)
     body.append('name', archiveForm.name.trim())
     body.append('domain', archiveForm.domain.trim())
+    body.append('binding_type', archiveForm.binding_type)
+    if (archiveForm.binding_type === 'ip_port') {
+      body.append('bind_port', String(archiveForm.bind_port))
+    }
     const response = await apiFetch('/deployments/archive', { method: 'POST', body })
     await handleDeploymentCreated(response)
   } catch (error) {
@@ -2129,8 +2380,10 @@ async function createArchiveDeployment() {
 
 async function createGitDeployment() {
   newDeploymentError.value = ''
-  if (!gitForm.name.trim() || !gitForm.domain.trim() || !gitForm.repository_url.trim()) {
-    newDeploymentError.value = 'Application name, domain, and repository URL are required.'
+  const routeError = routeInputError(gitForm.binding_type, gitForm.domain, gitForm.bind_port)
+  if (!gitForm.name.trim() || routeError || !gitForm.repository_url.trim()) {
+    newDeploymentError.value = routeError
+      || 'Application name, domain, and repository URL are required.'
     return
   }
 
@@ -2139,8 +2392,10 @@ async function createGitDeployment() {
     const body: Record<string, unknown> = {
       name: gitForm.name.trim(),
       domain: gitForm.domain.trim(),
+      binding_type: gitForm.binding_type,
       repository_url: gitForm.repository_url.trim(),
     }
+    if (gitForm.binding_type === 'ip_port') body.bind_port = Number(gitForm.bind_port)
     if (gitForm.branch.trim()) body.branch = gitForm.branch.trim()
     if (gitForm.credential_id !== null) body.credential_id = gitForm.credential_id
 

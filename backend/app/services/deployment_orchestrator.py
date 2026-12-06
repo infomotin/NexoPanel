@@ -54,6 +54,7 @@ from app.services.databases import (
     provision_database,
     record_database_password,
 )
+from app.services.deployment_binding import DeploymentBinding, binding_of
 from app.services.deployment_runtime import (
     DeploymentRuntime,
     MockDeploymentRuntime,
@@ -977,6 +978,29 @@ def _compose_environment_value(value: str) -> str:
     return str(value).replace("$", "$$")
 
 
+def _laravel_deploy_commands(plan: DeploymentPlan) -> list[str]:
+    """The deploy commands of the Laravel options.
+
+    The commands are derived from the reviewed Laravel section of the plan,
+    so the approval covers them.  They run before the operator's own deploy
+    commands, because the framework caches have to be built after the
+    migrations of the database.
+    """
+    if plan.runtime != "laravel-rust":
+        return []
+    binary = plan.binary_name or "application"
+    commands: list[str] = []
+    if plan.laravel.run_migrations and plan.database.enabled:
+        commands.append(f"/app/bin/{binary} migrate --force")
+    if plan.laravel.optimize:
+        commands.append(f"/app/bin/{binary} config:cache")
+        commands.append(f"/app/bin/{binary} route:cache")
+        commands.append(f"/app/bin/{binary} view:cache")
+    if plan.laravel.storage_link:
+        commands.append(f"/app/bin/{binary} storage:link")
+    return commands
+
+
 def _compose_document(
     plan: DeploymentPlan,
     *,
@@ -986,6 +1010,7 @@ def _compose_document(
     host_port: int,
     secret_names: list[str],
     environment: dict[str, str] | None = None,
+    app_url: str = "",
 ) -> dict[str, Any]:
     command = _runtime_command(plan)
     image_tag = f"nexopanel/app-{deployment_id}:job-{job_id}"
@@ -999,7 +1024,7 @@ def _compose_document(
     compose_environment.update(
         {
             "APP_ENV": "production",
-            "APP_URL": f"{app_url_scheme}://{domain}",
+            "APP_URL": app_url or f"{app_url_scheme}://{domain}",
             "PORT": str(plan.container_port),
         }
     )
@@ -1021,8 +1046,13 @@ def _compose_document(
                 "SERVER_PORT": str(plan.container_port),
                 "SERVER_SHUTDOWN_TIMEOUT": "15",
                 "LOG_CHANNEL": "stderr",
-                "LOG_LEVEL": "info",
+                "LOG_LEVEL": plan.laravel.log_level,
                 "LOG_FORMAT": "text",
+                # The drivers of the framework are part of the reviewed
+                # Laravel options of the plan.
+                "CACHE_STORE": plan.laravel.cache_store,
+                "SESSION_DRIVER": plan.laravel.session_driver,
+                "QUEUE_CONNECTION": plan.laravel.queue_connection,
             }
         )
     if plan.runtime == "laravel-rust":
@@ -1406,13 +1436,13 @@ async def _create_managed_dns_record(
 
 async def _capture_vhost(
     provider: NginxProvider,
-    domain: str,
+    vhost_key: str,
     *,
     stored_fallback: str = "",
 ) -> VhostSnapshot:
     """Capture the current route without assuming the worker can read /etc."""
-    conf_path = Path(provider.vhost_config_path(domain))
-    enabled_path = Path(provider.vhost_enabled_path(domain))
+    conf_path = Path(provider.vhost_config_path(vhost_key))
+    enabled_path = Path(provider.vhost_enabled_path(vhost_key))
     config: str | None = None
     try:
         if conf_path.is_symlink():
@@ -1438,12 +1468,12 @@ async def _restore_vhost(
     *,
     provider: NginxProvider,
     executor: NodeExecutor,
-    domain: str,
+    vhost_key: str,
     snapshot: VhostSnapshot,
 ) -> None:
     """Restore and validate the exact previous Nginx route."""
-    conf_path = provider.vhost_config_path(domain)
-    enabled_path = provider.vhost_enabled_path(domain)
+    conf_path = provider.vhost_config_path(vhost_key)
+    enabled_path = provider.vhost_enabled_path(vhost_key)
     if snapshot.config is None:
         await executor.remove_file(enabled_path)
         await executor.remove_file(conf_path)
@@ -1470,29 +1500,34 @@ async def _apply_vhost(
     *,
     provider: NginxProvider,
     executor: NodeExecutor,
-    domain: str,
+    binding: DeploymentBinding,
     host_port: int,
     ssl_enabled: bool,
     force_https: bool,
     previous_snapshot: VhostSnapshot,
 ) -> None:
     config = VhostConfig(
-        domain=domain,
+        domain=binding.host,
         aliases=[],
         document_root="/var/www/acme-challenge",
         runtime_type="proxy",
         proxy_upstream=f"http://127.0.0.1:{host_port}",
         ssl_enabled=ssl_enabled,
         ssl_cert_path=(
-            f"/etc/letsencrypt/live/{domain}/fullchain.pem" if ssl_enabled else None
+            f"/etc/letsencrypt/live/{binding.host}/fullchain.pem" if ssl_enabled else None
         ),
         ssl_key_path=(
-            f"/etc/letsencrypt/live/{domain}/privkey.pem" if ssl_enabled else None
+            f"/etc/letsencrypt/live/{binding.host}/privkey.pem" if ssl_enabled else None
         ),
         force_https=force_https,
+        vhost_name=binding.vhost_key,
+        listen_directives=binding.listen_directives,
+        ssl_listen_directives=(
+            [] if binding.is_ip else ["443 ssl http2", "[::]:443 ssl http2"]
+        ),
     )
-    conf_path = provider.vhost_config_path(domain)
-    enabled_path = provider.vhost_enabled_path(domain)
+    conf_path = provider.vhost_config_path(binding.vhost_key)
+    enabled_path = provider.vhost_enabled_path(binding.vhost_key)
     rendered = provider.render_vhost(config)
     await executor.write_privileged_file(conf_path, rendered, mode=0o644)
     await executor.remove_file(enabled_path)
@@ -1503,7 +1538,7 @@ async def _apply_vhost(
             await _restore_vhost(
                 provider=provider,
                 executor=executor,
-                domain=domain,
+                vhost_key=binding.vhost_key,
                 snapshot=previous_snapshot,
             )
         except Exception as rollback_exc:
@@ -1519,7 +1554,7 @@ async def _apply_vhost(
             await _restore_vhost(
                 provider=provider,
                 executor=executor,
-                domain=domain,
+                vhost_key=binding.vhost_key,
                 snapshot=previous_snapshot,
             )
         except Exception as rollback_exc:
@@ -1649,9 +1684,13 @@ async def run_deployment(
     host_port = _allocate_loopback_port(settings.DEPLOYMENT_PORT_MIN, settings.DEPLOYMENT_PORT_MAX)
     previous_job_id = deployment.active_job_id
 
+    # The route of the deployment: a domain name on the standard web ports
+    # or a server address with its own port.
+    binding = binding_of(deployment)
+
     previous_snapshot = await _capture_vhost(
         provider,
-        deployment.domain,
+        binding.vhost_key,
         stored_fallback=deployment.previous_vhost,
     )
 
@@ -1692,7 +1731,7 @@ async def run_deployment(
                 await _restore_vhost(
                     provider=provider,
                     executor=executor,
-                    domain=deployment.domain,
+                    vhost_key=binding.vhost_key,
                     snapshot=previous_snapshot,
                 )
             except Exception as cleanup_exc:
@@ -1729,7 +1768,7 @@ async def run_deployment(
         redaction_values.update(value for value in secrets.values() if value)
 
         await safe_emit("stdout", "=== NexoPanel automated deployment ===")
-        await safe_emit("stdout", f"Deployment: {deployment.name} ({deployment.domain})")
+        await safe_emit("stdout", f"Deployment: {deployment.name} ({binding.route})")
         await safe_emit("stdout", f"Runtime: {plan.runtime} {plan.runtime_version}")
 
         await safe_emit("stdout", "[1/9] Running rootless Docker preflight...")
@@ -1753,7 +1792,7 @@ async def run_deployment(
         # complete secret set is assembled before Compose is rendered.
         if plan.database.enabled:
             db_engine = plan.database.engine
-            prefix = _safe_identifier(_slug(deployment.domain, 28), 28)
+            prefix = _safe_identifier(_slug(binding.vhost_key, 28), 28)
             db_name = f"np_{prefix}_{deployment.id}"[:63]
             db_user = f"u_{prefix}_{deployment.id}"[:63]
             db_host = settings.DEPLOYMENT_DATABASE_HOST.strip()
@@ -1860,10 +1899,11 @@ async def run_deployment(
                 plan,
                 deployment_id=deployment.id,
                 job_id=job.id,
-                domain=deployment.domain,
+                domain=binding.host,
                 host_port=host_port,
                 secret_names=secret_names,
                 environment=non_secret_env,
+                app_url=binding.url,
             )
             compose_path.write_text(
                 yaml.safe_dump(document, sort_keys=False, default_flow_style=False),
@@ -1964,7 +2004,7 @@ async def run_deployment(
                 engine=db_engine,
                 db_name=db_name,
                 password=secret_values["DB_PASSWORD"],
-                note=f"Automated deployment {deployment.id}: {deployment.domain}",
+                note=f"Automated deployment {deployment.id}: {binding.route}",
             )
             await _upsert_secret(db, deployment.id, "DB_PASSWORD", secret_values["DB_PASSWORD"])
             await _upsert_secret(db, deployment.id, "DATABASE_URL", secret_values["DATABASE_URL"])
@@ -1973,9 +2013,13 @@ async def run_deployment(
         else:
             await safe_emit("stdout", "[5/9] No managed database requested; skipping database provisioning.")
 
-        if plan.deploy_commands:
+        deploy_commands = _laravel_deploy_commands(plan)
+        for command in plan.deploy_commands:
+            if command not in deploy_commands:
+                deploy_commands.append(command)
+        if deploy_commands:
             await safe_emit("stdout", "[6/9] Running reviewed deploy commands in the application container...")
-            for deploy_command in plan.deploy_commands:
+            for deploy_command in deploy_commands:
                 deploy_argv = shlex.split(deploy_command)
                 if not deploy_argv or deploy_argv[0].startswith("-"):
                     raise DeploymentOrchestrationError("The approved deploy command is invalid")
@@ -2045,8 +2089,8 @@ async def run_deployment(
             await safe_emit("stdout", "Mock runtime: skipping the live HTTP health probe.")
 
         await safe_emit("stdout", "[9/9] Applying Nginx routing and TLS policy...")
-        if plan.create_dns_record:
-            dns_record_id = await _create_managed_dns_record(db, deployment.domain)
+        if plan.create_dns_record and binding.supports_tls:
+            dns_record_id = await _create_managed_dns_record(db, binding.host)
             if dns_record_id is None:
                 await safe_emit(
                     "stdout",
@@ -2054,6 +2098,11 @@ async def run_deployment(
                 )
             else:
                 await safe_emit("stdout", "Managed DNS A record created for the application domain.")
+        elif plan.create_dns_record:
+            await safe_emit(
+                "stdout",
+                "! The route is published under a server address, so no DNS record was created.",
+            )
 
         # Mark the route as mutatable before the first write. If Nginx
         # validation or reload fails after changing the files, compensating
@@ -2062,14 +2111,14 @@ async def run_deployment(
         await _apply_vhost(
             provider=provider,
             executor=executor,
-            domain=deployment.domain,
+            binding=binding,
             host_port=host_port,
             ssl_enabled=False,
             force_https=False,
             previous_snapshot=previous_snapshot,
         )
 
-        if plan.enable_tls:
+        if plan.enable_tls and binding.supports_tls:
             acme_setting = (
                 await db.execute(select(PanelSetting).where(PanelSetting.key == "acme_email"))
             ).scalar_one_or_none()
@@ -2087,7 +2136,7 @@ async def run_deployment(
                     "-w",
                     "/var/www/acme-challenge",
                     "-d",
-                    deployment.domain,
+                    binding.host,
                 ],
                 timeout=300,
             )
@@ -2098,7 +2147,7 @@ async def run_deployment(
             await _apply_vhost(
                 provider=provider,
                 executor=executor,
-                domain=deployment.domain,
+                binding=binding,
                 host_port=host_port,
                 ssl_enabled=True,
                 force_https=plan.force_https,
@@ -2106,18 +2155,18 @@ async def run_deployment(
             )
             certificate = (
                 await db.execute(
-                    select(SslCertificate).where(SslCertificate.domain == deployment.domain)
+                    select(SslCertificate).where(SslCertificate.domain == binding.host)
                 )
             ).scalar_one_or_none()
             if certificate is None:
                 db.add(
                     SslCertificate(
                         node_id=deployment.node_id,
-                        domain=deployment.domain,
+                        domain=binding.host,
                         san_domains=[],
                         challenge_type="http-01",
-                        cert_path=f"/etc/letsencrypt/live/{deployment.domain}/fullchain.pem",
-                        key_path=f"/etc/letsencrypt/live/{deployment.domain}/privkey.pem",
+                        cert_path=f"/etc/letsencrypt/live/{binding.host}/fullchain.pem",
+                        key_path=f"/etc/letsencrypt/live/{binding.host}/privkey.pem",
                         status="active",
                         expires_at=datetime.now(timezone.utc) + timedelta(days=90),
                     )
@@ -2126,35 +2175,48 @@ async def run_deployment(
                 certificate.status = "active"
                 certificate.challenge_type = "http-01"
                 certificate.expires_at = datetime.now(timezone.utc) + timedelta(days=90)
+        elif plan.enable_tls:
+            await safe_emit(
+                "stdout",
+                "! The route is published under a server address, so no certificate was requested.",
+            )
         else:
             await safe_emit("stdout", "TLS issuance was disabled in the approved plan.")
 
-        existing_site = (
-            await db.execute(select(Website).where(Website.domain == deployment.domain))
-        ).scalar_one_or_none()
-        if existing_site is None:
-            db.add(
-                Website(
-                    node_id=deployment.node_id,
-                    domain=deployment.domain,
-                    aliases=[],
-                    document_root="/var/www/acme-challenge",
-                    runtime_type="proxy",
-                    proxy_upstream=f"http://127.0.0.1:{host_port}",
-                    ssl_enabled=plan.enable_tls,
-                    force_https=plan.force_https,
-                    app_type=f"deployment-{deployment.id}",
+        if binding.supports_tls:
+            existing_site = (
+                await db.execute(select(Website).where(Website.domain == binding.host))
+            ).scalar_one_or_none()
+            if existing_site is None:
+                db.add(
+                    Website(
+                        node_id=deployment.node_id,
+                        domain=binding.host,
+                        aliases=[],
+                        document_root="/var/www/acme-challenge",
+                        runtime_type="proxy",
+                        proxy_upstream=f"http://127.0.0.1:{host_port}",
+                        ssl_enabled=plan.enable_tls,
+                        force_https=plan.force_https,
+                        app_type=f"deployment-{deployment.id}",
+                    )
                 )
-            )
+            else:
+                existing_site.runtime_type = "proxy"
+                existing_site.proxy_upstream = f"http://127.0.0.1:{host_port}"
+                existing_site.ssl_enabled = plan.enable_tls
+                existing_site.force_https = plan.force_https
+                existing_site.app_type = f"deployment-{deployment.id}"
         else:
-            existing_site.runtime_type = "proxy"
-            existing_site.proxy_upstream = f"http://127.0.0.1:{host_port}"
-            existing_site.ssl_enabled = plan.enable_tls
-            existing_site.force_https = plan.force_https
-            existing_site.app_type = f"deployment-{deployment.id}"
+            # An address based route is not a website: it carries no name and
+            # no certificate.  Only the installed application tracks it.
+            await safe_emit(
+                "stdout",
+                f"The application is published at {binding.url}.",
+            )
         installed = (
             await db.execute(
-                select(InstalledApp).where(InstalledApp.domain == deployment.domain)
+                select(InstalledApp).where(InstalledApp.domain == binding.route)
             )
         ).scalar_one_or_none()
         if installed is None:
@@ -2162,7 +2224,7 @@ async def run_deployment(
                 InstalledApp(
                     node_id=deployment.node_id,
                     app_slug=plan.runtime,
-                    domain=deployment.domain,
+                    domain=binding.route,
                     install_path=str(build_dir),
                     db_name=db_name,
                     status="running",
@@ -2173,6 +2235,8 @@ async def run_deployment(
                         "runtime_version": plan.runtime_version,
                         "proxy_upstream": f"http://127.0.0.1:{host_port}",
                         "container_name": container_name,
+                        "binding_type": binding.kind,
+                        "bind_port": binding.port,
                     },
                 )
             )
@@ -2187,6 +2251,8 @@ async def run_deployment(
                 "runtime_version": plan.runtime_version,
                 "proxy_upstream": f"http://127.0.0.1:{host_port}",
                 "container_name": container_name,
+                "binding_type": binding.kind,
+                "bind_port": binding.port,
             }
 
         if not deployment.vhost_managed:

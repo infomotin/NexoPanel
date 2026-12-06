@@ -52,6 +52,24 @@ _RUST_VERSION_RE = re.compile(r"^1\.\d+(?:\.\d+){0,2}$")
 _RUST_BINARY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
+def _neutral_laravel_options() -> dict[str, Any]:
+    """The Laravel options of a plan that is not a Laravel application.
+
+    The section is part of every plan, so the approval covers it and the
+    editor always shows the same shape.  Its commands are only executed for
+    the ``laravel-rust`` runtime.
+    """
+    return {
+        "run_migrations": False,
+        "optimize": True,
+        "storage_link": True,
+        "log_level": "info",
+        "cache_store": "file",
+        "session_driver": "file",
+        "queue_connection": "sync",
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class LaravelRustManifest:
     """Static metadata read from a root Rust package."""
@@ -182,6 +200,7 @@ def scan_source(root: Path) -> dict[str, Any]:
         "health_check_path": selected["health_check_path"],
         "database": selected["database"],
         "mail": selected["mail"],
+        "laravel": dict(selected.get("laravel") or _neutral_laravel_options()),
         "enable_tls": False,
         "force_https": False,
         "create_dns_record": False,
@@ -1052,6 +1071,7 @@ def _detect_rust(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
 
     database = {"enabled": False, "engine": "mariadb"}
     deploy_commands: list[str] = []
+    laravel_options = _neutral_laravel_options()
     if manifest.is_laravel_rust:
         runtime = "laravel-rust"
         confidence = 0.97
@@ -1083,6 +1103,9 @@ def _detect_rust(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
             deploy_commands = [
                 f"/app/bin/{manifest.binary_name} migrate --force"
             ]
+            # The migrations of the framework only run when the release has
+            # a database to migrate.
+            laravel_options["run_migrations"] = True
     else:
         runtime = "rust"
         confidence = 0.93
@@ -1108,6 +1131,7 @@ def _detect_rust(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
         "health_check_path": health_check_path,
         "database": database,
         "mail": _infer_rust_mail(set(manifest.dependency_names)),
+        "laravel": laravel_options,
         "confidence": confidence,
         "warnings": warnings,
         "evidence": evidence,

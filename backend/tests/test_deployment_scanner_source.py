@@ -255,8 +255,13 @@ async def test_schema_bootstrap_upgrades_a_legacy_deployment_table(
         "vhost_managed",
         "cleanup_pending",
         "cleanup_started_at",
+        "binding_type",
+        "bind_port",
     } <= columns
-    assert "ux_deployments_domain" in index_names
+    # The route of a deployment is the host together with the port, so the
+    # unique index of the host alone is replaced.
+    assert "ux_deployments_route" in index_names
+    assert "ux_deployments_domain" not in index_names
 
 
 def test_scan_source_detects_node_application(tmp_path: Path) -> None:
@@ -705,6 +710,38 @@ def test_scan_source_detects_laravel_rust_output(tmp_path: Path) -> None:
     assert plan["database"] == {"enabled": True, "engine": "postgresql"}
     assert plan["secret_names"] == ["APP_KEY", "DATABASE_URL", "DB_PASSWORD"]
     assert result["detection"]["evidence"]["laravel_rust_dependency"] is True
+
+
+def test_scan_source_reports_the_laravel_options(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        _laravel_rust_manifest(),
+        encoding="utf-8",
+    )
+    (tmp_path / "Cargo.lock").write_text("# lockfile\n", encoding="utf-8")
+    _write_rust_toolchain(tmp_path, "1.99.0")
+
+    plan = scan_source(tmp_path)["plan"]
+
+    # The release has a database, so the migrations of the framework run.
+    assert plan["laravel"]["run_migrations"] is True
+    assert plan["laravel"]["optimize"] is True
+    assert plan["laravel"]["storage_link"] is True
+    assert plan["laravel"]["log_level"] == "info"
+    assert plan["laravel"]["cache_store"] == "file"
+    assert plan["laravel"]["session_driver"] == "file"
+    assert plan["laravel"]["queue_connection"] == "sync"
+
+
+def test_the_laravel_options_are_neutral_for_the_other_runtimes(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "demo", "scripts": {"start": "node server.js"}}),
+        encoding="utf-8",
+    )
+
+    plan = scan_source(tmp_path)["plan"]
+
+    assert plan["runtime"] == "nodejs"
+    assert plan["laravel"]["run_migrations"] is False
 
 
 def test_scan_source_detects_renamed_laravel_rust_dependency(tmp_path: Path) -> None:

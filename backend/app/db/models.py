@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -425,7 +426,17 @@ class Deployment(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
-    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True, unique=True)
+    # The host of the route: a domain name for a name based route, a server
+    # address for an address based one.  The route itself is unique together
+    # with the port, because two deployments may publish different
+    # applications on different ports of the same address.
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    # The kind of the route: ``domain`` (the standard web ports) or
+    # ``ip_port`` (a dedicated address and port of the node).
+    binding_type: Mapped[str] = mapped_column(String(16), default="domain", nullable=False)
+    # The public port of an address based route.  ``0`` marks a name based
+    # route, which is served on the standard HTTP ports.
+    bind_port: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     source_type: Mapped[str] = mapped_column(String(16), nullable=False)  # archive | git
     source_reference: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     source_branch: Mapped[str] = mapped_column(String(128), default="", nullable=False)
@@ -469,6 +480,12 @@ class Deployment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    # The route of a deployment is unique.  The port is part of the key, so
+    # the same address may carry several applications on different ports.
+    __table_args__ = (
+        Index("ux_deployments_route", "domain", "bind_port", unique=True),
     )
 
 

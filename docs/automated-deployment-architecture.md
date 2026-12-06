@@ -79,10 +79,10 @@ There is not yet a separate background-job/worker API with an independent job lo
 
 ### 4.1 Archive ingestion
 
-`POST /api/v1/deployments/archive` accepts multipart `file`, `name`, and `domain` fields.
+`POST /api/v1/deployments/archive` accepts multipart `file`, `name`, and `domain` fields, plus the optional route fields `binding_type` and `bind_port`.
 
 1. Authenticate the caller and enforce `deployments:write`.
-2. Validate the application name and DNS domain.
+2. Validate the application name and the route of the deployment (see section 4.3).
 3. Stream the upload into a private mode-`0600` workspace file. The incoming byte count is checked while streaming; a declared `Content-Length` is not trusted.
 4. Detect ZIP or TAR by file magic rather than filename extension.
 5. Inspect every member before extracting it:
@@ -101,7 +101,7 @@ The source tree and release copies remain outside every public web root.
 
 ### 4.2 Git ingestion
 
-`POST /api/v1/deployments/git` accepts `name`, `domain`, `repository_url`, optional `branch`, and optional `credential_id`.
+`POST /api/v1/deployments/git` accepts `name`, `domain`, `repository_url`, optional `branch`, and optional `credential_id`, plus the optional route fields `binding_type` and `bind_port`.
 
 1. Normalize the repository URL. Only HTTPS and scp-style SSH are accepted. Local paths, `file://`, `ext::`, URL credentials, control characters, and ambiguous remote helpers are rejected.
 2. Enforce `DEPLOYMENT_GIT_ALLOWED_HOSTS`. A host outside the allowlist must resolve only to global addresses. For such a host, DNS answers are checked before acquisition and the validated address is pinned for the transport to resist DNS rebinding. An explicitly allowlisted host may use a private address, but it is still resolved and pinned, so a later DNS change cannot redirect the acquisition to a different host.
@@ -115,6 +115,34 @@ The source tree and release copies remain outside every public web root.
 7. Enforce the Git file-count and expanded-byte limits while the clone runs. A background guard samples the destination directory and terminates the clone process group as soon as a limit is exceeded, so a hostile repository cannot fill the worker's disk before the post-clone check runs.
 8. Reject a checked-out tree containing links or special files. Source traversal never descends into a directory symlink, so a self-referencing link cannot stall ingestion.
 9. Record the commit ID and the digest of the checked-out source tree. The commit is provenance and part of the approval envelope; the tree digest is the build-snapshot identity.
+
+### 4.3 The route of a deployment
+
+A deployment is published under a route, which is the host the application answers on together with the port it is served on. The route is stored in the `domain` column (the host), the `binding_type` column (`domain` or `ip_port`), and the `bind_port` column (`0` means "the standard web ports").
+
+Two route kinds exist:
+
+| Kind | Host | Port | Published as |
+|---|---|---|---|
+| `domain` | a domain name | `0` | the standard web ports, matched by the `Host` header |
+| `domain` | a domain name | a dedicated port | the dedicated port, matched by the `Host` header |
+| `ip_port` | a server address of the node | a dedicated port | the dedicated socket of that address |
+
+The rules of the route are:
+
+1. The host of a `domain` route is a validated RFC 1123 name. The host of an `ip_port` route is an IP address that must be assigned to the node itself; the unspecified and the multicast addresses are refused.
+2. The port of a dedicated route has to be between 1024 and 65535. The ports 80 and 443 belong to the web server of the host and are reserved.
+3. The port may also be written into the host value (`203.0.113.10:8080`); the port of the value and the port of the field may not disagree.
+4. The route is unique. The database carries a unique index over the pair `(domain, bind_port)`, so two applications may share a server address as long as they use different ports.
+5. The port is probed before the route is accepted, so a route that another service already owns is refused. The probe is advisory; the web server reports the real error when it reloads.
+
+The consequences of the route kind are:
+
+- The Nginx configuration of a `domain` route on the standard ports listens on `80` and `[::]:80` and matches the `Host` header. A `domain` route on a dedicated port listens on that port and on `[::]:port`.
+- The Nginx configuration of an `ip_port` route listens on the socket `<address>:<port>` and is the default server of that socket, so it answers every request that reaches the address whatever the `Host` header says.
+- The file name of the Nginx configuration carries the port for a dedicated route (`203-0-113-10-8080.conf`), so two applications may share an address without overwriting each other.
+- A certificate is issued only for a `domain` route on the standard ports, because a certificate belongs to a name that is reachable on the standard HTTP port. A dedicated-port or address-based route receives no certificate, no managed DNS record, and no `Website` row; it is recorded as an `InstalledApp` under its route.
+- The `APP_URL` of the release is the URL of the route.
 
 ## 5. Detection and review plan
 
@@ -201,22 +229,39 @@ For Laravel Rust, the backend requires the approved `cargo_features` list to equ
 
 The binary name, Rust toolchain, and Laravel Cargo features are source-derived and read-only in the frontend. The generic-Rust Node.js frontend version is operator-editable. The backend's source revalidation is the enforcement boundary; frontend restrictions alone are not.
 
+A Laravel application carries a `laravel` section in its plan. It is part of the approved plan and decides the deploy commands and the runtime environment of the framework:
+
+| Option | Effect |
+|---|---|
+| `run_migrations` | Runs `/app/bin/<binary> migrate --force` before the release serves traffic. It requires `database.enabled`. |
+| `optimize` | Runs `/app/bin/<binary> config:cache`, `route:cache`, and `view:cache`. |
+| `storage_link` | Runs `/app/bin/<binary> storage:link`. |
+| `log_level` | The `LOG_LEVEL` of the framework. |
+| `cache_store` | The `CACHE_STORE` of the framework. |
+| `session_driver` | The `SESSION_DRIVER` of the framework. |
+| `queue_connection` | The `QUEUE_CONNECTION` of the framework. |
+
+The commands of the framework run before the deploy commands of the operator, because the caches have to be built after the migrations. The options are ignored by the other runtimes.
+
 Laravel Rust receives these system-owned variables:
 
 ```text
 APP_ENV=production
 APP_DEBUG=false
-APP_URL=<approved scheme and domain>
+APP_URL=<the URL of the route>
 PORT=<approved container port>
 SERVER_HOST=0.0.0.0
 SERVER_PORT=<approved container port>
 SERVER_SHUTDOWN_TIMEOUT=15
 LOG_CHANNEL=stderr
-LOG_LEVEL=info
+LOG_LEVEL=<the approved log level>
 LOG_FORMAT=text
+CACHE_STORE=<the approved cache store>
+SESSION_DRIVER=<the approved session driver>
+QUEUE_CONNECTION=<the approved queue connection>
 ```
 
-`APP_URL` uses `https` when TLS is enabled and `http` otherwise. `APP_KEY` is also always present in the Laravel Rust secret set and is exported from its secret file by the generated entrypoint.
+`APP_URL` uses `https` when TLS is enabled and `http` otherwise, and it carries the port of the route when the route has one. `APP_KEY` is also always present in the Laravel Rust secret set and is exported from its secret file by the generated entrypoint.
 
 When `database.enabled` is true, the Laravel Rust service additionally receives:
 
@@ -313,9 +358,23 @@ The canonical hash is SHA-256 over deterministic JSON. The approval envelope is 
 }
 ```
 
+A route that is not the default one adds its `binding_type` and its `bind_port` to the `deployment` object of the envelope, so an approval is bound to the route the application is published under:
+
+```json
+{
+  "deployment": {
+    "id": 7,
+    "domain": "203.0.113.10",
+    "binding_type": "ip_port",
+    "bind_port": 8080,
+    "source_revision": "<git commit or empty for archive>"
+  }
+}
+```
+
 This binds approval to:
 
-- the deployment's numeric ID and domain (not every mutable metadata field, such as its display name, repository URL, branch label, or selected credential);
+- the deployment's numeric ID and route (not every mutable metadata field, such as its display name, repository URL, branch label, or selected credential);
 - the Git commit when one exists, together with the selected source-tree digest for both Git and archive inputs;
 - every field in the normalized public plan; and
 - the stable names of encrypted secret slots.
@@ -364,6 +423,8 @@ The generated Compose document is validated before the build. In production, the
 
 The host-port allocator probes `127.0.0.1` over the configured range and closes the probe socket before Compose starts. It is therefore neither an atomic reservation nor a global uniqueness guarantee. The orchestrator allocates a port before preparation and probes again immediately before `compose up`; if the second probe selects a different port, it regenerates and revalidates the effective Compose model before starting the container. It does not retry a failed `compose up` when the selected port is claimed after that second probe, so that remaining race is surfaced as a bounded startup failure followed by compensating cleanup. Safe collision handling must recognize a Compose bind failure, reallocate another free port, and regenerate and revalidate the Compose model before any route activation. Loopback binding prevents publication beyond the host, but it does not itself arbitrate two release attempts.
 
+The container port of the release stays on the loopback interface. The public route of the deployment is served by the web server of the host: a route on the standard ports is matched by the `Host` header, and a route on a dedicated port is bound to the socket `<address>:<port>` of the node.
+
 ## 9. Deployment sequence
 
 The orchestrator executes these logical phases:
@@ -376,7 +437,7 @@ The orchestrator executes these logical phases:
 6. **Deploy commands** — execute each reviewed deploy command in a one-off container. Laravel Rust migrations run through this path.
 7. **Start** — start the new Compose project on loopback.
 8. **Health** — wait for the approved health endpoint for up to `DEPLOYMENT_HEALTH_TIMEOUT_SECONDS` (120 seconds by default). The mock runtime used by tests does not exercise Docker or the live HTTP health probe and also bypasses effective Compose-model validation.
-9. **DNS, route, and TLS** — optionally insert a managed-DNS control-plane record, validate and activate the HTTP Nginx route, then optionally issue a Let's Encrypt HTTP-01 certificate and activate the approved HTTPS route and redirect.
+9. **DNS, route, and TLS** — optionally insert a managed-DNS control-plane record, validate and activate the HTTP Nginx route, then optionally issue a Let's Encrypt HTTP-01 certificate and activate the approved HTTPS route and redirect. The DNS record and the certificate are skipped for a route that cannot receive one: an address-based route and a route on a dedicated port are served over plain HTTP.
 10. **Finalize** — commit the active release metadata, then make a best-effort teardown request for the superseded release after the new stack is healthy and routed.
 
 The new stack and old stack can run concurrently during a redeploy. The old stack is not torn down during the new stack's health check and route/TLS work. After health succeeds, Nginx activates the HTTP route to the new loopback port; when TLS is enabled, the HTTPS route and optional redirect are activated only after certificate issuance succeeds. The old stack is not torn down until the new deployment metadata is committed. Teardown of the old Compose project is best effort: a nonzero `compose down` result or an exception is logged as a warning and does not change the new deployment to `failed`. If teardown fails, the old containers, network, and project can remain present or running even though the route already points at the new release. The old release directory and built image are not deleted by `compose down`, and it is issued without `-v`, so persistent named volumes also remain.
@@ -407,6 +468,8 @@ The deployment orchestrator **does not render the BIND zone file, run `named-che
 
 TLS uses Let's Encrypt `certonly --webroot` HTTP-01 issuance after the HTTP route is active. The HTTPS vhost is rendered only after successful issuance, validated with `nginx -t`, and reloaded. A failed TLS or reload operation triggers a best-effort restoration of the previous vhost snapshot; if restoration itself fails, the route requires operator review. Certificates are not copied into application images or plans.
 
+A certificate belongs to a name that is reachable on the standard HTTP port, so only a `domain` route on the standard ports receives one. An address-based route and a route on a dedicated port are served over plain HTTP: they receive no certificate, no managed DNS record, and no `Website` row. The plan of such a deployment cannot ask for TLS, and the API refuses a plan that does.
+
 ## 11. Failure, rollback, and cleanup
 
 Before orchestration begins, the orchestrator captures the previous Nginx configuration and enabled state. It reads the current configuration when permitted; if the worker cannot read it, it can use the deployment's stored `previous_vhost` snapshot, and it aborts when neither is available. The first successful takeover of a domain additionally stores an immutable pre-deployment snapshot (`original_vhost` and its enabled state) together with a `vhost_managed` flag. The immutable snapshot is what a later deletion restores; `previous_vhost` keeps describing the route of the latest release and would otherwise point at a release that has already been stopped. After a deployment failure, compensating cleanup is **best effort**:
@@ -424,7 +487,7 @@ Because superseded-release teardown occurs only after the new stack is healthy, 
 
 Deployment deletion uses a retryable cleanup claim. For every release Compose file it finds, it reconstructs the referenced secret files, requests `compose down --remove-orphans --volumes`, and attempts to remove the locally built release image. If any Compose teardown or Nginx restoration fails, it keeps the deployment row and release metadata, releases the cleanup claim, records a `Cleanup pending` error, and returns HTTP 409 instead of deleting the tracking record. When teardown and route restoration succeed, it removes the associated `Website`/`InstalledApp` records, commits deletion of the deployment metadata, and then makes a best-effort request to remove the private source/release directories; filesystem cleanup errors are ignored, so those directories can remain.
 
-The delete path restores the previously captured Nginx route whenever the deployment owns a managed route, regardless of its terminal status. It intentionally retains the managed database and its stored credentials, and it does not remove a managed-DNS record created for the deployment or the `SslCertificate` row. Named volumes are requested for removal by the deletion-time `compose down --volumes`, although a failed Compose command can leave them present. Successful API deletion confirms that the requested Compose and Nginx commands reported success, but it is not a guarantee that every external resource is gone; filesystem cleanup errors are explicitly ignored.
+The delete path restores the previously captured Nginx route whenever the deployment owns a managed route, regardless of its terminal status. The route is restored under the key of its own route, so a deployment on a dedicated port does not touch the configuration of another application on the same address. It intentionally retains the managed database and its stored credentials, and it does not remove a managed-DNS record created for the deployment or the `SslCertificate` row. Named volumes are requested for removal by the deletion-time `compose down --volumes`, although a failed Compose command can leave them present. Successful API deletion confirms that the requested Compose and Nginx commands reported success, but it is not a guarantee that every external resource is gone; filesystem cleanup errors are explicitly ignored.
 
 ## 12. API, permissions, and audit
 

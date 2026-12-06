@@ -59,6 +59,11 @@ async def init_db_schema() -> None:
             "ALTER TABLE deployments ADD COLUMN previous_vhost TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE deployments ADD COLUMN source_revision VARCHAR(128) NOT NULL DEFAULT ''",
             "ALTER TABLE deployments ADD COLUMN active_job_id INTEGER",
+            # A deployment may be published under a server address and a port
+            # instead of a domain name.  The kind and the port complete the
+            # route of the deployment.
+            "ALTER TABLE deployments ADD COLUMN binding_type VARCHAR(16) NOT NULL DEFAULT 'domain'",
+            "ALTER TABLE deployments ADD COLUMN bind_port INTEGER NOT NULL DEFAULT 0",
             # Immutable pre-deployment route snapshot plus the deletion claim
             # state. Existing installations receive them additively.
             "ALTER TABLE deployments ADD COLUMN original_vhost TEXT NOT NULL DEFAULT ''",
@@ -152,15 +157,35 @@ async def init_db_schema() -> None:
             )
         except Exception:
             pass
+        # The route of a deployment is the host together with the port.  The
+        # old unique index on the host alone is replaced: the same address
+        # may carry several applications on different ports.
+        try:
+            await conn.execute(text("DROP INDEX IF EXISTS ux_deployments_domain"))
+        except Exception:
+            pass
+        try:
+            await conn.execute(text("DROP INDEX IF EXISTS ix_deployments_domain"))
+        except Exception:
+            pass
         try:
             await conn.execute(
                 text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_deployments_domain "
+                    "CREATE INDEX IF NOT EXISTS ix_deployments_domain "
                     "ON deployments(domain)"
                 )
             )
         except Exception:
-            # Existing installations with historical duplicate domains keep
+            pass
+        try:
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_deployments_route "
+                    "ON deployments(domain, bind_port)"
+                )
+            )
+        except Exception:
+            # Existing installations with historical duplicate routes keep
             # their rows; new writes are still protected by the application
             # invariant and by fresh databases created from the model.
             pass

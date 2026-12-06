@@ -137,6 +137,47 @@ class DeploymentMailPlan(BaseModel):
         return cleaned
 
 
+class DeploymentLaravelPlan(BaseModel):
+    """The options of a Laravel application.
+
+    The section is only meaningful for the ``laravel-rust`` runtime.  It
+    carries the decisions an operator has to make for a Laravel release:
+    the migrations of the framework, the caches it builds, the log
+    verbosity and the drivers of the cache, the session and the queue.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Run the database migrations of the framework before the release
+    #: serves traffic.
+    run_migrations: bool = True
+    #: Build the cached configuration, the cached routes and the cached
+    #: views of the framework.
+    optimize: bool = True
+    #: Link the public storage directory of the framework.
+    storage_link: bool = True
+    #: The verbosity of the framework log.
+    log_level: Literal[
+        "debug", "info", "notice", "warning", "error", "critical"
+    ] = "info"
+    #: The cache store of the framework.
+    cache_store: str = "file"
+    #: The session driver of the framework.
+    session_driver: str = "file"
+    #: The queue connection of the framework.
+    queue_connection: str = "sync"
+
+    @field_validator("cache_store", "session_driver", "queue_connection")
+    @classmethod
+    def validate_driver(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 64:
+            raise ValueError("Invalid Laravel driver name")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", cleaned):
+            raise ValueError("Invalid Laravel driver name")
+        return cleaned
+
+
 class DeploymentPlan(BaseModel):
     """The complete, operator-reviewable application deployment policy."""
 
@@ -166,6 +207,9 @@ class DeploymentPlan(BaseModel):
     health_check_path: str = Field(default="/", max_length=255)
     database: DeploymentDatabasePlan = Field(default_factory=DeploymentDatabasePlan)
     mail: DeploymentMailPlan = Field(default_factory=DeploymentMailPlan)
+    # The options of a Laravel application.  They are ignored by the other
+    # runtimes, which keep the reviewed plan free of framework details.
+    laravel: DeploymentLaravelPlan = Field(default_factory=DeploymentLaravelPlan)
     enable_tls: bool = True
     force_https: bool = True
     create_dns_record: bool = True
