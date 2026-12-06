@@ -19,6 +19,9 @@ AGENT_BINARY="${AGENT_BIN}/opencode"
 AGENT_ENV_FILE="/etc/nexopanel/agent.env"
 AGENT_UNIT="/etc/systemd/system/nexopanel-opencode.service"
 AGENT_WORKSPACE="/var/lib/nexopanel/workspace"
+# The source trees of the deployed applications. The coding agent may edit
+# them, so a redeployment ships the changes it made.
+DEPLOYMENT_WORKSPACE="${NEXOPANEL_DEPLOYMENT_WORKSPACE:-/var/lib/nexopanel/deployments}"
 
 OPENCODE_VERSION="${OPENCODE_VERSION:-v2.4.5}"
 OPENCODE_ARCHIVE="opencode-linux-x64.tar.gz"
@@ -62,6 +65,13 @@ log "Preparing ${AGENT_HOME}..."
 mkdir -p "${AGENT_HOME}/.config/opencode" "${AGENT_HOME}/.local/share" "${AGENT_HOME}/.cache" "${AGENT_WORKSPACE}"
 chown -R nexopanel:nexopanel "${AGENT_HOME}" "${AGENT_WORKSPACE}"
 chmod 0755 "${AGENT_HOME}" "${AGENT_WORKSPACE}"
+
+# The deployment workspace holds the source tree of every deployed
+# application. The coding agent works on that code, so the agent service
+# needs write access to it.
+mkdir -p "${DEPLOYMENT_WORKSPACE}"
+chown -R nexopanel:nexopanel "${DEPLOYMENT_WORKSPACE}"
+chmod 0700 "${DEPLOYMENT_WORKSPACE}"
 
 # 2. The OpenCode binary
 if [[ -x "${AGENT_BINARY}" ]]; then
@@ -134,12 +144,14 @@ RestartSec=5
 LimitNOFILE=65536
 
 # Hardening: the agent needs its own home and the working directory it may
-# edit. Everything else on the host stays read-only.
+# edit. Everything else on the host stays read-only. The deployment
+# workspace is writable as well, so the agent can work on the code of a
+# deployed application.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${AGENT_HOME} ${AGENT_WORKSPACE}
+ReadWritePaths=${AGENT_HOME} ${AGENT_WORKSPACE} ${DEPLOYMENT_WORKSPACE}
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

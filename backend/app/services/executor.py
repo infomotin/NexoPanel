@@ -146,6 +146,20 @@ class NodeExecutor(ABC):
     @abstractmethod
     async def install_tree(self, source: str, destination: str, *, owner: str | None = None, group: str | None = None) -> ExecutionResult: ...
 
+    async def write_agent_env(
+        self, values: dict[str, str], remove: list[str] | None = None
+    ) -> ExecutionResult:
+        """Update the environment file of the OpenCode agent.
+
+        The API key of a connected provider never lands in the agent
+        configuration; it is written into the agent's environment file.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Updating the agent environment requires the privileged daemon",
+        )
+
     async def install_source_tree(self, source: str, destination: str) -> ExecutionResult:
         """Publish a staged source build into the allowed install prefix.
 
@@ -597,6 +611,16 @@ class LocalNodeExecutor(NodeExecutor):
         return await self._send_daemon_request(
             {"op": "install_source_tree", "source": source, "destination": destination}
         )
+
+    async def write_agent_env(
+        self, values: dict[str, str], remove: list[str] | None = None
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="written", stderr="")
+        payload: dict[str, object] = {"op": "write_agent_env", "values": values}
+        if remove:
+            payload["remove"] = list(remove)
+        return await self._send_daemon_request(payload, timeout=60)
 
     async def list_maildir_files(self, path: str) -> list[dict[str, Any]]:
         """List the messages in a Maildir bucket.

@@ -27,7 +27,16 @@ from app.core.rbac import require_permission
 from app.core.security import secret_manager
 from app.db.models import AIMessage, AIConversation, AIProvider, AISkill, User
 from app.db.session import get_db
-from app.services import ai_agent, ai_chatops, ai_local, ai_models, ai_opencode, ai_skills
+from app.services import (
+    ai_agent,
+    ai_agent_providers,
+    ai_chatops,
+    ai_local,
+    ai_models,
+    ai_opencode,
+    ai_providers,
+    ai_skills,
+)
 from app.services.executor import get_node_executor
 
 router = APIRouter(prefix="/ai", tags=["AI Assistant"])
@@ -153,6 +162,27 @@ class AgentUpdate(BaseModel):
     timeout: int | None = Field(default=None, ge=60, le=3600)
 
 
+class AgentProviderConnect(BaseModel):
+    """Connect a provider row to the OpenCode coding agent."""
+
+    preset_id: str = Field(min_length=1, max_length=64)
+    api_key: str = Field(default="", max_length=4096)
+    base_url: str = Field(default="", max_length=512)
+    models: list[str] = Field(default_factory=list)
+    label: str = Field(default="", max_length=128)
+
+
+class CliRunRequest(BaseModel):
+    """Run the OpenCode CLI directly."""
+
+    command: Literal["version", "help", "models", "run"] = "models"
+    prompt: str = Field(default="", max_length=32000)
+    model: str = Field(default="", max_length=256)
+    agent: str = Field(default="", max_length=64)
+    working_dir: str = Field(default="", max_length=512)
+    timeout: int = Field(default=300, ge=10, le=600)
+
+
 # --------------------------------------------------------------------------
 # Serialisation helpers
 # --------------------------------------------------------------------------
@@ -176,6 +206,7 @@ def _provider_payload(provider: AIProvider) -> dict[str, Any]:
         "note": provider.note,
         "has_api_key": bool(provider.api_key_encrypted),
         "api_key_hint": hint,
+        "agent": ai_agent_providers.provider_payload(provider),
         "created_at": provider.created_at.isoformat() if provider.created_at else None,
     }
 
@@ -412,6 +443,30 @@ async def update_provider(
         if body.is_default:
             await _clear_default_flag(db, keep_id=provider.id)
 
+    # A connected provider keeps its key in the agent's environment file, so
+    # a new key has to be pushed to the agent as well.
+    agent_sync: dict[str, Any] = {}
+    binding = ai_agent_providers.agent_binding(provider)
+    if body.api_key is not None and binding.get("env_name"):
+        key = body.api_key.strip()
+        if key:
+            result = await get_node_executor().write_agent_env({binding["env_name"]: key})
+        else:
+            result = await get_node_executor().write_agent_env(
+                {}, remove=[binding["env_name"]]
+            )
+        if result.ok:
+            # The agent reads the environment file when it starts.
+            restart = await get_node_executor().run_command(
+                ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+            )
+            agent_sync = {
+                "agent_key_updated": True,
+                "agent_restarted": bool(restart.ok),
+            }
+        else:
+            agent_sync = {"agent_key_updated": False}
+
     await record_audit_event(
         db,
         actor=actor,
@@ -425,6 +480,7 @@ async def update_provider(
             "kind": provider.kind,
             "is_enabled": provider.is_enabled,
             "api_key_changed": body.api_key is not None,
+            **agent_sync,
         },
     )
     await db.commit()
@@ -445,6 +501,17 @@ async def delete_provider(
         raise HTTPException(status_code=404, detail="Provider not found")
 
     name = provider.name
+    binding = ai_agent_providers.agent_binding(provider)
+    if binding.get("agent_provider_id"):
+        # A provider that is connected to the coding agent is removed from
+        # the agent configuration and its key is dropped from the agent.
+        try:
+            await ai_agent_providers.disconnect_provider(provider)
+            await get_node_executor().run_command(
+                ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+            )
+        except ai_agent_providers.AgentProviderError:
+            pass
     await db.delete(provider)
 
     await record_audit_event(
@@ -652,9 +719,12 @@ async def chat(
 
     model = (body.model or provider.default_model or settings_row.default_model or "").strip()
     if is_agent:
-        # The agent runs the model the panel configured for it.
+        # The agent runs the model the panel configured for it. The model may
+        # be a "provider/model" reference, so a gateway that is connected to
+        # the agent can be used as well.
         model = (
             (settings_row.agent_model or "").strip()
+            or ai_opencode.configured_agent_model()
             or ai_opencode.configured_model()
             or ai_local.engine_alias()
         )
@@ -1250,6 +1320,7 @@ async def get_agent(
         "working_dir": settings_row.agent_working_dir or ai_opencode.DEFAULT_WORKING_DIR,
         "agent": settings_row.agent_name or "build",
         "timeout": settings_row.agent_timeout or 900,
+        "agent_model": settings_row.agent_model or status.get("agent_model") or "",
         "provider": _provider_payload(provider) if provider else None,
     }
 
@@ -1266,6 +1337,7 @@ async def update_agent(
     before = {
         "working_dir": settings_row.agent_working_dir,
         "agent": settings_row.agent_name,
+        "model": settings_row.agent_model,
         "timeout": settings_row.agent_timeout,
     }
 
@@ -1274,6 +1346,12 @@ async def update_agent(
         if directory and not directory.startswith("/"):
             raise HTTPException(status_code=400, detail="The working directory must be absolute.")
         settings_row.agent_working_dir = directory or ai_opencode.DEFAULT_WORKING_DIR
+    if body.model is not None:
+        try:
+            model = ai_providers.validate_model_reference(body.model)
+        except ai_providers.ProviderPresetError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        settings_row.agent_model = model
     if body.agent is not None:
         agent = body.agent.strip()
         if agent and agent not in {"build", "plan", "general", "explore"}:
@@ -1293,6 +1371,7 @@ async def update_agent(
         after_state={
             "working_dir": settings_row.agent_working_dir,
             "agent": settings_row.agent_name,
+            "model": settings_row.agent_model,
             "timeout": settings_row.agent_timeout,
         },
         status="success",
@@ -1383,6 +1462,258 @@ async def agent_self_test(
         "tools": result.get("tools") or [],
         "agent": status,
     }
+
+
+# --------------------------------------------------------------------------
+# The providers of the coding agent
+# --------------------------------------------------------------------------
+@router.get("/providers/presets")
+async def list_provider_presets(
+    _: User = Depends(require_permission("ai:read")),
+) -> dict[str, Any]:
+    """The catalogue of the gateways that can be connected by API key."""
+    return {"presets": ai_providers.preset_payloads()}
+
+
+@router.get("/agent/providers")
+async def list_agent_providers(
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The providers that are connected to the OpenCode coding agent."""
+    connected = await ai_agent_providers.connected_providers(db)
+    return {
+        "providers": connected,
+        "configured": ai_opencode.connected_providers(),
+        "local_provider_id": ai_opencode.LOCAL_PROVIDER_ID,
+    }
+
+
+@router.post("/providers/{provider_id}/agent/connect")
+async def connect_agent_provider(
+    provider_id: int,
+    body: AgentProviderConnect,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Connect a provider to the OpenCode coding agent.
+
+    The API key is stored in the agent's environment file through the
+    privileged daemon; the agent configuration only references the variable,
+    so the key never lands in ``opencode.json``.
+    """
+    provider = await db.get(AIProvider, provider_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    before = ai_agent_providers.agent_binding(provider)
+    key = body.api_key.strip()
+    try:
+        payload = await ai_agent_providers.connect_provider(
+            provider,
+            preset_id=body.preset_id,
+            api_key=key,
+            base_url=body.base_url,
+            models=list(body.models or []),
+            label=body.label.strip(),
+        )
+    except ai_agent_providers.AgentProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if key:
+        # A key that is pasted here replaces the key of the provider row, so
+        # the panel and the agent always use the same one.
+        provider.api_key_encrypted = secret_manager.encrypt(key)
+
+    # The running agent reads the environment file when it starts, so it has
+    # to be restarted to pick the new key up.
+    restart = await get_node_executor().run_command(
+        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    )
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.provider.agent.connect",
+        target_resource=f"ai-provider:{provider.id}",
+        before_state=before,
+        after_state={
+            "preset_id": payload.get("preset_id"),
+            "agent_provider_id": payload.get("agent_provider_id"),
+            "env_name": payload.get("env_name"),
+            "agent_restarted": bool(restart.ok),
+        },
+    )
+    await db.commit()
+    await db.refresh(provider)
+    return {
+        "provider": _provider_payload(provider),
+        "agent": ai_opencode.connected_providers(),
+        "agent_restarted": bool(restart.ok),
+    }
+
+
+@router.post("/providers/{provider_id}/agent/disconnect")
+async def disconnect_agent_provider(
+    provider_id: int,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Remove a provider from the OpenCode coding agent."""
+    provider = await db.get(AIProvider, provider_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    before = ai_agent_providers.agent_binding(provider)
+    try:
+        payload = await ai_agent_providers.disconnect_provider(provider)
+    except ai_agent_providers.AgentProviderError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    restart = await get_node_executor().run_command(
+        ["/bin/systemctl", "restart", ai_opencode.AGENT_SERVICE_UNIT], timeout=90
+    )
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.provider.agent.disconnect",
+        target_resource=f"ai-provider:{provider.id}",
+        before_state=before,
+        after_state={
+            "preset_id": payload.get("preset_id"),
+            "agent_restarted": bool(restart.ok),
+        },
+    )
+    await db.commit()
+    await db.refresh(provider)
+    return {
+        "provider": _provider_payload(provider),
+        "agent": ai_opencode.connected_providers(),
+        "agent_restarted": bool(restart.ok),
+    }
+
+
+# --------------------------------------------------------------------------
+# The OpenCode CLI
+# --------------------------------------------------------------------------
+@router.get("/agent/cli")
+async def get_agent_cli(
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The state of the OpenCode CLI and the directories it may work in."""
+    info = ai_opencode.cli_info()
+    directories = await ai_agent_providers.working_directories(db)
+    connected = await ai_agent_providers.connected_providers(db)
+    models: list[dict[str, str]] = []
+    for entry in connected:
+        for model in entry.get("models") or []:
+            models.append(
+                {
+                    "id": f"{entry['agent_provider_id']}/{model}",
+                    "provider": entry["agent_provider_id"],
+                    "model": model,
+                }
+            )
+    local_model = ai_opencode.configured_model()
+    if local_model:
+        models.append(
+            {
+                "id": f"{ai_opencode.LOCAL_PROVIDER_ID}/{local_model}",
+                "provider": ai_opencode.LOCAL_PROVIDER_ID,
+                "model": local_model,
+            }
+        )
+    return {
+        **info,
+        "workspaces": directories,
+        "models": models,
+        "providers": connected,
+    }
+
+
+@router.post("/agent/cli/run")
+async def run_agent_cli(
+    body: CliRunRequest,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Run the OpenCode CLI directly.
+
+    The command is restricted to a small allowlist, the prompt is passed
+    through stdin and the working directory must be a directory the panel
+    manages.  Every run is written to the audit trail.
+    """
+    try:
+        directory = ai_agent_providers.validate_working_directory(body.working_dir)
+    except ai_agent_providers.AgentProviderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    agent = body.agent.strip()
+    if agent and agent not in {"build", "plan", "general", "explore"}:
+        raise HTTPException(status_code=400, detail="Unknown agent.")
+
+    model = body.model.strip()
+    if model:
+        allowed = {ai_opencode.LOCAL_PROVIDER_ID}
+        for entry in await ai_agent_providers.connected_providers(db):
+            allowed.add(entry["agent_provider_id"])
+        provider_id, _, model_id = model.partition("/")
+        if not model_id or provider_id not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail="The model must reference a provider that is connected to the agent.",
+            )
+        if not ai_providers.MODEL_ID_RE.match(model_id):
+            raise HTTPException(status_code=400, detail="The model id is invalid.")
+
+    try:
+        result = await ai_opencode.run_cli(
+            command=body.command,
+            prompt=body.prompt,
+            model=model,
+            agent=agent,
+            working_dir=str(directory),
+            timeout=body.timeout,
+        )
+    except ai_opencode.AgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.agent.cli.run",
+        target_resource=str(directory),
+        after_state={
+            "command": result["command"],
+            "model": model,
+            "agent": agent,
+            "returncode": result["returncode"],
+            "elapsed_seconds": result["elapsed_seconds"],
+        },
+        status="success" if result["returncode"] == 0 else "failed",
+    )
+    await db.commit()
+    return result
+
+
+@router.get("/agent/workspaces")
+async def list_agent_workspaces(
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The directories the coding agent may work in."""
+    return {"workspaces": await ai_agent_providers.working_directories(db)}
 
 
 # --------------------------------------------------------------------------

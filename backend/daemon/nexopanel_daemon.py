@@ -222,6 +222,14 @@ LLM_ENV_FILE = "/etc/nexopanel/llm.env"
 LLM_MODELS_DIR = "/var/lib/nexopanel/llm/models/"
 LLM_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
+# The environment file of the OpenCode agent. It carries the password of the
+# agent server and the API keys of the providers the operator connected to
+# the coding agent. The panel may only set the provider keys; the password
+# and the host/port settings stay untouched.
+AGENT_ENV_FILE = Path(os.environ.get("NEXOPANEL_AGENT_ENV_FILE", "/etc/nexopanel/agent.env"))
+AGENT_ENV_KEY_RE = re.compile(r"^NEXOPANEL_AGENT_PROVIDER_[A-Z0-9_]{1,48}$")
+AGENT_ENV_VALUE_MAX_BYTES = 4096
+
 SERVICE_UNIT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}(\.service)?$")
 PACKAGE_NAME_RE = re.compile(r"^[a-z0-9*][a-z0-9+.:=~*-]{0,127}$")
 DB_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
@@ -1670,6 +1678,23 @@ def _ensure_owner_accessible(root: Path, owner: str | None, group: str | None) -
     _chown_path(root, owner, group)
 
 
+def _quote_env_value(value: str) -> str:
+    """Quote a value for a systemd ``EnvironmentFile``.
+
+    A plain value is written as it is.  Everything else is double quoted and
+    the characters systemd would interpret are escaped.
+    """
+    if re.fullmatch(r"[A-Za-z0-9_./+:@=-]+", value or ""):
+        return value
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
 def _open_regular_file_for_write(target: Path, mode: int) -> int:
     """Open a file for writing without following symlinks.
 
@@ -1942,6 +1967,104 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         content = "\n".join(lines).rstrip("\n") + "\n"
 
         try:
+            fd = _open_regular_file_for_write(env_path, 0o640)
+            try:
+                os.fchmod(fd, 0o640)
+                _write_all(fd, content.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _chown_path(env_path, "root", "nexopanel")
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Write failed: {exc.strerror or exc}",
+            }
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "write_agent_env":
+        # Update the environment file of the OpenCode agent. The API key of a
+        # connected provider never lands in opencode.json: the configuration
+        # references the variable and the value is written here.
+        values = payload.get("values")
+        removals = payload.get("remove")
+        if not isinstance(values, dict):
+            values = {}
+        if not isinstance(removals, list):
+            removals = []
+        if not values and not removals:
+            return {"returncode": 1, "stdout": "", "stderr": "No environment values supplied"}
+        updates: dict[str, str] = {}
+        for raw_key, raw_value in values.items():
+            key = str(raw_key)
+            if not AGENT_ENV_KEY_RE.match(key):
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"Unsupported environment key: {key}",
+                }
+            if not isinstance(raw_value, str):
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"Unsupported environment value for {key}",
+                }
+            if len(raw_value.encode("utf-8")) > AGENT_ENV_VALUE_MAX_BYTES:
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"The environment value of {key} is too long",
+                }
+            if "\n" in raw_value or "\r" in raw_value or "\x00" in raw_value:
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"Unsupported environment value for {key}",
+                }
+            updates[key] = raw_value
+
+        removed: set[str] = set()
+        for raw_key in removals:
+            key = str(raw_key)
+            if not AGENT_ENV_KEY_RE.match(key):
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"Unsupported environment key: {key}",
+                }
+            removed.add(key)
+
+        env_path = AGENT_ENV_FILE
+        try:
+            existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Could not read the agent configuration: {exc.strerror or exc}",
+            }
+
+        lines: list[str] = []
+        written: set[str] = set()
+        for line in existing.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in removed:
+                    continue
+                if key in updates:
+                    if key not in written:
+                        lines.append(f"{key}={_quote_env_value(updates[key])}")
+                        written.add(key)
+                    continue
+            lines.append(line)
+        for key, value in updates.items():
+            if key not in written:
+                lines.append(f"{key}={_quote_env_value(value)}")
+        content = "\n".join(lines).rstrip("\n") + "\n"
+
+        try:
+            env_path.parent.mkdir(parents=True, exist_ok=True)
             fd = _open_regular_file_for_write(env_path, 0o640)
             try:
                 os.fchmod(fd, 0o640)

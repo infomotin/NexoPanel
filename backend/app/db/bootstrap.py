@@ -51,6 +51,9 @@ async def init_db_schema() -> None:
             "ALTER TABLE cron_jobs ADD COLUMN backup_to VARCHAR(255) NOT NULL DEFAULT ''",
             "ALTER TABLE cron_jobs ADD COLUMN category VARCHAR(64) NOT NULL DEFAULT 'system'",
             "ALTER TABLE cron_jobs ADD COLUMN remark VARCHAR(255) NOT NULL DEFAULT ''",
+            # Provider-specific agent connection metadata. Existing panels
+            # need the column before the AI provider queries can start.
+            "ALTER TABLE ai_providers ADD COLUMN agent_config JSON NOT NULL DEFAULT '{}'",
             # Automated deployment rollback metadata. New installations get
             # this from create_all(); this ALTER upgrades existing panels.
             "ALTER TABLE deployments ADD COLUMN previous_vhost TEXT NOT NULL DEFAULT ''",

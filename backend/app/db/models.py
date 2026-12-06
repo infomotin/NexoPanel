@@ -701,6 +701,11 @@ class AIProvider(Base):
     api_key_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
     default_model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     models: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    # The connection of the provider to the OpenCode coding agent. An empty
+    # object means "not connected to the agent"; the object carries the
+    # catalogue id, the provider id inside ``opencode.json`` and the name of
+    # the environment variable that holds the key.
+    agent_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     note: Mapped[str] = mapped_column(String(255), default="", nullable=False)

@@ -162,6 +162,9 @@ async def activate_model(name: str, executor: Any) -> dict[str, Any]:
 def sync_agent_config() -> bool:
     """Rewrite the OpenCode configuration for the model that is now active.
 
+    The API-key based providers the operator connected to the coding agent
+    are preserved: switching the local model must not disconnect them.
+
     Returns ``True`` when the configuration changed.
     """
     alias = ai_local.engine_alias()
@@ -175,6 +178,8 @@ def sync_agent_config() -> bool:
         base_url=base_url,
         context_size=context,
         output_tokens=4096,
+        extra_providers=ai_opencode.current_extra_providers(),
+        model=ai_opencode.configured_agent_model(),
     )
     return ai_opencode.write_agent_config(config)
 

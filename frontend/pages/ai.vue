@@ -603,6 +603,250 @@
         </div>
       </div>
 
+      <!-- ======================= OPENCODE CLI ======================= -->
+      <div v-else-if="activeSection === 'cli'" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <!-- Provider connectivity -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <Plug class="w-3.5 h-3.5 text-emerald-600" />
+              <span>Provider connectivity</span>
+              <span
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                :class="agentProviders.length ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
+              >{{ agentProviders.length }} connected</span>
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button @click="loadAgentProviders" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the connected providers">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <button @click="openProviderModal()" class="np-btn-secondary">
+                <Plus class="w-3.5 h-3.5" />
+                <span>New provider</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-3 border-b border-slate-200">
+            <p class="text-[10px] text-slate-500">
+              Connect a gateway with its API key. The key is encrypted in the panel database and written into the
+              agent's environment file - it never lands in <span class="font-mono">opencode.json</span>.
+            </p>
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2">
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Gateway</span>
+                <select v-model="connectForm.preset_id" class="np-input mt-1">
+                  <option value="">Select a gateway…</option>
+                  <option v-for="preset in providerPresets" :key="preset.id" :value="preset.id">
+                    {{ preset.label }}{{ preset.tags?.length ? ' · ' + preset.tags.join(', ') : '' }}
+                  </option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Panel provider</span>
+                <select v-model="connectForm.provider_id" class="np-input mt-1">
+                  <option :value="null">Create a new provider</option>
+                  <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">API key</span>
+                <div class="relative mt-1">
+                  <input
+                    v-model="connectForm.api_key"
+                    :type="showApiKey ? 'text' : 'password'"
+                    class="np-input pr-8"
+                    placeholder="Paste the API key"
+                    autocomplete="off"
+                  />
+                  <button
+                    type="button"
+                    @click="showApiKey = !showApiKey"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <EyeOff v-if="showApiKey" class="w-3.5 h-3.5" />
+                    <Eye v-else class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Base URL (optional)</span>
+                <input v-model="connectForm.base_url" class="np-input mt-1 font-mono text-[10px]" placeholder="Use the gateway default" />
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Models (comma separated)</span>
+                <input v-model="connectForm.models" class="np-input mt-1 font-mono text-[10px]" placeholder="Use the gateway defaults" />
+              </label>
+            </div>
+            <div class="flex items-center gap-2">
+              <button @click="connectAgentProvider" :disabled="busy === 'agent' || !connectForm.preset_id" class="np-btn-primary">
+                <Plug class="w-3.5 h-3.5" />
+                <span>Connect to the agent</span>
+              </button>
+              <span v-if="connectPreset" class="text-[10px] text-slate-500 truncate">
+                {{ connectPreset.base_url || 'Custom endpoint' }} · {{ (connectPreset.models || []).length }} models ·
+                {{ connectPreset.requires_key ? 'API key required' : 'no API key needed' }}
+              </span>
+            </div>
+          </div>
+
+          <div v-if="!agentProviders.length" class="p-6 text-center text-[11px] text-slate-500">
+            No gateway is connected to the coding agent yet. Pick one above and paste its API key.
+          </div>
+          <table v-else class="np-table w-full">
+            <thead>
+              <tr>
+                <th>Gateway</th>
+                <th>Agent id</th>
+                <th>Endpoint</th>
+                <th>Models</th>
+                <th>Key</th>
+                <th class="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="entry in agentProviders" :key="entry.provider_id">
+                <td class="font-semibold text-slate-800">
+                  {{ entry.preset_label || entry.name }}
+                  <span class="block text-[10px] font-normal text-slate-400">{{ entry.preset_id }}</span>
+                </td>
+                <td class="font-mono text-[10px] text-slate-600">{{ entry.agent_provider_id }}</td>
+                <td class="font-mono text-[10px] text-slate-500 truncate max-w-[220px]" :title="entry.base_url">{{ entry.base_url || '—' }}</td>
+                <td class="text-[11px] text-slate-600">{{ (entry.models || []).length }}</td>
+                <td>
+                  <span
+                    class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                    :class="entry.has_key ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'"
+                  >{{ entry.has_key ? 'Stored' : 'Missing' }}</span>
+                </td>
+                <td class="text-right">
+                  <button @click="disconnectAgentProvider(entry)" class="text-slate-500 hover:text-rose-600" title="Disconnect">
+                    <Trash2 class="w-3.5 h-3.5 inline" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Direct CLI access -->
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+            <span class="flex items-center gap-2">
+              <TerminalSquare class="w-3.5 h-3.5 text-violet-600" />
+              <span>Direct CLI access</span>
+              <span
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                :class="cliInfo.installed ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
+              >{{ cliInfo.installed ? 'Installed' : 'Not installed' }}</span>
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button @click="loadAgentCli" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the CLI status">
+                <RefreshCw class="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
+              <button @click="runCli('models')" :disabled="busy === 'cli' || !cliInfo.installed" class="np-btn-secondary">
+                <Search class="w-3.5 h-3.5" />
+                <span>List models</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-3">
+            <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2">
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Binary</div>
+                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.binary">{{ cliInfo.binary || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Version</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ cliInfo.version || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Service</div>
+                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.service_unit">{{ cliInfo.service_unit || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Model</div>
+                <div class="text-[11px] font-semibold text-slate-800 truncate" :title="cliInfo.model">{{ cliInfo.model || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Config</div>
+                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.config_file">{{ cliInfo.config_file || '—' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Gateways</div>
+                <div class="text-[11px] font-semibold text-slate-800">{{ (cliInfo.providers || []).length }} connected</div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Working directory</span>
+                <select v-model="cliForm.working_dir" class="np-input mt-1">
+                  <option v-for="ws in cliWorkspaces" :key="ws.path" :value="ws.path">
+                    {{ ws.label }}{{ ws.exists ? '' : ' (missing)' }}
+                  </option>
+                </select>
+                <p class="text-[10px] text-slate-400 mt-1 truncate" :title="cliForm.working_dir">{{ cliForm.working_dir }}</p>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Model</span>
+                <select v-model="cliForm.model" class="np-input mt-1 font-mono text-[10px]">
+                  <option value="">Default model</option>
+                  <option v-for="m in cliModels" :key="m.id" :value="m.id">{{ m.id }}</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Agent</span>
+                <select v-model="cliForm.agent" class="np-input mt-1">
+                  <option value="build">build (full coding agent)</option>
+                  <option value="plan">plan (investigate only)</option>
+                  <option value="general">general (subagent)</option>
+                  <option value="explore">explore (read only)</option>
+                </select>
+              </label>
+            </div>
+
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-700 mb-1">Prompt</label>
+              <textarea
+                v-model="cliForm.prompt"
+                rows="4"
+                placeholder="e.g. Fix the failing health check in the deployment and explain the change."
+                class="np-input resize-y leading-relaxed font-mono text-[11px]"
+              ></textarea>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button @click="runCli('run')" :disabled="busy === 'cli' || !cliInfo.installed || !cliForm.prompt.trim()" class="np-btn-primary">
+                <Loader2 v-if="busy === 'cli'" class="w-3.5 h-3.5 animate-spin" />
+                <Send v-else class="w-3.5 h-3.5" />
+                <span>Run in the CLI</span>
+              </button>
+              <button @click="saveAgentModel" :disabled="busy === 'agent'" class="np-btn-secondary" title="Use this model for the agent sessions">
+                <Check class="w-3.5 h-3.5" />
+                <span>Use as the agent model</span>
+              </button>
+              <span class="text-[10px] text-slate-500">
+                The CLI runs with the panel's own permissions inside the selected directory. Every run is audited.
+              </span>
+            </div>
+
+            <div v-if="cliOutput" class="rounded border border-slate-800 bg-slate-900 p-3">
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="text-[10px] font-bold uppercase tracking-wide text-slate-400">Console</span>
+                <span class="text-[10px] font-mono text-slate-400">
+                  exit {{ cliResult.returncode }} · {{ cliResult.elapsed_seconds }}s
+                </span>
+              </div>
+              <pre class="text-[11px] font-mono text-slate-100 whitespace-pre-wrap break-words max-h-96 overflow-y-auto">{{ cliOutput }}</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- ============================ SETTINGS ============================ -->
       <div v-else-if="activeSection === 'settings'" class="flex-1 overflow-y-auto p-5 space-y-4">
         <!-- Agentic engine (OpenCode CLI) -->
@@ -947,6 +1191,18 @@
             <input v-model="providerForm.name" class="np-input" placeholder="e.g. Anthropic Main" />
           </div>
           <div>
+            <label class="block text-[11px] font-semibold text-slate-700 mb-1">Gateway preset</label>
+            <select v-model="providerForm.preset_id" class="np-input" @change="applyProviderPreset">
+              <option value="">No preset (custom endpoint)</option>
+              <option v-for="preset in providerPresets" :key="preset.id" :value="preset.id">
+                {{ preset.label }}
+              </option>
+            </select>
+            <p class="text-[10px] text-slate-400 mt-1">
+              The preset fills the endpoint and the model list. The API key is always the one you paste.
+            </p>
+          </div>
+          <div>
             <label class="block text-[11px] font-semibold text-slate-700 mb-1">Provider type</label>
             <select v-model="providerForm.kind" class="np-input">
               <option value="local">Local (llama.cpp on this server)</option>
@@ -1123,7 +1379,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 
-type Section = 'chat' | 'skills' | 'quota' | 'models' | 'chatops' | 'settings'
+type Section = 'chat' | 'skills' | 'quota' | 'models' | 'chatops' | 'cli' | 'settings'
 
 const { apiFetch } = useApi()
 
@@ -1193,6 +1449,40 @@ const agentForm = reactive({
   timeout: 900,
 })
 
+// The OpenCode CLI section: the provider connectivity and the direct CLI.
+const providerPresets = ref<any[]>([])
+const agentProviders = ref<any[]>([])
+const connectForm = reactive({
+  preset_id: '',
+  provider_id: null as number | null,
+  api_key: '',
+  base_url: '',
+  models: '',
+})
+const cliInfo = ref<any>({
+  installed: false,
+  binary: '',
+  version: '',
+  config_file: '',
+  env_file: '',
+  service_unit: 'nexopanel-opencode.service',
+  model: '',
+  commands: [] as string[],
+  providers: [] as any[],
+  workspaces: [] as any[],
+  models: [] as any[],
+})
+const cliWorkspaces = ref<any[]>([])
+const cliModels = ref<any[]>([])
+const cliOutput = ref('')
+const cliResult = ref<any>({ returncode: 0, elapsed_seconds: 0 })
+const cliForm = reactive({
+  working_dir: '',
+  model: '',
+  agent: 'build',
+  prompt: '',
+})
+
 const settingsForm = reactive({
   system_prompt: '',
   default_provider_id: null as number | null,
@@ -1216,9 +1506,11 @@ const showApiKey = ref(false)
 const providerForm = reactive({
   name: '',
   kind: 'anthropic',
+  preset_id: '',
   api_key: '',
   base_url: '',
   default_model: '',
+  models: [] as string[],
   is_enabled: true,
   is_default: false,
 })
@@ -1232,6 +1524,7 @@ const navSections = [
   { key: 'quota' as Section, label: 'Quota', icon: Gauge },
   { key: 'models' as Section, label: 'Models', icon: Zap },
   { key: 'chatops' as Section, label: 'ChatOps', icon: TerminalSquare },
+  { key: 'cli' as Section, label: 'OpenCode CLI', icon: TerminalSquare },
   { key: 'settings' as Section, label: 'Settings', icon: Settings2 },
 ]
 
@@ -1252,6 +1545,8 @@ const sectionSubtitle = computed(() => {
       return 'The models exposed by each configured provider.'
     case 'chatops':
       return 'The operational tools the assistant can run on this server.'
+    case 'cli':
+      return 'Connect a model provider by API key and run the OpenCode CLI directly.'
     case 'settings':
       return 'Model providers and assistant configuration.'
     default:
@@ -1280,6 +1575,10 @@ const availableModels = computed(() => {
   return fallback ? fallback.models || [] : []
 })
 
+const connectPreset = computed(
+  () => providerPresets.value.find((preset) => preset.id === connectForm.preset_id) || null
+)
+
 function formatNumber(value: number) {
   return Number(value || 0).toLocaleString('en-US')
 }
@@ -1305,6 +1604,10 @@ function switchSection(key: Section) {
   if (key === 'chatops') loadChatops()
   if (key === 'skills') loadSkills()
   if (key === 'settings') loadSettings()
+  if (key === 'cli') {
+    loadAgentProviders()
+    loadAgentCli()
+  }
 }
 
 async function loadOverview() {
@@ -1373,6 +1676,130 @@ async function loadAgent() {
   agentForm.timeout = status.timeout || agentForm.timeout
 }
 
+// ------------------------------------------------------- OpenCode CLI
+async function loadProviderPresets() {
+  const res = await apiFetch<any>('/ai/providers/presets')
+  providerPresets.value = res.presets || []
+}
+
+async function loadAgentProviders() {
+  const res = await apiFetch<any>('/ai/agent/providers')
+  agentProviders.value = res.providers || []
+}
+
+async function loadAgentCli() {
+  const res = await apiFetch<any>('/ai/agent/cli')
+  cliInfo.value = { ...cliInfo.value, ...res }
+  cliWorkspaces.value = res.workspaces || []
+  cliModels.value = res.models || []
+  const current = cliForm.working_dir
+  const exists = cliWorkspaces.value.find((ws: any) => ws.path === current)
+  if (!exists) {
+    const fallback = cliWorkspaces.value.find((ws: any) => ws.exists) || cliWorkspaces.value[0]
+    cliForm.working_dir = fallback ? fallback.path : current
+  }
+}
+
+async function connectAgentProvider() {
+  if (!connectForm.preset_id) return
+  busy.value = 'agent'
+  error.value = ''
+  try {
+    const preset = connectPreset.value
+    const models = connectForm.models
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    const modelList = models.length ? models : preset?.models || []
+    let providerId = connectForm.provider_id
+    if (!providerId) {
+      const created = await apiFetch<any>('/ai/providers', {
+        method: 'POST',
+        body: {
+          name: preset?.label || connectForm.preset_id,
+          kind: preset?.kind === 'anthropic' ? 'anthropic' : 'openai',
+          base_url: connectForm.base_url.trim() || preset?.base_url || '',
+          api_key: connectForm.api_key.trim(),
+          default_model: modelList[0] || '',
+          models: modelList,
+        },
+      })
+      providerId = created.id
+    }
+    await apiFetch(`/ai/providers/${providerId}/agent/connect`, {
+      method: 'POST',
+      body: {
+        preset_id: connectForm.preset_id,
+        api_key: connectForm.api_key.trim(),
+        base_url: connectForm.base_url.trim(),
+        models: modelList,
+      },
+    })
+    connectForm.api_key = ''
+    connectForm.base_url = ''
+    connectForm.models = ''
+    await Promise.all([loadAgentProviders(), loadAgentCli(), loadProviders()])
+    notify('The gateway is connected to the OpenCode agent')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function disconnectAgentProvider(entry: any) {
+  if (!confirm(`Disconnect "${entry.preset_label || entry.name}" from the OpenCode agent?`)) return
+  busy.value = 'agent'
+  try {
+    await apiFetch(`/ai/providers/${entry.provider_id}/agent/disconnect`, { method: 'POST' })
+    await Promise.all([loadAgentProviders(), loadAgentCli(), loadProviders()])
+    notify('The gateway was disconnected')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function runCli(command: 'models' | 'run') {
+  busy.value = 'cli'
+  error.value = ''
+  try {
+    const res = await apiFetch<any>('/ai/agent/cli/run', {
+      method: 'POST',
+      body: {
+        command,
+        prompt: cliForm.prompt,
+        model: cliForm.model,
+        agent: cliForm.agent,
+        working_dir: cliForm.working_dir,
+      },
+    })
+    cliResult.value = { returncode: res.returncode, elapsed_seconds: res.elapsed_seconds }
+    cliOutput.value = res.output || '(no output)'
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function saveAgentModel() {
+  busy.value = 'agent'
+  try {
+    await apiFetch('/ai/agent', {
+      method: 'PUT',
+      body: { model: cliForm.model },
+    })
+    await loadAgent()
+    notify('The agent now uses this model')
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    busy.value = ''
+  }
+}
+
 async function loadSettings() {
   const s = await apiFetch<any>('/ai/settings')
   settingsForm.system_prompt = s.system_prompt || ''
@@ -1408,6 +1835,8 @@ async function loadAll() {
       loadLocalModels(),
       loadAgent(),
       loadDownloads(),
+      loadProviderPresets(),
+      loadAgentProviders(),
     ])
   } catch (e: any) {
     fail(e)
@@ -1520,13 +1949,25 @@ function openProviderModal(provider: any = null) {
   editingProviderId.value = provider?.id ?? null
   providerForm.name = provider?.name || ''
   providerForm.kind = provider?.kind || 'anthropic'
+  providerForm.preset_id = provider?.agent?.preset_id || ''
   providerForm.api_key = ''
   providerForm.base_url = provider?.base_url || ''
   providerForm.default_model = provider?.default_model || ''
+  providerForm.models = provider?.models || []
   providerForm.is_enabled = provider?.is_enabled ?? true
   providerForm.is_default = provider?.is_default ?? false
   showApiKey.value = false
   showProviderModal.value = true
+}
+
+function applyProviderPreset() {
+  const preset = providerPresets.value.find((item) => item.id === providerForm.preset_id)
+  if (!preset) return
+  if (!providerForm.name.trim()) providerForm.name = preset.label
+  providerForm.kind = preset.kind === 'anthropic' ? 'anthropic' : 'openai'
+  providerForm.base_url = preset.base_url || ''
+  providerForm.models = preset.models || []
+  if (!providerForm.default_model) providerForm.default_model = (preset.models || [])[0] || ''
 }
 
 async function saveProvider() {
@@ -1541,6 +1982,7 @@ async function saveProvider() {
       kind: providerForm.kind,
       base_url: providerForm.base_url.trim(),
       default_model: providerForm.default_model.trim(),
+      models: providerForm.models || [],
       is_enabled: providerForm.is_enabled,
       is_default: providerForm.is_default,
     }
