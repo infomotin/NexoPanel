@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -46,6 +47,11 @@ AGENT_CONFIG_FILE = AGENT_HOME / ".config" / "opencode" / "opencode.json"
 # The environment file with the server password (and the local engine key).
 AGENT_ENV_FILE = Path(os.environ.get("NEXOPANEL_AGENT_ENV_FILE", "/etc/nexopanel/agent.env"))
 
+# The environment file of the local inference engine.  The systemd unit of the
+# agent loads it as well, so the agent and the CLI see the same key of the
+# local model.
+LLM_ENV_FILE = Path(os.environ.get("NEXOPANEL_LLM_ENV_FILE", "/etc/nexopanel/llm.env"))
+
 # The systemd unit that runs the agent.
 AGENT_SERVICE_UNIT = "nexopanel-opencode.service"
 
@@ -71,12 +77,32 @@ CLI_COMMANDS: tuple[str, ...] = ("version", "help", "models", "run")
 # The maximum amount of CLI output the panel keeps.
 CLI_OUTPUT_MAX_BYTES = 512 * 1024
 
+# Small local models sometimes mistake a coding task for a web-research task.
+# The CLI guidance keeps them in the selected source tree while still allowing
+# an explicit request for current internet information.
+LOCAL_MODEL_TASK_GUIDANCE = (
+    "Work directly in the local repository. Inspect the relevant files before "
+    "making a change. Do not use web search unless the task explicitly asks "
+    "for current internet information. If the requested change is clear, "
+    "complete it and briefly report what changed."
+)
+
 # The maximum runtime of a CLI invocation.
 CLI_TIMEOUT_SECONDS = 600
 
 # The ANSI escape sequences the CLI writes to the terminal. They are removed
 # before the output is shown in the panel.
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# The session id of the OpenCode CLI has to look like a session id of the
+# agent: it starts with "ses" and carries only characters that are safe in a
+# file name and in a command line.
+SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]{1,64}$")
+
+# The moment of the last request that needed the agent.  The service is
+# stopped again when the agent was idle for the configured time.
+_last_activity: float = 0.0
+_idle_task: asyncio.Task[None] | None = None
 
 
 def strip_ansi(text: str) -> str:
@@ -97,9 +123,24 @@ def read_agent_env() -> dict[str, str]:
     The file is written by the privileged daemon.  A value that had to be
     quoted is unquoted here, so the panel and the agent see the same value.
     """
+    return _read_env_file(AGENT_ENV_FILE)
+
+
+def read_llm_env() -> dict[str, str]:
+    """Read ``/etc/nexopanel/llm.env`` into a dictionary.
+
+    The file carries the key of the local inference engine.  The systemd unit
+    of the agent loads it, so the agent and the CLI reach the local model
+    with the same credentials.
+    """
+    return _read_env_file(LLM_ENV_FILE)
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    """Read a ``KEY=value`` environment file into a dictionary."""
     values: dict[str, str] = {}
     try:
-        raw = AGENT_ENV_FILE.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8")
     except OSError:
         return values
     for line in raw.splitlines():
@@ -437,6 +478,9 @@ def cli_info() -> dict[str, Any]:
             version = lines[0] if lines else ""
         except Exception:  # noqa: BLE001 - a broken binary is reported as "unknown"
             version = ""
+    env = read_agent_env()
+    host = env.get("OPENCODE_HOST") or DEFAULT_HOST
+    port = env.get("OPENCODE_PORT") or str(DEFAULT_PORT)
     return {
         "installed": installed,
         "binary": str(AGENT_BINARY),
@@ -444,11 +488,18 @@ def cli_info() -> dict[str, Any]:
         "home": str(AGENT_HOME),
         "config_file": str(AGENT_CONFIG_FILE),
         "env_file": str(AGENT_ENV_FILE),
+        "llm_env_file": str(LLM_ENV_FILE),
         "service_unit": AGENT_SERVICE_UNIT,
         "commands": list(CLI_COMMANDS),
         "working_dir": DEFAULT_WORKING_DIR,
         "model": configured_agent_model(),
         "providers": connected_providers(),
+        # The agent serves its own web interface.  It only listens on the
+        # loopback interface unless the operator changed the unit.
+        "web_host": host,
+        "web_port": port,
+        "web_url": f"http://{host}:{port}/",
+        "loopback_only": host in {"127.0.0.1", "::1", "localhost"},
     }
 
 
@@ -456,7 +507,9 @@ def cli_environment() -> dict[str, str]:
     """The environment of a CLI invocation.
 
     The agent's environment file is read as well, so the CLI sees exactly the
-    same provider keys as the running agent.
+    same provider keys as the running agent.  The environment file of the
+    local inference engine is read too: without its key the CLI cannot reach
+    the local model and every run fails with "Invalid API Key".
     """
     environment = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -469,15 +522,38 @@ def cli_environment() -> dict[str, str]:
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
+    environment.update(read_llm_env())
     environment.update(read_agent_env())
     return environment
 
 
-def cli_argv(command: str, *, model: str = "", agent: str = "") -> list[str]:
+def prepare_cli_prompt(prompt: str, model: str = "") -> str:
+    """Prepare the prompt of a direct CLI run.
+
+    The local model is intentionally small, so it receives a short grounding
+    instruction before the operator's task. Cloud models and an explicitly
+    selected provider keep the prompt unchanged.
+    """
+    raw = (prompt or "").strip()
+    provider_id, _, _ = (model or "").partition("/")
+    if provider_id in {"", LOCAL_PROVIDER_ID}:
+        return f"{LOCAL_MODEL_TASK_GUIDANCE}\n\n{raw}".strip()
+    return raw
+
+
+def cli_argv(
+    command: str,
+    *,
+    model: str = "",
+    agent: str = "",
+    session_id: str = "",
+) -> list[str]:
     """The argument vector of an allowlisted CLI command.
 
     The CLI runs in its own private server (``--standalone``) so a panel
     invocation never collides with the background service of another user.
+    A session id turns the one-shot invocation into a conversation: the
+    agent continues the session with its context.
     """
     name = (command or "").strip().lower()
     if name not in CLI_COMMANDS:
@@ -491,6 +567,8 @@ def cli_argv(command: str, *, model: str = "", agent: str = "") -> list[str]:
     if name == "models":
         return ["models", "--standalone"]
     argv = ["run", "--standalone"]
+    if session_id:
+        argv.extend(["--session", session_id])
     if model:
         argv.extend(["--model", model])
     if agent:
@@ -506,6 +584,7 @@ async def run_cli(
     agent: str = "",
     working_dir: str = DEFAULT_WORKING_DIR,
     timeout: int = CLI_TIMEOUT_SECONDS,
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Run the OpenCode CLI directly.
 
@@ -516,19 +595,22 @@ async def run_cli(
 
     The command is restricted to a small allowlist and the prompt is passed
     through stdin, so an operator input can never turn into a shell command.
+    A session id keeps the context of the agent between two runs.
     """
     if not agent_installed():
         raise AgentError("The OpenCode CLI is not installed on this host.")
-    argv = cli_argv(command, model=model, agent=agent)
+    session = validate_session_id(session_id)
+    argv = cli_argv(command, model=model, agent=agent, session_id=session)
     directory = Path(working_dir or DEFAULT_WORKING_DIR)
     if not directory.is_dir():
         raise AgentError(f"The working directory does not exist: {directory}")
 
     stdin_data = ""
     if argv[0] == "run":
-        stdin_data = (prompt or "").strip()
-        if not stdin_data:
+        raw_prompt = (prompt or "").strip()
+        if not raw_prompt:
             raise AgentError("A prompt is required for the run command.")
+        stdin_data = prepare_cli_prompt(raw_prompt, model)
 
     started = time.monotonic()
     try:
@@ -561,10 +643,33 @@ async def run_cli(
         "command": command,
         "argv": argv,
         "working_dir": str(directory),
+        "session_id": session,
         "returncode": process.returncode or 0,
         "output": output,
         "elapsed_seconds": round(time.monotonic() - started, 3),
     }
+
+
+def validate_session_id(session_id: str) -> str:
+    """Check a session id of the OpenCode agent.
+
+    The id is handed to the CLI as an argument, so it is restricted to the
+    characters the agent itself uses.  An empty id means "a new session".
+    """
+    value = (session_id or "").strip()
+    if not value:
+        return ""
+    if not SESSION_ID_RE.match(value):
+        raise AgentError(
+            "The session id is invalid: it has to start with 'ses_' and may "
+            "only carry letters, digits, '-' and '_'."
+        )
+    return value
+
+
+def new_session_id() -> str:
+    """A fresh session id for a conversation with the agent."""
+    return f"ses_{secrets.token_hex(8)}"
 
 
 # ---------------------------------------------------------------------------
@@ -657,6 +762,139 @@ def _unwrap(payload: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# The lifecycle of the service
+# ---------------------------------------------------------------------------
+def mark_activity() -> None:
+    """Remember that the agent was used a moment ago."""
+    global _last_activity
+    _last_activity = time.monotonic()
+
+
+def idle_seconds() -> float:
+    """How long the agent was idle."""
+    if not _last_activity:
+        return 0.0
+    return round(time.monotonic() - _last_activity, 1)
+
+
+async def _systemctl(action: str) -> tuple[bool, str]:
+    """Run ``systemctl <action> <unit>`` through the privileged daemon."""
+    from app.services.executor import get_node_executor
+
+    executor = get_node_executor()
+    result = await executor.run_command(
+        ["/bin/systemctl", action, AGENT_SERVICE_UNIT], timeout=60
+    )
+    message = (result.stderr or result.stdout or "").strip()
+    return bool(result.ok), message[:400]
+
+
+async def ensure_running(timeout: int | None = None) -> tuple[bool, str]:
+    """Make sure the agent is up and return whether it answers.
+
+    The agent runs on demand: a request that needs it starts the service and
+    waits until it answers.  A service that is not installed or that cannot
+    be started is reported with the reason.
+    """
+    if not agent_available():
+        return False, "The OpenCode agent is not installed on this host."
+
+    mark_activity()
+    current = await status()
+    if current.get("running"):
+        # The agent is already up: the idle timer runs as well, so a service
+        # that was started by hand is stopped again when it was not used.
+        schedule_idle_stop()
+        return True, ""
+
+    if not settings.AI_AGENT_AUTOSTART:
+        return False, (
+            "The OpenCode agent is stopped. Start it in AI -> Settings "
+            "(or enable the automatic start)."
+        )
+
+    limit = max(5, int(timeout or settings.AI_AGENT_START_TIMEOUT))
+    ok, message = await _systemctl("start")
+    if not ok:
+        return False, f"The OpenCode agent could not be started: {message}"
+
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1.0)
+        current = await status()
+        if current.get("running"):
+            mark_activity()
+            schedule_idle_stop()
+            return True, ""
+    return False, (
+        f"The OpenCode agent did not answer within {limit} seconds."
+    )
+
+
+async def stop_agent(reason: str = "") -> tuple[bool, str]:
+    """Stop the agent service."""
+    ok, message = await _systemctl("stop")
+    if ok:
+        mark_activity()
+    return ok, message
+
+
+def schedule_idle_stop() -> None:
+    """Stop the agent again when it was not used for a while.
+
+    The task lives in the panel process: it waits for the idle timeout and
+    stops the service when nothing used the agent in the meantime.  A second
+    request replaces the pending task, so the timer always starts with the
+    last request.
+    """
+    global _idle_task
+    timeout = max(0, int(settings.AI_AGENT_IDLE_STOP_SECONDS))
+    if timeout <= 0:
+        return
+    if _idle_task is not None and not _idle_task.done():
+        return
+
+    async def _idle_watch() -> None:
+        try:
+            while True:
+                await asyncio.sleep(min(timeout, 60))
+                if idle_seconds() < timeout:
+                    continue
+                current = await status()
+                if not current.get("running"):
+                    return
+                ok, message = await _systemctl("stop")
+                if ok:
+                    mark_activity()
+                return
+        except asyncio.CancelledError:  # pragma: no cover - shutdown
+            return
+
+    try:
+        _idle_task = asyncio.create_task(_idle_watch())
+    except RuntimeError:  # pragma: no cover - no event loop
+        _idle_task = None
+
+
+async def stop_when_idle_on_startup() -> None:
+    """Stop an agent that was left running when the panel was restarted.
+
+    The agent is a service that belongs to a request.  If the panel was
+    restarted while the agent was up, the agent would keep running until the
+    next request stops it - so the timer is started here as well.
+    """
+    if not settings.AI_AGENT_AUTOSTART:
+        return
+    if not agent_available():
+        return
+    current = await status()
+    if not current.get("running"):
+        return
+    mark_activity()
+    schedule_idle_stop()
+
+
+# ---------------------------------------------------------------------------
 # Status
 # ---------------------------------------------------------------------------
 async def status() -> dict[str, Any]:
@@ -679,6 +917,12 @@ async def status() -> dict[str, Any]:
         "skills": [],
         "providers": [],
         "detail": "",
+        # The agent runs on demand: a request that needs it starts the
+        # service, and the service is stopped again when it was idle.
+        "autostart": bool(settings.AI_AGENT_AUTOSTART),
+        "idle_stop_seconds": int(settings.AI_AGENT_IDLE_STOP_SECONDS),
+        "idle_seconds": idle_seconds(),
+        "on_demand": bool(settings.AI_AGENT_AUTOSTART),
     }
 
     if not result["installed"]:
@@ -691,7 +935,12 @@ async def status() -> dict[str, Any]:
             result["running"] = True
             result["version"] = str(info.get("version") or "")
     except Exception as exc:  # noqa: BLE001 - an absent agent is not an error
-        result["detail"] = f"The OpenCode agent is not reachable: {exc}"
+        result["detail"] = (
+            "The OpenCode agent is stopped. It is started automatically when "
+            "a request needs it."
+            if settings.AI_AGENT_AUTOSTART
+            else f"The OpenCode agent is not reachable: {exc}"
+        )
         return result
 
     try:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
+from app.core.config import settings
 from app.services import ai_skills
 from app.services.ai_agent import (
     COMPACT_SYSTEM_PROMPT,
@@ -565,6 +566,117 @@ def test_agent_env_parsing(tmp_path, monkeypatch):
     assert ai_opencode.agent_password() == "secret"
 
 
+def test_cli_environment_carries_the_key_of_the_local_engine(tmp_path, monkeypatch):
+    """The CLI needs the key of the local model - without it every run fails."""
+    agent_env = tmp_path / "agent.env"
+    agent_env.write_text("OPENCODE_SERVER_PASSWORD=secret\n")
+    llm_env = tmp_path / "llm.env"
+    llm_env.write_text("LLM_API_KEY=engine-key\nLLM_PORT=8091\n")
+    monkeypatch.setattr(ai_opencode, "AGENT_ENV_FILE", agent_env)
+    monkeypatch.setattr(ai_opencode, "LLM_ENV_FILE", llm_env)
+
+    environment = ai_opencode.cli_environment()
+    assert environment["LLM_API_KEY"] == "engine-key"
+    assert environment["OPENCODE_SERVER_PASSWORD"] == "secret"
+    assert environment["HOME"] == str(ai_opencode.AGENT_HOME)
+
+
+def test_cli_session_ids_are_validated():
+    assert ai_opencode.validate_session_id("") == ""
+    assert ai_opencode.validate_session_id("ses_abc123") == "ses_abc123"
+    for invalid in ("abc", "ses_", "ses_a b", "ses_a;rm -rf /", "x" * 100):
+        with pytest.raises(ai_opencode.AgentError):
+            ai_opencode.validate_session_id(invalid)
+    assert ai_opencode.new_session_id().startswith("ses_")
+
+
+def test_cli_argv_carries_the_session():
+    argv = ai_opencode.cli_argv("run", session_id="ses_abc", model="p/m", agent="build")
+    assert "--session" in argv
+    assert argv[argv.index("--session") + 1] == "ses_abc"
+    assert argv[argv.index("--model") + 1] == "p/m"
+
+
+@pytest.mark.asyncio
+async def test_ensure_running_starts_the_agent_on_demand(monkeypatch):
+    """A request that needs the agent starts the stopped service."""
+    calls: list[list[str]] = []
+    states = [{"running": False}, {"running": True}]
+
+    async def fake_status():
+        return states.pop(0) if len(states) > 1 else {"running": True}
+
+    async def fake_systemctl(action):
+        calls.append(["systemctl", action])
+        return True, ""
+
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+    monkeypatch.setattr(ai_opencode, "status", fake_status)
+    monkeypatch.setattr(ai_opencode, "_systemctl", fake_systemctl)
+    monkeypatch.setattr(ai_opencode, "schedule_idle_stop", lambda: None)
+
+    ok, detail = await ai_opencode.ensure_running(timeout=5)
+    assert ok is True
+    assert detail == ""
+    assert calls == [["systemctl", "start"]]
+
+
+@pytest.mark.asyncio
+async def test_ensure_running_reports_a_service_that_cannot_start(monkeypatch):
+    async def fake_status():
+        return {"running": False}
+
+    async def fake_systemctl(action):
+        return False, "Failed to start nexopanel-opencode.service"
+
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+    monkeypatch.setattr(ai_opencode, "status", fake_status)
+    monkeypatch.setattr(ai_opencode, "_systemctl", fake_systemctl)
+
+    ok, detail = await ai_opencode.ensure_running(timeout=5)
+    assert ok is False
+    assert "could not be started" in detail
+
+
+@pytest.mark.asyncio
+async def test_ensure_running_refuses_without_the_autostart(monkeypatch):
+    """Without the automatic start the operator has to start the agent."""
+    calls: list[list[str]] = []
+
+    async def fake_status():
+        return {"running": False}
+
+    async def fake_systemctl(action):
+        calls.append(["systemctl", action])
+        return True, ""
+
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+    monkeypatch.setattr(ai_opencode, "status", fake_status)
+    monkeypatch.setattr(ai_opencode, "_systemctl", fake_systemctl)
+    monkeypatch.setattr(ai_opencode.settings, "AI_AGENT_AUTOSTART", False)
+
+    ok, detail = await ai_opencode.ensure_running(timeout=5)
+    assert ok is False
+    assert "stopped" in detail.lower()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_status_reports_the_on_demand_behaviour(monkeypatch):
+    async def fake_get(path, timeout=10.0):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+    monkeypatch.setattr(ai_opencode, "_get", fake_get)
+
+    state = await ai_opencode.status()
+    assert state["running"] is False
+    assert state["on_demand"] is True
+    assert state["autostart"] is True
+    assert state["idle_stop_seconds"] == ai_opencode.settings.AI_AGENT_IDLE_STOP_SECONDS
+    assert "stopped" in state["detail"].lower()
+
+
 def test_agent_headers_use_basic_auth(monkeypatch):
     monkeypatch.setattr(ai_opencode, "agent_password", lambda: "secret")
     headers = ai_opencode.agent_headers()
@@ -639,14 +751,15 @@ async def test_agent_endpoints_require_authentication(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_agent_settings_can_be_changed(client: AsyncClient, admin_headers):
+    work_path = str(settings.WEB_ROOT_BASE)
     resp = await client.put(
         "/api/v1/ai/agent",
         headers=admin_headers,
-        json={"working_dir": "/var/www", "agent": "plan", "timeout": 300},
+        json={"working_dir": work_path, "agent": "plan", "timeout": 300},
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["working_dir"] == "/var/www"
+    assert body["working_dir"] == work_path
     assert body["agent"] == "plan"
     assert body["timeout"] == 300
 

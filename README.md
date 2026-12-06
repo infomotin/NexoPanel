@@ -27,6 +27,31 @@ NexoPanel manages a single Linux host (`localhost`) in this release. Every domai
 
 ---
 
+## AI Section: the OpenCode CLI Agent
+
+The AI page (`/ai`) bundles the local inference engine (llama.cpp), the
+cloud providers and the **OpenCode CLI** — a real coding agent that runs on
+the host, owns its own sessions, tools and skills, and edits the code of the
+applications of this panel.
+
+* **The interface:** the section **OpenCode CLI** is the console of the agent:
+  it shows the installed binary, the configuration and the connected gateways,
+  and runs the CLI directly inside the panel — in the workspace of the agent,
+  in the source tree of a deployment or in the root of a hosted application.
+  A *session* keeps the context of the agent between two runs.
+* **On demand:** the agent service (`nexopanel-opencode.service`) is **stopped
+  while nothing needs it**. A request that needs it — a chat in Full Agentic
+  Mode or the self-test — starts the service and waits until it answers; when
+  the agent was idle for 15 minutes, the panel stops it again. The state is
+  visible in the UI (*Running* / *Stopped · on demand*).
+* **Install:** `sudo bash scripts/install.sh --with-llm --with-agent` installs
+  the engine and the agent. The agent stays stopped until a request needs it;
+  `--enable` starts it with the host instead.
+
+The details are in [`docs/ai-opencode-cli.md`](docs/ai-opencode-cli.md).
+
+---
+
 ## Application Hosting Plane
 
 The panel hosts real applications, not only vhosts. Every site owns its domains, its

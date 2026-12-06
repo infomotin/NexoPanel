@@ -26,6 +26,15 @@ async def lifespan(_app: FastAPI):
     async with AsyncSessionLocal() as db:
         await seed_defaults(db)
     await start_scheduler()
+    # The OpenCode agent runs on demand.  If it was left running when the
+    # panel was restarted, the idle timer is started again, so the agent
+    # does not stay up forever.
+    try:
+        from app.services import ai_opencode
+
+        await ai_opencode.stop_when_idle_on_startup()
+    except Exception:  # noqa: BLE001 - the agent is optional
+        pass
     try:
         yield
     finally:

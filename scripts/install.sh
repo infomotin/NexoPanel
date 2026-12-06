@@ -378,11 +378,14 @@ if [[ "$INSTALL_LLM" == "1" ]]; then
 fi
 
 # 11. Optional: the OpenCode CLI agent (full agentic mode). It runs on the
-#     loopback interface and drives the local model with its own tools.
+#     loopback interface and drives the local model with its own tools. The
+#     agent is installed stopped: the panel starts it when a request needs it
+#     and stops it again when it was idle.
 if [[ "$INSTALL_AGENT" == "1" ]]; then
   log "Installing the OpenCode agent..."
   if [[ -x "${NEXOPANEL_HOME}/scripts/install-agent.sh" ]]; then
     "${NEXOPANEL_HOME}/scripts/install-agent.sh" || err "The OpenCode agent could not be installed."
+    log "The agent runs on demand - AI -> Settings -> 'Agentic Engine' starts and stops it."
   else
     err "scripts/install-agent.sh is missing from ${NEXOPANEL_HOME}/scripts."
   fi

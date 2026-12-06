@@ -6,9 +6,15 @@ set -euo pipefail
 # "full agentic mode" of the AI section: it owns its own sessions, tools
 # (read, edit, shell, grep, web fetch) and skills.
 #
-#   sudo ./scripts/install-agent.sh
+#   sudo ./scripts/install-agent.sh              # install it, stopped
+#   sudo ./scripts/install-agent.sh --start      # install it and start it
+#   sudo ./scripts/install-agent.sh --enable     # install it and start it at boot
 #   sudo ./scripts/install-agent.sh --version v2.4.5
 #   sudo ./scripts/install-agent.sh --port 4097 --workspace /var/www
+#
+# The agent is stopped by default: the panel starts it when a request needs
+# it and stops it again when it was idle.  Use --enable for a host that
+# should always run the agent.
 #
 # The agent talks to the local llama.cpp engine; run scripts/install-llm.sh
 # first (or use "scripts/install.sh --with-llm --with-agent").
@@ -22,6 +28,12 @@ AGENT_WORKSPACE="/var/lib/nexopanel/workspace"
 # The source trees of the deployed applications. The coding agent may edit
 # them, so a redeployment ships the changes it made.
 DEPLOYMENT_WORKSPACE="${NEXOPANEL_DEPLOYMENT_WORKSPACE:-/var/lib/nexopanel/deployments}"
+# The application roots managed by the hosting plane. They are listed as
+# writable sandbox paths so an operator can attach a hosted application to
+# the coding agent. Unix ownership still decides which files the agent may
+# actually change.
+HOSTING_APP_ROOT="${NEXOPANEL_HOSTING_APP_ROOT:-/srv/apps}"
+WEB_ROOT_BASE="${NEXOPANEL_WEB_ROOT_BASE:-/var/www}"
 
 OPENCODE_VERSION="${OPENCODE_VERSION:-v2.4.5}"
 OPENCODE_ARCHIVE="opencode-linux-x64.tar.gz"
@@ -29,6 +41,9 @@ OPENCODE_URL="https://github.com/anomalyco/opencode/releases/download/${OPENCODE
 
 OPENCODE_HOST="127.0.0.1"
 OPENCODE_PORT="4097"
+
+START_NOW=0
+ENABLE_AT_BOOT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,6 +58,15 @@ while [[ $# -gt 0 ]]; do
     --workspace)
       AGENT_WORKSPACE="$2"
       shift 2
+      ;;
+    --start)
+      START_NOW=1
+      shift
+      ;;
+    --enable)
+      ENABLE_AT_BOOT=1
+      START_NOW=1
+      shift
       ;;
     *)
       shift
@@ -139,8 +163,14 @@ Environment=XDG_CACHE_HOME=${AGENT_HOME}/.cache
 EnvironmentFile=-/etc/nexopanel/agent.env
 EnvironmentFile=-/etc/nexopanel/llm.env
 ExecStart=${AGENT_BINARY} serve --hostname \${OPENCODE_HOST} --port \${OPENCODE_PORT}
-Restart=always
+# The agent runs on demand: a crash is repaired, but a deliberate stop stays
+# stopped.  The panel starts the service when a request needs it.
+Restart=on-failure
 RestartSec=5
+# A stop sends SIGTERM: the agent ends with the status 143, which is a
+# successful stop and not a failure of the unit.
+SuccessExitStatus=143
+TimeoutStopSec=20
 LimitNOFILE=65536
 
 # Hardening: the agent needs its own home and the working directory it may
@@ -151,7 +181,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${AGENT_HOME} ${AGENT_WORKSPACE} ${DEPLOYMENT_WORKSPACE}
+ReadWritePaths=${AGENT_HOME} ${AGENT_WORKSPACE} ${DEPLOYMENT_WORKSPACE} -${HOSTING_APP_ROOT} -${WEB_ROOT_BASE}
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -167,18 +197,34 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
-log "Enabling and starting nexopanel-opencode..."
-systemctl enable nexopanel-opencode.service >/dev/null 2>&1 || true
-systemctl restart nexopanel-opencode.service
 
-log "Waiting for the agent to come up..."
-for _ in $(seq 1 30); do
-  if curl -fsS --max-time 2 -u "opencode:${OPENCODE_PASSWORD_VALUE}" \
-    "http://${OPENCODE_HOST}:${OPENCODE_PORT}/api/info" >/dev/null 2>&1; then
-    log "The agent is up on http://${OPENCODE_HOST}:${OPENCODE_PORT}."
-    break
-  fi
-  sleep 2
-done
+if [[ "$ENABLE_AT_BOOT" -eq 1 ]]; then
+  log "Enabling nexopanel-opencode (the agent starts with the host)..."
+  systemctl enable nexopanel-opencode.service >/dev/null 2>&1 || true
+else
+  # The agent is started by the panel when a request needs it, so the unit
+  # must not come up with the host.
+  systemctl disable nexopanel-opencode.service >/dev/null 2>&1 || true
+fi
+
+if [[ "$START_NOW" -eq 1 ]]; then
+  log "Starting nexopanel-opencode..."
+  systemctl restart nexopanel-opencode.service
+
+  log "Waiting for the agent to come up..."
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 2 -u "opencode:${OPENCODE_PASSWORD_VALUE}" \
+      "http://${OPENCODE_HOST}:${OPENCODE_PORT}/api/info" >/dev/null 2>&1; then
+      log "The agent is up on http://${OPENCODE_HOST}:${OPENCODE_PORT}."
+      break
+    fi
+    sleep 2
+  done
+else
+  # The agent stays stopped until the panel needs it.
+  systemctl stop nexopanel-opencode.service >/dev/null 2>&1 || true
+  log "The agent is installed and stopped - the panel starts it when a request needs it."
+  log "Use 'systemctl start nexopanel-opencode' (or --start) to run it permanently."
+fi
 
 log "Done. Open the AI section in the panel -> Settings to enable Full Agentic Mode."

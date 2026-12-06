@@ -181,6 +181,7 @@ class CliRunRequest(BaseModel):
     agent: str = Field(default="", max_length=64)
     working_dir: str = Field(default="", max_length=512)
     timeout: int = Field(default=300, ge=10, le=600)
+    session_id: str = Field(default="", max_length=80)
 
 
 # --------------------------------------------------------------------------
@@ -1343,9 +1344,14 @@ async def update_agent(
 
     if body.working_dir is not None:
         directory = body.working_dir.strip()
-        if directory and not directory.startswith("/"):
-            raise HTTPException(status_code=400, detail="The working directory must be absolute.")
-        settings_row.agent_working_dir = directory or ai_opencode.DEFAULT_WORKING_DIR
+        if directory:
+            try:
+                validated = ai_agent_providers.validate_working_directory(directory)
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            settings_row.agent_working_dir = str(validated)
+        else:
+            settings_row.agent_working_dir = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
     if body.model is not None:
         try:
             model = ai_providers.validate_model_reference(body.model)
@@ -1392,6 +1398,11 @@ async def control_agent(
     result = await executor.run_command(
         ["/bin/systemctl", action, ai_opencode.AGENT_SERVICE_UNIT], timeout=90
     )
+    if action == "start":
+        # A request that starts the agent by hand counts as activity, so the
+        # agent is not stopped again while it is in use.
+        ai_opencode.mark_activity()
+        ai_opencode.schedule_idle_stop()
     status = await ai_opencode.status()
 
     await record_audit_event(
@@ -1426,6 +1437,16 @@ async def agent_self_test(
 ) -> dict[str, Any]:
     """Run a tiny agentic task to verify that the agent works end to end."""
     import time as _time
+
+    # The self-test is a request that needs the agent, so the service is
+    # started on demand.
+    started, detail = await ai_opencode.ensure_running()
+    if not started:
+        return {
+            "ok": False,
+            "detail": detail or "The OpenCode agent is not running.",
+            "agent": await ai_opencode.status(),
+        }
 
     status = await ai_opencode.status()
     if not status["running"]:
@@ -1631,11 +1652,19 @@ async def get_agent_cli(
                 "model": local_model,
             }
         )
+    agent = await ai_opencode.status()
     return {
         **info,
         "workspaces": directories,
         "models": models,
         "providers": connected,
+        # The state of the service: the CLI itself runs standalone, but the
+        # agent service is what the web interface and the agentic chat use.
+        "service_running": bool(agent.get("running")),
+        "service_detail": str(agent.get("detail") or ""),
+        "autostart": bool(agent.get("autostart")),
+        "idle_stop_seconds": int(agent.get("idle_stop_seconds") or 0),
+        "web_url": str(info.get("web_url") or ""),
     }
 
 
@@ -1675,7 +1704,10 @@ async def run_agent_cli(
         if not ai_providers.MODEL_ID_RE.match(model_id):
             raise HTTPException(status_code=400, detail="The model id is invalid.")
 
+    session_id = body.session_id.strip()
     try:
+        if session_id:
+            session_id = ai_opencode.validate_session_id(session_id)
         result = await ai_opencode.run_cli(
             command=body.command,
             prompt=body.prompt,
@@ -1683,6 +1715,7 @@ async def run_agent_cli(
             agent=agent,
             working_dir=str(directory),
             timeout=body.timeout,
+            session_id=session_id,
         )
     except ai_opencode.AgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1698,6 +1731,7 @@ async def run_agent_cli(
             "command": result["command"],
             "model": model,
             "agent": agent,
+            "session_id": result.get("session_id") or "",
             "returncode": result["returncode"],
             "elapsed_seconds": result["elapsed_seconds"],
         },
@@ -1880,7 +1914,15 @@ async def update_ai_settings(
     if body.agentic_mode is not None:
         settings_row.agentic_mode = body.agentic_mode
     if body.agent_working_dir is not None:
-        settings_row.agent_working_dir = body.agent_working_dir.strip()
+        directory = body.agent_working_dir.strip()
+        if directory:
+            try:
+                validated = ai_agent_providers.validate_working_directory(directory)
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            settings_row.agent_working_dir = str(validated)
+        else:
+            settings_row.agent_working_dir = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
     if body.agent_model is not None:
         settings_row.agent_model = body.agent_model.strip()
     if body.agent_name is not None:

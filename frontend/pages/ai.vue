@@ -8,7 +8,7 @@
           <span>AI</span>
           <span class="ml-auto px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[9px] font-bold">v{{ moduleVersion }}</span>
         </div>
-        <p class="text-[10px] text-slate-500 mt-0.5 font-medium">Chat · Skills · Quota · Models · ChatOps</p>
+        <p class="text-[10px] text-slate-500 mt-0.5 font-medium">Chat · Skills · Quota · Models · ChatOps · OpenCode CLI · Settings</p>
         <div class="flex items-center gap-1.5 mt-2">
           <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-bold">FREE</span>
           <span class="px-1.5 py-0.5 rounded bg-slate-800 text-white text-[9px] font-bold">PRO</span>
@@ -98,10 +98,16 @@
             <span
               v-if="activeSection === 'chat' && settingsForm.agentic_mode"
               class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px] font-semibold"
-              title="Full Agentic Mode: the OpenCode CLI agent answers with its own tools."
+              :title="agentStatus.running
+                ? 'Full Agentic Mode: the OpenCode CLI agent answers with its own tools.'
+                : 'Full Agentic Mode: the agent is stopped and is started automatically when you send a message.'"
             >
               <TerminalSquare class="w-3 h-3" />
               <span>Agentic</span>
+              <span
+                v-if="!agentStatus.running"
+                class="px-1 rounded bg-amber-100 text-amber-700 text-[9px] font-bold uppercase"
+              >starts on demand</span>
             </span>
           </div>
           <p class="text-[11px] text-slate-500 mt-0.5">{{ sectionSubtitle }}</p>
@@ -605,35 +611,39 @@
 
       <!-- ======================= OPENCODE CLI ======================= -->
       <div v-else-if="activeSection === 'cli'" class="flex-1 overflow-y-auto p-5 space-y-4">
-        <!-- Provider connectivity -->
+        <!-- Cloud model gateways -->
         <div class="np-card overflow-hidden">
-          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
+          <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex flex-wrap items-center justify-between gap-2">
             <span class="flex items-center gap-2">
               <Plug class="w-3.5 h-3.5 text-emerald-600" />
-              <span>Provider connectivity</span>
+              <span>Cloud model gateways</span>
               <span
                 class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
                 :class="agentProviders.length ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
               >{{ agentProviders.length }} connected</span>
+              <span
+                v-if="cliInfo.model"
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-violet-100 text-violet-700"
+              >Local model ready</span>
             </span>
             <div class="flex items-center gap-1.5">
-              <button @click="loadAgentProviders" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the connected providers">
+              <button @click="loadAgentProviders" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the connected gateways">
                 <RefreshCw class="w-3.5 h-3.5" />
                 <span>Refresh</span>
               </button>
-              <button @click="openProviderModal()" class="np-btn-secondary">
+              <button @click="showAgentConnectForm = !showAgentConnectForm" class="np-btn-secondary">
                 <Plus class="w-3.5 h-3.5" />
-                <span>New provider</span>
+                <span>{{ showAgentConnectForm ? 'Close' : 'Add gateway' }}</span>
               </button>
             </div>
           </div>
 
-          <div class="p-4 space-y-3 border-b border-slate-200">
+          <div v-if="showAgentConnectForm" class="p-4 space-y-3 border-b border-slate-200 bg-slate-50/40">
             <p class="text-[10px] text-slate-500">
-              Connect a gateway with its API key. The key is encrypted in the panel database and written into the
-              agent's environment file - it never lands in <span class="font-mono">opencode.json</span>.
+              The API key is encrypted and stored in the agent environment. It is never written to
+              <span class="font-mono">opencode.json</span>.
             </p>
-            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-2">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label class="block">
                 <span class="text-[10px] font-semibold text-slate-600">Gateway</span>
                 <select v-model="connectForm.preset_id" class="np-input mt-1">
@@ -664,6 +674,7 @@
                     type="button"
                     @click="showApiKey = !showApiKey"
                     class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    :title="showApiKey ? 'Hide API key' : 'Show API key'"
                   >
                     <EyeOff v-if="showApiKey" class="w-3.5 h-3.5" />
                     <Eye v-else class="w-3.5 h-3.5" />
@@ -674,15 +685,15 @@
                 <span class="text-[10px] font-semibold text-slate-600">Base URL (optional)</span>
                 <input v-model="connectForm.base_url" class="np-input mt-1 font-mono text-[10px]" placeholder="Use the gateway default" />
               </label>
-              <label class="block">
+              <label class="block sm:col-span-2">
                 <span class="text-[10px] font-semibold text-slate-600">Models (comma separated)</span>
                 <input v-model="connectForm.models" class="np-input mt-1 font-mono text-[10px]" placeholder="Use the gateway defaults" />
               </label>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <button @click="connectAgentProvider" :disabled="busy === 'agent' || !connectForm.preset_id" class="np-btn-primary">
                 <Plug class="w-3.5 h-3.5" />
-                <span>Connect to the agent</span>
+                <span>Connect gateway</span>
               </button>
               <span v-if="connectPreset" class="text-[10px] text-slate-500 truncate">
                 {{ connectPreset.base_url || 'Custom endpoint' }} · {{ (connectPreset.models || []).length }} models ·
@@ -691,43 +702,48 @@
             </div>
           </div>
 
-          <div v-if="!agentProviders.length" class="p-6 text-center text-[11px] text-slate-500">
-            No gateway is connected to the coding agent yet. Pick one above and paste its API key.
+          <div v-if="!agentProviders.length" class="px-4 py-4 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+            <span>No cloud gateway is connected. The local model remains available for the coding agent.</span>
+            <button v-if="!showAgentConnectForm" @click="showAgentConnectForm = true" class="text-emerald-700 hover:underline font-semibold">
+              Connect a gateway
+            </button>
           </div>
-          <table v-else class="np-table w-full">
-            <thead>
-              <tr>
-                <th>Gateway</th>
-                <th>Agent id</th>
-                <th>Endpoint</th>
-                <th>Models</th>
-                <th>Key</th>
-                <th class="text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="entry in agentProviders" :key="entry.provider_id">
-                <td class="font-semibold text-slate-800">
-                  {{ entry.preset_label || entry.name }}
-                  <span class="block text-[10px] font-normal text-slate-400">{{ entry.preset_id }}</span>
-                </td>
-                <td class="font-mono text-[10px] text-slate-600">{{ entry.agent_provider_id }}</td>
-                <td class="font-mono text-[10px] text-slate-500 truncate max-w-[220px]" :title="entry.base_url">{{ entry.base_url || '—' }}</td>
-                <td class="text-[11px] text-slate-600">{{ (entry.models || []).length }}</td>
-                <td>
-                  <span
-                    class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
-                    :class="entry.has_key ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'"
-                  >{{ entry.has_key ? 'Stored' : 'Missing' }}</span>
-                </td>
-                <td class="text-right">
-                  <button @click="disconnectAgentProvider(entry)" class="text-slate-500 hover:text-rose-600" title="Disconnect">
-                    <Trash2 class="w-3.5 h-3.5 inline" />
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-else class="overflow-x-auto">
+            <table class="np-table w-full">
+              <thead>
+                <tr>
+                  <th>Gateway</th>
+                  <th>Agent id</th>
+                  <th>Endpoint</th>
+                  <th>Models</th>
+                  <th>Key</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="entry in agentProviders" :key="entry.provider_id">
+                  <td class="font-semibold text-slate-800">
+                    {{ entry.preset_label || entry.name }}
+                    <span class="block text-[10px] font-normal text-slate-400">{{ entry.preset_id }}</span>
+                  </td>
+                  <td class="font-mono text-[10px] text-slate-600">{{ entry.agent_provider_id }}</td>
+                  <td class="font-mono text-[10px] text-slate-500 truncate max-w-[220px]" :title="entry.base_url">{{ entry.base_url || '—' }}</td>
+                  <td class="text-[11px] text-slate-600">{{ (entry.models || []).length }}</td>
+                  <td>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                      :class="entry.has_key ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'"
+                    >{{ entry.has_key ? 'Stored' : 'Missing' }}</span>
+                  </td>
+                  <td class="text-right">
+                    <button @click="disconnectAgentProvider(entry)" class="text-slate-500 hover:text-rose-600" title="Disconnect">
+                      <Trash2 class="w-3.5 h-3.5 inline" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <!-- Direct CLI access -->
@@ -735,7 +751,7 @@
           <div class="px-4 py-2.5 border-b border-slate-200 font-semibold text-xs flex items-center justify-between">
             <span class="flex items-center gap-2">
               <TerminalSquare class="w-3.5 h-3.5 text-violet-600" />
-              <span>Direct CLI access</span>
+              <span>OpenCode CLI console</span>
               <span
                 class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
                 :class="cliInfo.installed ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'"
@@ -746,15 +762,15 @@
                 <RefreshCw class="w-3.5 h-3.5" />
                 <span>Refresh</span>
               </button>
-              <button @click="runCli('models')" :disabled="busy === 'cli' || !cliInfo.installed" class="np-btn-secondary">
+              <button @click="runCli('models')" :disabled="busy === 'cli' || !cliInfo.installed || !selectedWorkPath || !selectedWorkPath.exists" class="np-btn-secondary">
                 <Search class="w-3.5 h-3.5" />
                 <span>List models</span>
               </button>
             </div>
           </div>
 
-          <div class="p-4 space-y-3">
-            <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2">
+          <div class="p-4 space-y-4">
+            <div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
               <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
                 <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Binary</div>
                 <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.binary">{{ cliInfo.binary || '—' }}</div>
@@ -764,33 +780,44 @@
                 <div class="text-[11px] font-semibold text-slate-800">{{ cliInfo.version || '—' }}</div>
               </div>
               <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
+                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Local model</div>
+                <div class="text-[11px] font-semibold text-slate-800 truncate" :title="cliInfo.model">{{ cliInfo.model || 'Not configured' }}</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
                 <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Service</div>
                 <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.service_unit">{{ cliInfo.service_unit || '—' }}</div>
               </div>
-              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
-                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Model</div>
-                <div class="text-[11px] font-semibold text-slate-800 truncate" :title="cliInfo.model">{{ cliInfo.model || '—' }}</div>
-              </div>
-              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
-                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Config</div>
-                <div class="text-[11px] font-semibold text-slate-800 font-mono truncate" :title="cliInfo.config_file">{{ cliInfo.config_file || '—' }}</div>
-              </div>
-              <div class="rounded border border-slate-200 bg-slate-50/60 p-2.5">
-                <div class="text-[9px] font-bold uppercase tracking-wide text-slate-400">Gateways</div>
-                <div class="text-[11px] font-semibold text-slate-800">{{ (cliInfo.providers || []).length }} connected</div>
-              </div>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <label class="block">
-                <span class="text-[10px] font-semibold text-slate-600">Working directory</span>
-                <select v-model="cliForm.working_dir" class="np-input mt-1">
-                  <option v-for="ws in cliWorkspaces" :key="ws.path" :value="ws.path">
-                    {{ ws.label }}{{ ws.exists ? '' : ' (missing)' }}
-                  </option>
-                </select>
-                <p class="text-[10px] text-slate-400 mt-1 truncate" :title="cliForm.working_dir">{{ cliForm.working_dir }}</p>
-              </label>
+            <div class="rounded border border-slate-200 p-3 space-y-2">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <label for="cli-work-path" class="block text-[11px] font-semibold text-slate-700">Work path</label>
+                  <p class="text-[10px] text-slate-500 mt-0.5">
+                    Choose the source folder of a deployment or hosted application.
+                  </p>
+                </div>
+                <span
+                  v-if="selectedWorkPath"
+                  class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                  :class="selectedWorkPath.exists ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'"
+                >{{ selectedWorkPath.exists ? (selectedWorkPath.status || 'Ready') : 'Missing' }}</span>
+              </div>
+              <select id="cli-work-path" v-model="cliForm.working_dir" class="np-input">
+                <option value="" disabled>Select a source folder…</option>
+                <optgroup v-for="group in workPathGroups" :key="group.kind" :label="group.label">
+                  <option
+                    v-for="path in group.paths"
+                    :key="path.path"
+                    :value="path.path"
+                    :disabled="!path.exists"
+                  >{{ path.label }}{{ path.exists ? '' : ' (missing)' }}</option>
+                </optgroup>
+              </select>
+              <p class="text-[10px] text-slate-400 truncate" :title="cliForm.working_dir">{{ cliForm.working_dir || 'No work path selected' }}</p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label class="block">
                 <span class="text-[10px] font-semibold text-slate-600">Model</span>
                 <select v-model="cliForm.model" class="np-input mt-1 font-mono text-[10px]">
@@ -809,6 +836,24 @@
               </label>
             </div>
 
+            <div class="flex flex-wrap items-end gap-2">
+              <label class="block flex-1 min-w-[220px]">
+                <span class="text-[10px] font-semibold text-slate-600">Session</span>
+                <input
+                  v-model="cliForm.session_id"
+                  class="np-input mt-1 font-mono text-[10px]"
+                  placeholder="ses_... - an empty field starts a new session"
+                />
+                <p class="text-[10px] text-slate-400 mt-1">
+                  The same session keeps the context of the agent between two runs.
+                </p>
+              </label>
+              <button @click="newCliSession" class="np-btn-secondary" title="Start a new session">
+                <Plus class="w-3.5 h-3.5" />
+                <span>New session</span>
+              </button>
+            </div>
+
             <div>
               <label class="block text-[11px] font-semibold text-slate-700 mb-1">Prompt</label>
               <textarea
@@ -819,18 +864,27 @@
               ></textarea>
             </div>
 
-            <div class="flex items-center gap-2">
-              <button @click="runCli('run')" :disabled="busy === 'cli' || !cliInfo.installed || !cliForm.prompt.trim()" class="np-btn-primary">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                @click="runCli('run')"
+                :disabled="busy === 'cli' || !cliInfo.installed || !cliForm.prompt.trim() || !selectedWorkPath || !selectedWorkPath.exists"
+                class="np-btn-primary"
+              >
                 <Loader2 v-if="busy === 'cli'" class="w-3.5 h-3.5 animate-spin" />
                 <Send v-else class="w-3.5 h-3.5" />
-                <span>Run in the CLI</span>
+                <span>Run task</span>
               </button>
-              <button @click="saveAgentModel" :disabled="busy === 'agent'" class="np-btn-secondary" title="Use this model for the agent sessions">
+              <button
+                @click="saveAgentDefaults"
+                :disabled="busy === 'agent' || !selectedWorkPath || !selectedWorkPath.exists"
+                class="np-btn-secondary"
+                title="Use this source folder and model as the defaults for agent chats"
+              >
                 <Check class="w-3.5 h-3.5" />
-                <span>Use as the agent model</span>
+                <span>Save for agent sessions</span>
               </button>
               <span class="text-[10px] text-slate-500">
-                The CLI runs with the panel's own permissions inside the selected directory. Every run is audited.
+                The selected source becomes the agent workspace. Every run is audited.
               </span>
             </div>
 
@@ -839,9 +893,50 @@
                 <span class="text-[10px] font-bold uppercase tracking-wide text-slate-400">Console</span>
                 <span class="text-[10px] font-mono text-slate-400">
                   exit {{ cliResult.returncode }} · {{ cliResult.elapsed_seconds }}s
+                  <template v-if="cliResult.session_id"> · {{ cliResult.session_id }}</template>
                 </span>
               </div>
               <pre class="text-[11px] font-mono text-slate-100 whitespace-pre-wrap break-words max-h-96 overflow-y-auto">{{ cliOutput }}</pre>
+            </div>
+
+            <!-- The service behind the agentic mode and the web interface -->
+            <div class="rounded border border-slate-200 bg-slate-50/60 p-3 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-[11px] font-semibold text-slate-700">
+                  The agent service
+                  <span
+                    class="ml-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
+                    :class="cliInfo.service_running ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'"
+                  >{{ cliInfo.service_running ? 'Running' : (cliInfo.autostart ? 'Stopped · on demand' : 'Stopped') }}</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    v-if="cliInfo.installed"
+                    @click="controlAgent(cliInfo.service_running ? 'stop' : 'start')"
+                    :disabled="busy === 'agent'"
+                    class="np-btn-secondary"
+                  >
+                    <Power class="w-3.5 h-3.5" />
+                    <span>{{ cliInfo.service_running ? 'Stop' : 'Start' }}</span>
+                  </button>
+                  <button @click="switchSection('chat')" class="np-btn-secondary" title="Talk to the agent in the chat">
+                    <MessageSquare class="w-3.5 h-3.5" />
+                    <span>Talk to the agent</span>
+                  </button>
+                </div>
+              </div>
+              <p class="text-[10px] text-slate-500">
+                The service owns the sessions of the agentic chat and serves the web interface of
+                OpenCode on <span class="font-mono">{{ cliInfo.web_url || '—' }}</span>.
+                <template v-if="cliInfo.loopback_only">
+                  It only listens on the loopback interface, so the browser of the panel reaches it
+                  through the panel itself.
+                </template>
+                <template v-else>
+                  It listens on a public interface - protect it with a firewall rule and a
+                  certificate.
+                </template>
+              </p>
             </div>
           </div>
         </div>
@@ -858,7 +953,7 @@
               <span
                 class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase"
                 :class="agentStatus.running ? 'bg-emerald-100 text-emerald-700' : agentStatus.installed ? 'bg-amber-100 text-amber-700' : 'bg-slate-200 text-slate-500'"
-              >{{ agentStatus.running ? 'Running' : agentStatus.installed ? 'Stopped' : 'Not installed' }}</span>
+              >{{ agentStatus.running ? 'Running' : agentStatus.installed ? (agentStatus.on_demand ? 'Stopped · on demand' : 'Stopped') : 'Not installed' }}</span>
             </span>
             <div class="flex items-center gap-1.5">
               <button @click="loadAgent" :disabled="busy === 'agent'" class="np-btn-secondary" title="Refresh the agent status">
@@ -887,10 +982,23 @@
                 <RefreshCw class="w-3.5 h-3.5" />
                 <span>Restart</span>
               </button>
+              <button @click="switchSection('cli')" class="np-btn-secondary" title="Open the OpenCode CLI">
+                <TerminalSquare class="w-3.5 h-3.5" />
+                <span>Open the CLI</span>
+              </button>
             </div>
           </div>
 
           <div class="p-4 space-y-3">
+            <div class="rounded border border-violet-200 bg-violet-50/60 px-3 py-2 text-[10px] text-violet-800">
+              <span class="font-semibold">The agent runs on demand.</span>
+              It is stopped while nothing needs it, a request that needs the agent
+              (a chat in Full Agentic Mode, the self-test) starts the service and it is
+              stopped again after
+              <span class="font-semibold">{{ Math.round((agentStatus.idle_stop_seconds || 0) / 60) || 15 }}</span>
+              minutes without a request.
+            </div>
+
             <label class="flex items-start gap-2 cursor-pointer">
               <input v-model="settingsForm.agentic_mode" type="checkbox" class="rounded mt-0.5" />
               <span>
@@ -923,8 +1031,21 @@
 
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <label class="block">
-                <span class="text-[10px] font-semibold text-slate-600">Working directory</span>
-                <input v-model="agentForm.working_dir" class="np-input mt-1 font-mono text-[10px]" />
+                <span class="text-[10px] font-semibold text-slate-600">Default work path</span>
+                <select v-model="agentForm.working_dir" class="np-input mt-1 font-mono text-[10px]">
+                  <option
+                    v-if="agentForm.working_dir && !cliWorkspaces.some((path) => path.path === agentForm.working_dir)"
+                    :value="agentForm.working_dir"
+                  >Current path · {{ agentForm.working_dir }}</option>
+                  <optgroup v-for="group in workPathGroups" :key="group.kind" :label="group.label">
+                    <option
+                      v-for="path in group.paths"
+                      :key="path.path"
+                      :value="path.path"
+                      :disabled="!path.exists"
+                    >{{ path.label }}{{ path.exists ? '' : ' (missing)' }}</option>
+                  </optgroup>
+                </select>
               </label>
               <label class="block">
                 <span class="text-[10px] font-semibold text-slate-600">Agent</span>
@@ -1452,6 +1573,7 @@ const agentForm = reactive({
 // The OpenCode CLI section: the provider connectivity and the direct CLI.
 const providerPresets = ref<any[]>([])
 const agentProviders = ref<any[]>([])
+const showAgentConnectForm = ref(false)
 const connectForm = reactive({
   preset_id: '',
   provider_id: null as number | null,
@@ -1475,12 +1597,13 @@ const cliInfo = ref<any>({
 const cliWorkspaces = ref<any[]>([])
 const cliModels = ref<any[]>([])
 const cliOutput = ref('')
-const cliResult = ref<any>({ returncode: 0, elapsed_seconds: 0 })
+const cliResult = ref<any>({ returncode: 0, elapsed_seconds: 0, session_id: '' })
 const cliForm = reactive({
   working_dir: '',
   model: '',
   agent: 'build',
   prompt: '',
+  session_id: '',
 })
 
 const settingsForm = reactive({
@@ -1546,7 +1669,7 @@ const sectionSubtitle = computed(() => {
     case 'chatops':
       return 'The operational tools the assistant can run on this server.'
     case 'cli':
-      return 'Connect a model provider by API key and run the OpenCode CLI directly.'
+      return 'Run the coding agent against an application source folder.'
     case 'settings':
       return 'Model providers and assistant configuration.'
     default:
@@ -1579,6 +1702,32 @@ const connectPreset = computed(
   () => providerPresets.value.find((preset) => preset.id === connectForm.preset_id) || null
 )
 
+const workPathGroups = computed(() => {
+  const labels: Record<string, string> = {
+    workspace: 'General',
+    deployment: 'Deployment sources',
+    application: 'Application sources',
+  }
+  const order = ['workspace', 'deployment', 'application']
+  const grouped = new Map<string, any[]>()
+  for (const path of cliWorkspaces.value) {
+    const kind = path.kind || 'workspace'
+    if (!grouped.has(kind)) grouped.set(kind, [])
+    grouped.get(kind)!.push(path)
+  }
+  return Array.from(grouped.entries())
+    .sort(([left], [right]) => {
+      const leftIndex = order.indexOf(left)
+      const rightIndex = order.indexOf(right)
+      return (leftIndex < 0 ? 99 : leftIndex) - (rightIndex < 0 ? 99 : rightIndex)
+    })
+    .map(([kind, paths]) => ({ kind, label: labels[kind] || 'Other sources', paths }))
+})
+
+const selectedWorkPath = computed(
+  () => cliWorkspaces.value.find((path) => path.path === cliForm.working_dir) || null
+)
+
 function formatNumber(value: number) {
   return Number(value || 0).toLocaleString('en-US')
 }
@@ -1603,7 +1752,11 @@ function switchSection(key: Section) {
   if (key === 'models') loadModels()
   if (key === 'chatops') loadChatops()
   if (key === 'skills') loadSkills()
-  if (key === 'settings') loadSettings()
+  if (key === 'settings') {
+    loadSettings()
+    loadAgent()
+    loadAgentWorkPaths()
+  }
   if (key === 'cli') {
     loadAgentProviders()
     loadAgentCli()
@@ -1674,6 +1827,8 @@ async function loadAgent() {
   agentForm.working_dir = status.working_dir || agentForm.working_dir
   agentForm.agent = status.agent || agentForm.agent
   agentForm.timeout = status.timeout || agentForm.timeout
+  cliForm.working_dir = status.working_dir || cliForm.working_dir
+  if (status.agent_model !== undefined) cliForm.model = status.agent_model || ''
 }
 
 // ------------------------------------------------------- OpenCode CLI
@@ -1687,17 +1842,25 @@ async function loadAgentProviders() {
   agentProviders.value = res.providers || []
 }
 
+function applyWorkPaths(paths: any[]) {
+  cliWorkspaces.value = Array.isArray(paths) ? paths : []
+  const preferred = cliForm.working_dir || agentForm.working_dir
+  const current = cliWorkspaces.value.find((path: any) => path.path === preferred)
+  if (current) return
+  const fallback = cliWorkspaces.value.find((path: any) => path.exists) || cliWorkspaces.value[0]
+  if (fallback) cliForm.working_dir = fallback.path
+}
+
+async function loadAgentWorkPaths() {
+  const res = await apiFetch<any>('/ai/agent/workspaces')
+  applyWorkPaths(res.workspaces || [])
+}
+
 async function loadAgentCli() {
   const res = await apiFetch<any>('/ai/agent/cli')
   cliInfo.value = { ...cliInfo.value, ...res }
-  cliWorkspaces.value = res.workspaces || []
+  applyWorkPaths(res.workspaces || [])
   cliModels.value = res.models || []
-  const current = cliForm.working_dir
-  const exists = cliWorkspaces.value.find((ws: any) => ws.path === current)
-  if (!exists) {
-    const fallback = cliWorkspaces.value.find((ws: any) => ws.exists) || cliWorkspaces.value[0]
-    cliForm.working_dir = fallback ? fallback.path : current
-  }
 }
 
 async function connectAgentProvider() {
@@ -1738,6 +1901,7 @@ async function connectAgentProvider() {
     connectForm.api_key = ''
     connectForm.base_url = ''
     connectForm.models = ''
+    showAgentConnectForm.value = false
     await Promise.all([loadAgentProviders(), loadAgentCli(), loadProviders()])
     notify('The gateway is connected to the OpenCode agent')
   } catch (e: any) {
@@ -1773,10 +1937,16 @@ async function runCli(command: 'models' | 'run') {
         model: cliForm.model,
         agent: cliForm.agent,
         working_dir: cliForm.working_dir,
+        session_id: cliForm.session_id,
       },
     })
-    cliResult.value = { returncode: res.returncode, elapsed_seconds: res.elapsed_seconds }
+    cliResult.value = {
+      returncode: res.returncode,
+      elapsed_seconds: res.elapsed_seconds,
+      session_id: res.session_id || cliForm.session_id || '',
+    }
     cliOutput.value = res.output || '(no output)'
+    if (res.session_id) cliForm.session_id = res.session_id
   } catch (e: any) {
     fail(e)
   } finally {
@@ -1784,15 +1954,32 @@ async function runCli(command: 'models' | 'run') {
   }
 }
 
-async function saveAgentModel() {
+// A new session: the agent starts with an empty context.
+function newCliSession() {
+  const random = Math.random().toString(16).slice(2, 10)
+  cliForm.session_id = `ses_np${random}`
+  cliOutput.value = ''
+  cliResult.value = { returncode: 0, elapsed_seconds: 0, session_id: cliForm.session_id }
+  notify('A new CLI session is ready')
+}
+
+async function saveAgentDefaults() {
+  if (!selectedWorkPath.value?.exists) return
   busy.value = 'agent'
+  error.value = ''
   try {
     await apiFetch('/ai/agent', {
       method: 'PUT',
-      body: { model: cliForm.model },
+      body: {
+        working_dir: cliForm.working_dir,
+        model: cliForm.model,
+        agent: cliForm.agent,
+      },
     })
+    agentForm.working_dir = cliForm.working_dir
+    agentForm.agent = cliForm.agent
     await loadAgent()
-    notify('The agent now uses this model')
+    notify('The source folder, model and agent were saved for agent sessions')
   } catch (e: any) {
     fail(e)
   } finally {
@@ -1834,6 +2021,7 @@ async function loadAll() {
       loadEngine(),
       loadLocalModels(),
       loadAgent(),
+      loadAgentWorkPaths(),
       loadDownloads(),
       loadProviderPresets(),
       loadAgentProviders(),
@@ -2198,6 +2386,8 @@ async function controlAgent(action: string) {
     if (res.agent) agentStatus.value = { ...agentStatus.value, ...res.agent }
     if (res.ok) notify(`The agent: ${action} succeeded`)
     else error.value = res.stderr || `The agent could not be ${action}ed.`
+    // The CLI console shows the state of the service as well.
+    await loadAgentCli()
   } catch (e: any) {
     fail(e)
   } finally {

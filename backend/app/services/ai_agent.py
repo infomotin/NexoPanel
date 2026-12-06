@@ -546,6 +546,12 @@ async def run_agent_chat(
     agent = (settings_row.agent_name or "").strip() or "build"
     timeout = max(60, min(int(settings_row.agent_timeout or 900), 3600))
 
+    # The agent runs on demand: a chat that needs it starts the service
+    # first, so the operator does not have to start it by hand.
+    started, detail = await ai_opencode.ensure_running()
+    if not started:
+        raise ProviderError(detail or "The OpenCode agent is not available.")
+
     try:
         result = await ai_opencode.run_agent(
             session_id=agent_session_id,
@@ -556,6 +562,8 @@ async def run_agent_chat(
             agent=agent,
             timeout=timeout,
         )
+        # The run counts as activity, so the idle timer starts again.
+        ai_opencode.mark_activity()
     except ai_opencode.AgentError as exc:
         raise ProviderError(f"The OpenCode agent failed: {exc}") from exc
     except Exception as exc:  # noqa: BLE001 - surfaced as a provider error

@@ -97,6 +97,13 @@ class Settings(BaseSettings):
     # default AI engine whenever it is installed on the host.
     LOCAL_ENGINE_ENABLED: bool = True
 
+    # The OpenCode CLI agent runs on demand: the service is stopped while
+    # nothing needs it, a request that needs the agent starts it and it is
+    # stopped again after the idle timeout.
+    AI_AGENT_AUTOSTART: bool = True
+    AI_AGENT_IDLE_STOP_SECONDS: int = 900
+    AI_AGENT_START_TIMEOUT: int = 60
+
     # The OpenCode CLI agent (full agentic mode). It is used whenever it is
     # installed on the host and the operator enabled agentic mode.
     AGENT_ENGINE_ENABLED: bool = True
