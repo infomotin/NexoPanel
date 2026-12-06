@@ -19,6 +19,12 @@ REBUILD_FRONTEND=0
 INSTALL_LLM=0
 INSTALL_AGENT=0
 
+# The versions of PHP the hosting plane may offer.  The panel only offers a
+# version that is really installed, so every version that should be
+# selectable has to be provisioned here.  The packages are taken from the
+# repositories of the host - no third-party repository is added silently.
+PHP_VERSIONS="${NEXOPANEL_PHP_VERSIONS:-}"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
@@ -107,6 +113,25 @@ apt-get install -y -q \
   ufw fail2ban \
   certbot python3 python3-venv python3-pip
 
+# The additional PHP versions of the hosting plane.  A version that is not in
+# the repositories of this host is reported, never installed from an unknown
+# source.
+if [[ -n "$PHP_VERSIONS" ]]; then
+  for version in ${PHP_VERSIONS//,/ }; do
+    [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || continue
+    if dpkg-query -W -f='${Status}' "php${version}-fpm" 2>/dev/null | grep -q "ok installed"; then
+      log "PHP ${version}-fpm is already installed"
+      continue
+    fi
+    if apt-cache show "php${version}-fpm" >/dev/null 2>&1; then
+      log "Installing php${version}-fpm..."
+      apt-get install -y -q "php${version}-fpm" || log "php${version}-fpm could not be installed"
+    else
+      log "php${version}-fpm is not in the repositories of this host - skipped"
+    fi
+  done
+fi
+
 # 3. Create unprivileged system user & directories
 if ! id -u nexopanel >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin nexopanel
@@ -131,6 +156,24 @@ chown vmail:vmail /var/mail/vhosts
 chmod 0750 /var/mail/vhosts
 chown root:nexopanel "$NEXOPANEL_ETC"
 chmod 750 "$NEXOPANEL_ETC"
+
+# The roots of the application hosting plane.  The applications live in their
+# own root with their own Linux account, the logs of every application are
+# collected per application and the runner of the Python units is installed
+# by the privileged daemon into /usr/lib/nexopanel.  The roots themselves stay
+# traversable - the application root and the log directory of an application
+# are private to its account.
+mkdir -p /srv/apps /var/log/panel /usr/lib/nexopanel /run/php
+chown root:root /srv/apps /var/log/panel /usr/lib/nexopanel
+chmod 0755 /srv/apps /var/log/panel /usr/lib/nexopanel /run/php
+
+# The web root of the ACME HTTP-01 challenge.  Every vhost of the hosting
+# plane publishes this directory, so a single site answers the validation
+# request of every domain of the host.
+mkdir -p /var/www/_letsencrypt/.well-known/acme-challenge
+chown -R www-data:www-data /var/www/_letsencrypt
+chmod 0755 /var/www/_letsencrypt /var/www/_letsencrypt/.well-known
+chmod 0755 /var/www/_letsencrypt/.well-known/acme-challenge
 
 if [[ ! -f "${NEXOPANEL_ETC}/master.key" ]]; then
   python3 -c 'import secrets, base64; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())' > "${NEXOPANEL_ETC}/master.key"
@@ -343,6 +386,14 @@ if [[ "$INSTALL_AGENT" == "1" ]]; then
   else
     err "scripts/install-agent.sh is missing from ${NEXOPANEL_HOME}/scripts."
   fi
+fi
+
+# 12. Report the state of the application hosting plane.  The script only
+#     reports - it never changes the host.
+if [[ -f "${NEXOPANEL_HOME}/scripts/verify-hosting.sh" ]]; then
+  log "Checking the application hosting plane..."
+  bash "${NEXOPANEL_HOME}/scripts/verify-hosting.sh" || \
+    log "The hosting plane reported failed checks - run scripts/verify-hosting.sh for the details"
 fi
 
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"

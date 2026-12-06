@@ -27,6 +27,64 @@ NexoPanel manages a single Linux host (`localhost`) in this release. Every domai
 
 ---
 
+## Application Hosting Plane
+
+The panel hosts real applications, not only vhosts. Every site owns its domains, its
+runtime, its certificate, its database and its Linux account.
+
+* **Domains:** any hostname is accepted — every TLD and ccTLD, deep subdomains,
+  internationalised names (punycode) and wildcards. There is no list of allowed
+  suffixes. A site has one primary domain and any number of additional domains
+  (alias, `301` redirect or `302` redirect). A domain that collides with the
+  primary domain, an alias or the wildcard coverage of another site is refused.
+  One site of the host can be the **default server** (catch-all): it answers
+  every request for a host name that no other site owns.
+* **nginx and SNI:** the server block of a site lives in
+  `/etc/nginx/sites-available/<slug>.conf` and serves the domains of the site on
+  port 80 and 443. The ACME HTTP-01 challenge is answered from the shared web
+  root `/var/www/_letsencrypt/.well-known/acme-challenge/`.
+* **PHP:** every application gets its own pool in
+  `/etc/php/<VER>/fpm/pool.d/<slug>.conf` and its own socket
+  `/run/php/php<VER>-fpm-<slug>.sock`. The version of a site can be switched
+  without an interruption: the new pool is validated (`php-fpm<VER> -t`) and
+  only then nginx is switched over — a rejected configuration restores the
+  previous one.
+* **Python:** WSGI and ASGI applications run in their own virtual environment
+  (`/srv/apps/<slug>/venv`) under the systemd template `panel-py@<slug>.service`.
+  The socket of the application lives in `/run/apps/<slug>/app.sock`; the server
+  modes are `gunicorn_wsgi`, `gunicorn_asgi` and `uvicorn_asgi` (with the
+  systemd socket activation).
+* **SSL:** `http01`, `dns01` (wildcards, through the hook of the panel) and
+  `custom` certificates. The optional redirect to HTTPS and HSTS belong to the
+  site.
+* **Databases:** the MariaDB/MySQL instances of the host are discovered, every
+  site is bound to one instance and gets its own database with a
+  least-privilege account. The connection parameters are written to
+  `/srv/apps/<slug>/.env` (mode `0640`).
+* **Isolation:** every application runs under its own Linux account
+  (`panel-<slug>`) in its own root, keeps its logs in `/var/log/panel/<slug>/`
+  and is never writable by the web server account.
+
+The UI of the plane is the **Websites** page (`/websites`), the API lives under
+`/api/v1/websites`. The detailed documentation is in
+[`docs/hosting-plane.md`](docs/hosting-plane.md) and
+[`docs/hosting-plane-upgrade.md`](docs/hosting-plane-upgrade.md).
+
+#### Checking the state of a host
+
+```bash
+sudo bash scripts/verify-hosting.sh
+```
+
+The script only reports: it verifies that nginx accepts the configuration, that
+every site is enabled, that every PHP pool validates and that every socket is
+isolated, that the Python applications are active, that the accounts, the
+directories and the log directories exist, and that no document root is
+writable by the web server account. It is the same check suite that runs
+behind `GET /api/v1/websites/{id}/health`.
+
+---
+
 ## Security & Defensive Engineering
 * **Zero Shell Interpolation:** All system binaries are executed via `asyncio.create_subprocess_exec` with explicit argument arrays and strict Pydantic/allowlist validation.
 * **Privilege Separation:** The FastAPI worker runs as unprivileged `nexopanel`, delegating privileged file writes and service reloads to `nexopanel_daemon.py` over a `0600` Unix domain socket.
@@ -79,6 +137,24 @@ scp dist/nexopanel-1.0.0-linux.tar.gz root@your-server:/root/
 tar -xzf nexopanel-1.0.0-linux.tar.gz && cd nexopanel-1.0.0 && sudo bash scripts/install.sh
 ```
 
+The installer provisions the application hosting plane as well: the roots of
+the applications (`/srv/apps`), the log directories (`/var/log/panel`), the
+runner directory of the Python units (`/usr/lib/nexopanel`) and the web root
+of the ACME challenge (`/var/www/_letsencrypt/.well-known/acme-challenge`).
+At the end it reports the state of the plane with `scripts/verify-hosting.sh`.
+
+The panel only offers a PHP version that is really installed on the host. The
+distributions ship one version; additional versions are installed from the
+repositories of the host before or during the installation:
+
+```bash
+# 8.2 and 8.3 from the repositories that are configured on the host
+sudo NEXOPANEL_PHP_VERSIONS="8.2 8.3" bash scripts/install.sh
+```
+
+No third-party repository is added automatically — a version that is not in the
+repositories of the host is reported and skipped.
+
 ### Updating an existing installation
 
 The checkout under `/opt/nexopanel` is owned by `root` while the panel service runs as the unprivileged `nexopanel` user, so a plain `git pull` from that account fails with *"detected dubious ownership"*. Update as root instead:
@@ -87,4 +163,27 @@ The checkout under `/opt/nexopanel` is owned by `root` while the panel service r
 sudo bash /opt/nexopanel/scripts/update.sh
 ```
 
-This fast-forwards `main`, rebuilds the Nuxt bundle and restarts `nexopanel`/`nexopanel-daemon`. The dashboard also shows an update banner (with recent upstream commits) whenever the installed commit differs from the GitHub `main` branch.
+This fast-forwards `main`, updates the bundle of the frontend (it is part of the
+repository), re-applies the dependencies and the directories of the hosting
+plane and restarts `nexopanel`/`nexopanel-daemon`. The dashboard also shows an
+update banner (with recent upstream commits) whenever the installed commit
+differs from the GitHub `main` branch.
+
+The updater never discards local work silently: a checkout with modified
+tracked files is reported and the update is refused. Commit or stash the
+changes first, or discard them explicitly:
+
+```bash
+sudo bash /opt/nexopanel/scripts/update.sh --force   # discards local changes
+sudo bash /opt/nexopanel/scripts/update.sh --full    # re-runs the whole installer
+sudo bash /opt/nexopanel/scripts/update.sh --help    # all options
+```
+
+Untracked files are never touched by the update, so they do not block it.
+After the update the state of the application hosting plane is reported again
+with `scripts/verify-hosting.sh`.
+
+On the servers of this installation the same scripts are also available under
+`~/Script/` as `update`, `install` and `verify-hosting.sh` — they call the
+scripts of the checkout, so they always match the installed application.
+
