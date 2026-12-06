@@ -58,10 +58,16 @@ async def provision_database(
         sql = mariadb_sql(
             f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET {charset}; "
             f"CREATE USER IF NOT EXISTS '{db_user}'@'{db_host}' IDENTIFIED BY '{safe_pw}'; "
+            # CREATE USER IF NOT EXISTS does not rotate an existing password.
+            # Keep the retained account aligned with the encrypted deployment
+            # credential used to build DATABASE_URL.
+            f"ALTER USER '{db_user}'@'{db_host}' IDENTIFIED BY '{safe_pw}'; "
             f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_user}'@'{db_host}'; "
             "FLUSH PRIVILEGES;"
         )
-        return await executor.run_command(["/usr/bin/mariadb", "-e", sql])
+        # Send password-bearing SQL over stdin so it never appears in the
+        # privileged process argument vector or host process listings.
+        return await executor.run_command(["/usr/bin/mariadb"], stdin=sql)
 
     # PostgreSQL: CREATE DATABASE cannot run inside a transaction block, and a
     # multi-statement `psql -c` string is executed as one implicit transaction.
@@ -70,7 +76,8 @@ async def provision_database(
         f"DO $$ BEGIN CREATE USER {db_user} WITH PASSWORD '{safe_pw}'; "
         f"EXCEPTION WHEN duplicate_object THEN ALTER USER {db_user} WITH PASSWORD '{safe_pw}'; END $$;"
     )
-    res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-c", role_sql])
+    # The role statement contains the generated password. Keep it out of argv.
+    res = await executor.run_command(["/usr/bin/psql", "-U", "postgres"], stdin=role_sql)
     if not res.ok:
         return res
 

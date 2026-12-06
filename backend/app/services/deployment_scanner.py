@@ -1,0 +1,1218 @@
+"""Static detection of deployment application stacks.
+
+The scanner deliberately only reads manifest files.  It never imports project
+code, evaluates package metadata, or runs a detected build/start command.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.services.deployment_schemas import (
+    canonical_deployment_secret_names,
+    validate_deployment_command,
+    validate_deployment_document_root,
+)
+
+__all__ = [
+    "LaravelRustManifest",
+    "canonical_plan_hash",
+    "inspect_laravel_rust_manifest",
+    "inspect_rust_manifest",
+    "scan_source",
+    "validate_command",
+    "validate_document_root",
+]
+
+_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+_IGNORED_DIRECTORIES = {
+    ".cargo",
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "venv",
+}
+_NODE_VERSION_RE = re.compile(r"(?<!\d)(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_PYTHON_VERSION_RE = re.compile(r"(?<!\d)(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_PHP_VERSION_RE = re.compile(r"(?<!\d)(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_REQUIREMENT_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_COMMAND_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./ -]+$")
+_LARAVEL_RUST_CRATE = "laravel-rust"
+_RUST_VERSION_RE = re.compile(r"^1\.\d+(?:\.\d+){0,2}$")
+_RUST_BINARY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+@dataclass(frozen=True, slots=True)
+class LaravelRustManifest:
+    """Static metadata read from a root Rust package."""
+
+    is_rust: bool
+    is_laravel_rust: bool
+    package_name: str
+    binary_name: str
+    cargo_features: tuple[str, ...]
+    toolchain_version: str
+    package_rust_version: str
+    has_frontend: bool
+    frontend_build_script: bool
+    frontend_build_commands: tuple[str, ...]
+    node_version: str
+    has_cargo_lock: bool
+    dependency_names: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def validate_command(command: str) -> str:
+    """Validate and return a simple, non-shell deployment command.
+
+    This compatibility wrapper delegates to the canonical deployment-plan
+    validator so scanning and API review cannot drift apart.
+    """
+    if not isinstance(command, str):
+        raise TypeError("command must be a string")
+    if not command.strip():
+        raise ValueError("command must not be empty")
+    if len(command) > 512:
+        raise ValueError("command is too long")
+    try:
+        return validate_deployment_command(command)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def validate_document_root(value: str) -> str:
+    """Validate a relative, traversal-free POSIX document root."""
+    if not isinstance(value, str):
+        raise TypeError("document root must be a string")
+    if not value.strip():
+        raise ValueError("document root must not be empty")
+    if len(value) > 1024:
+        raise ValueError("document root is too long")
+    try:
+        normalized = validate_deployment_document_root(value)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    return normalized or "."
+
+
+def canonical_plan_hash(plan: dict[str, Any]) -> str:
+    """Return a stable SHA-256 digest of a deployment plan."""
+    if not isinstance(plan, dict):
+        raise TypeError("plan must be a dictionary")
+    encoded = json.dumps(
+        plan,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def scan_source(root: Path) -> dict[str, Any]:
+    """Inspect *root* and return an editable deployment plan and detection data.
+
+    The plan contains the fields consumed by the deployment API.  Detection
+    metadata is returned under ``detection`` with a confidence score, warnings,
+    and evidence gathered from manifests.  Unknown or conflicting manifests do
+    not cause arbitrary source code to be executed.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        raise ValueError("source root must be a directory")
+
+    candidates = _find_manifests(root)
+    node = _detect_node(root, candidates)
+    python = _detect_python(root, candidates)
+    php = _detect_php(root, candidates)
+    rust = _detect_rust(root, candidates)
+
+    detections = [
+        item for item in (node, python, php, rust) if item is not None
+    ]
+    if not detections:
+        raise ValueError("could not detect a supported application runtime")
+    detections.sort(key=lambda item: item["score"], reverse=True)
+    selected = detections[0]
+    warnings = list(selected["warnings"])
+    evidence = dict(selected["evidence"])
+    runtime = selected["runtime"]
+    # A root package.json next to Cargo.toml is a frontend build input, not a
+    # competing application runtime.
+    complementary_frontend = runtime in {"rust", "laravel-rust"} and all(
+        item["runtime"] == "nodejs" for item in detections[1:]
+    )
+    if len(detections) > 1 and not complementary_frontend:
+        warnings.append("multiple runtimes were detected; the highest-confidence runtime was selected")
+
+    plan: dict[str, Any] = {
+        "runtime": runtime,
+        "runtime_version": selected["runtime_version"],
+        "document_root": (
+            validate_document_root(selected["document_root"])
+            if selected["document_root"]
+            else ""
+        ),
+        "build_command": validate_command(selected["build_command"])
+        if selected["build_command"]
+        else "",
+        "build_commands": list(selected.get("build_commands", [])),
+        "frontend_build_commands": list(selected.get("frontend_build_commands", [])),
+        "deploy_commands": list(selected.get("deploy_commands", [])),
+        "start_command": validate_command(selected["start_command"]),
+        "binary_name": selected.get("binary_name", ""),
+        "cargo_features": list(selected.get("cargo_features", [])),
+        "node_version": selected.get("node_version", ""),
+        "secret_names": canonical_deployment_secret_names(
+            runtime=runtime,
+            database_enabled=bool(selected["database"].get("enabled")),
+            environment={},
+        ),
+        "container_port": selected["container_port"],
+        "health_check_path": selected["health_check_path"],
+        "database": selected["database"],
+        "mail": selected["mail"],
+        "enable_tls": False,
+        "force_https": False,
+        "create_dns_record": False,
+        "environment": {},
+    }
+
+    confidence = selected["confidence"]
+    if len(detections) > 1 and not complementary_frontend:
+        confidence = min(confidence, 0.75)
+    detection = {
+        "confidence": round(confidence, 2),
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": selected["detected_files"],
+        "alternatives": [
+            {"runtime": item["runtime"], "confidence": round(item["confidence"], 2)}
+            for item in detections[1:]
+        ],
+    }
+    return {"plan": plan, "detection": detection}
+
+
+def _find_manifests(root: Path) -> dict[str, list[Path]]:
+    names = {
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "pyproject.toml",
+        "Pipfile",
+        "Pipfile.lock",
+        "poetry.lock",
+        "composer.json",
+        "composer.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+    }
+    found: dict[str, list[Path]] = {}
+    for candidate in _scanner_candidates(root):
+        relative = candidate.relative_to(root)
+        if any(part in _IGNORED_DIRECTORIES for part in relative.parts):
+            continue
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        # Application manifests are normally in the root or an application
+        # subdirectory.  Avoid walking deeply into generated source trees.
+        if len(relative.parts) > 3:
+            continue
+        if candidate.name in names:
+            found.setdefault(candidate.name, []).append(candidate)
+    return found
+
+
+def _scanner_candidates(root: Path) -> list[Path]:
+    """List candidate files without following directory symlinks.
+
+    ``Path.rglob`` follows directory symlinks on Python 3.11/3.12, so a
+    self-referencing link inside a source tree could make the scanner walk
+    forever. The explicit walk never descends into a symlink.
+    """
+    candidates: list[Path] = []
+    pending = [Path(root)]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as iterator:
+                children = list(iterator)
+        except OSError:
+            continue
+        for child in children:
+            path = Path(child.path)
+            try:
+                relative = path.relative_to(root)
+            except ValueError:
+                continue
+            candidates.append(path)
+            try:
+                is_directory = child.is_dir(follow_symlinks=False)
+            except OSError:
+                is_directory = False
+            if is_directory and len(relative.parts) < 3:
+                pending.append(path)
+    return sorted(candidates)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        if path.stat().st_size > _MAX_MANIFEST_BYTES:
+            return {}
+        with path.open("rb") as handle:
+            value = json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _read_text(path: Path) -> str:
+    try:
+        if path.stat().st_size > _MAX_MANIFEST_BYTES:
+            return ""
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _version_from_constraint(constraint: str, runtime: str) -> str | None:
+    match = _NODE_VERSION_RE.search(constraint or "")
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    if runtime == "nodejs":
+        return f"{major}.{minor or 0}.{patch or 0}"
+    if runtime == "php":
+        return f"{major}.{minor or 0}.{patch or 0}"
+    return f"{major}.{minor or 0}.{patch or 0}"
+
+
+def _detect_node(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
+    packages = [path for path in files.get("package.json", []) if path.parent == root]
+    if not packages:
+        return None
+    package = _read_json(packages[0])
+    if not package:
+        return None
+    scripts = package.get("scripts") if isinstance(package.get("scripts"), dict) else {}
+    engines = package.get("engines") if isinstance(package.get("engines"), dict) else {}
+    runtime_version = _version_from_constraint(str(engines.get("node", "")), "nodejs") or "20.11.0"
+    warnings: list[str] = []
+    evidence: dict[str, Any] = {"package_json": True}
+
+    lock_name = next(
+        (
+            name
+            for name in ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml")
+            if files.get(name)
+        ),
+        None,
+    )
+    package_manager = "npm"
+    if lock_name == "yarn.lock":
+        package_manager = "yarn"
+    elif lock_name == "pnpm-lock.yaml":
+        package_manager = "pnpm"
+    if lock_name:
+        evidence["lockfile"] = lock_name
+    evidence["package_manager"] = package_manager
+
+    if "build" in scripts and isinstance(scripts["build"], str):
+        build_command = f"{package_manager} run build"
+    elif lock_name in {"package-lock.json", "npm-shrinkwrap.json"}:
+        build_command = "npm ci"
+    elif lock_name == "yarn.lock":
+        build_command = "yarn install --frozen-lockfile"
+    elif lock_name == "pnpm-lock.yaml":
+        build_command = "pnpm install --frozen-lockfile"
+    else:
+        build_command = "npm install"
+    if "start" in scripts and isinstance(scripts["start"], str):
+        start_command = f"{package_manager} run start"
+    elif "serve" in scripts and isinstance(scripts["serve"], str):
+        start_command = f"{package_manager} run serve"
+        warnings.append("the package has no start script; the serve script was used")
+    else:
+        start_command = f"{package_manager} start"
+        warnings.append("the package has no detectable start script")
+
+    dependencies: set[str] = set()
+    for key in ("dependencies", "devDependencies", "optionalDependencies"):
+        values = package.get(key)
+        if isinstance(values, dict):
+            dependencies.update(str(name).lower() for name in values)
+
+    database = _infer_database(dependencies)
+    mail = _infer_mail(dependencies)
+    document_root = ""
+    for candidate in ("public", "dist", "build"):
+        if (root / candidate / "index.html").is_file():
+            document_root = candidate
+            evidence["document_root"] = candidate
+            break
+
+    confidence = 0.92 if lock_name else 0.86
+    if "build" not in scripts:
+        warnings.append("no package build script was detected")
+    return {
+        "runtime": "nodejs",
+        "runtime_version": runtime_version,
+        "document_root": document_root,
+        "build_command": build_command,
+        "start_command": start_command,
+        "container_port": 3000,
+        "health_check_path": "/",
+        "database": database,
+        "mail": mail,
+        "confidence": confidence,
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": [path.relative_to(root).as_posix() for path in packages],
+        "score": confidence + 0.1,
+    }
+
+
+def _python_requirement_names(
+    root: Path,
+    files: dict[str, list[Path]],
+) -> tuple[set[str], list[str], str]:
+    names: set[str] = set()
+    detected: list[str] = []
+    install_file = ""
+    for filename in ("requirements.txt", "requirements-dev.txt"):
+        for path in files.get(filename, []):
+            text = _read_text(path)
+            if text:
+                detected.append(path.relative_to(root).as_posix())
+                if not install_file:
+                    install_file = path.relative_to(root).as_posix()
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", "-")):
+                    continue
+                match = _REQUIREMENT_NAME_RE.match(line)
+                if match:
+                    names.add(re.split(r"[<>=!~;\[]", match.group(1), maxsplit=1)[0].lower())
+    for path in files.get("Pipfile", []):
+        detected.append(path.relative_to(root).as_posix())
+        try:
+            data = _read_toml(path)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        for section in ("packages", "dev-packages"):
+            values = data.get(section, {})
+            if isinstance(values, dict):
+                names.update(str(name).lower() for name in values)
+    return names, detected, install_file
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    if path.stat().st_size > _MAX_MANIFEST_BYTES:
+        return {}
+    with path.open("rb") as handle:
+        value = tomllib.load(handle)
+    return value if isinstance(value, dict) else {}
+
+
+def _detect_python(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
+    detected: list[str] = []
+    dependencies: set[str] = set()
+    runtime_version = "3.11.0"
+    warnings: list[str] = []
+    evidence: dict[str, Any] = {}
+
+    pyprojects = [path for path in files.get("pyproject.toml", []) if path.parent == root]
+    if pyprojects:
+        detected.append(pyprojects[0].relative_to(root).as_posix())
+        try:
+            data = _read_toml(pyprojects[0])
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+            warnings.append("pyproject.toml could not be parsed")
+        project = data.get("project", {}) if isinstance(data.get("project"), dict) else {}
+        requires_python = project.get("requires-python")
+        if isinstance(requires_python, str):
+            version = _version_from_constraint(requires_python, "python")
+            if version:
+                runtime_version = version
+        project_dependencies = project.get("dependencies", [])
+        if isinstance(project_dependencies, list):
+            for dependency in project_dependencies:
+                match = _REQUIREMENT_NAME_RE.match(str(dependency))
+                if match:
+                    dependencies.add(match.group(1).lower())
+        poetry = data.get("tool", {}).get("poetry", {}) if isinstance(data.get("tool"), dict) else {}
+        if isinstance(poetry, dict) and isinstance(poetry.get("dependencies"), dict):
+            dependencies.update(str(name).lower() for name in poetry["dependencies"])
+
+    requirement_names, requirement_files, requirements_install_file = _python_requirement_names(
+        root, files
+    )
+    dependencies.update(requirement_names)
+    detected.extend(requirement_files)
+    if not pyprojects and not requirement_files:
+        return None
+
+    evidence["python_manifest"] = True
+    if requirement_files:
+        evidence["requirements"] = sorted(set(requirement_files))
+
+    framework = ""
+    if "flask" in dependencies:
+        framework = "flask"
+    elif "django" in dependencies:
+        framework = "django"
+    elif "fastapi" in dependencies:
+        framework = "fastapi"
+    if framework:
+        evidence["framework"] = framework
+
+    has_requirements = bool(requirements_install_file)
+    build_command = (
+        f"pip install -r {requirements_install_file}"
+        if has_requirements
+        else "pip install ."
+    )
+    if framework == "fastapi":
+        start_command = "uvicorn main:app --host 0.0.0.0 --port 8000"
+    elif framework == "django":
+        start_command = "gunicorn config.wsgi:application --bind 0.0.0.0:8000"
+    elif framework == "flask" or "gunicorn" in dependencies:
+        start_command = "gunicorn app:app --bind 0.0.0.0:8000"
+    elif "uvicorn" in dependencies:
+        start_command = "uvicorn main:app --host 0.0.0.0 --port 8000"
+    else:
+        start_command = "python main.py"
+        warnings.append("no recognized Python web server or application entrypoint was detected")
+    if framework == "fastapi" and "uvicorn" not in dependencies:
+        warnings.append("FastAPI was detected but uvicorn was not listed as a dependency")
+    if framework in {"flask", "django"} and "gunicorn" not in dependencies:
+        warnings.append(f"{framework} was detected but gunicorn was not listed as a dependency")
+
+    document_root = ""
+    for candidate in ("public", "static", "templates"):
+        if (root / candidate).is_dir():
+            evidence.setdefault("static_directories", []).append(candidate)
+
+    confidence = 0.9 if framework else 0.72
+    return {
+        "runtime": "python",
+        "runtime_version": runtime_version,
+        "document_root": document_root,
+        "build_command": build_command,
+        "start_command": start_command,
+        "container_port": 8000,
+        "health_check_path": "/",
+        "database": _infer_database(dependencies),
+        "mail": _infer_mail(dependencies),
+        "confidence": confidence,
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": sorted(set(detected)),
+        "score": confidence + 0.1,
+    }
+
+
+def _detect_php(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
+    composers = [path for path in files.get("composer.json", []) if path.parent == root]
+    if not composers:
+        return None
+    data = _read_json(composers[0])
+    if not data:
+        return None
+    require = data.get("require") if isinstance(data.get("require"), dict) else {}
+    constraints = require.get("php")
+    runtime_version = "8.2.0"
+    if isinstance(constraints, str):
+        version = _version_from_constraint(constraints, "php")
+        if version:
+            runtime_version = version
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    platform = config.get("platform") if isinstance(config.get("platform"), dict) else {}
+    if isinstance(platform.get("php"), str):
+        version = _version_from_constraint(platform["php"], "php")
+        if version:
+            runtime_version = version
+
+    dependencies = {str(name).lower() for name in require if str(name).lower() != "php"}
+    detected = [composers[0].relative_to(root).as_posix()]
+    if files.get("composer.lock"):
+        detected.append("composer.lock")
+    document_root = "public" if (root / "public").is_dir() else ""
+    evidence: dict[str, Any] = {"composer_json": True, "document_root": document_root}
+    warnings: list[str] = []
+    if not document_root:
+        warnings.append("no public directory was detected")
+    return {
+        "runtime": "php",
+        "runtime_version": runtime_version,
+        "document_root": document_root,
+        "build_command": "composer install --no-dev --optimize-autoloader",
+        "start_command": "php -S 0.0.0.0:8000 -t public" if document_root == "public" else "php -S 0.0.0.0:8000",
+        "container_port": 8000,
+        "health_check_path": "/",
+        "database": _infer_database(dependencies),
+        "mail": _infer_mail(dependencies),
+        "confidence": 0.88,
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": detected,
+        "score": 0.98,
+    }
+
+
+def inspect_rust_manifest(root: Path) -> LaravelRustManifest:
+    """Inspect a root Cargo package without executing the project.
+
+    A root ``Cargo.toml`` identifies a Rust application. The Laravel Rust
+    runtime is identified by the ``laravel-rust`` dependency (including a
+    renamed dependency whose ``package`` is ``laravel-rust``). Cargo features
+    are resolved only from dependency features and default-enabled project
+    features; no project code or Cargo command is executed.
+    """
+    root_path = Path(root)
+    cargo_path = root_path / "Cargo.toml"
+    if not cargo_path.is_file() or cargo_path.is_symlink():
+        return _empty_rust_manifest()
+    try:
+        data = _read_toml(cargo_path)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError("Cargo.toml could not be parsed") from exc
+
+    package = data.get("package") if isinstance(data.get("package"), dict) else {}
+    workspace = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    workspace_package = (
+        workspace.get("package") if isinstance(workspace.get("package"), dict) else {}
+    )
+    package_name = str(package.get("name", "") or workspace_package.get("name", "")).strip()
+
+    laravel_dependency = _find_laravel_rust_dependency(data)
+    laravel_active = (
+        laravel_dependency is not None
+        and _laravel_dependency_is_active(data, laravel_dependency[0], laravel_dependency[1])
+    )
+    is_laravel_rust = laravel_active
+    binary_name = _rust_binary_name(
+        data,
+        root_path,
+        package_name=package_name,
+        is_laravel_rust=is_laravel_rust,
+    )
+    cargo_features = (
+        _effective_laravel_rust_features(data, laravel_dependency)
+        if laravel_active
+        else []
+    )
+    dependency_names = _cargo_dependency_names(data)
+
+    package_rust_version = str(package.get("rust-version", "")).strip()
+    if package_rust_version and not _RUST_VERSION_RE.fullmatch(package_rust_version):
+        raise ValueError("Cargo.toml contains an invalid rust-version value")
+
+    toolchain_version = _rust_toolchain_version(root_path)
+    if is_laravel_rust:
+        selected_version = (
+            toolchain_version
+            if toolchain_version != "stable"
+            else package_rust_version
+        )
+        if selected_version:
+            version_parts = tuple(int(part) for part in selected_version.split("."))
+            if version_parts < (1, 99):
+                raise ValueError("Laravel Rust requires Rust 1.99 or later")
+    if toolchain_version != "stable" and package_rust_version:
+        toolchain_parts = tuple(int(part) for part in toolchain_version.split("."))
+        package_parts = tuple(int(part) for part in package_rust_version.split("."))
+        if toolchain_parts < package_parts:
+            raise ValueError(
+                "The pinned Rust toolchain is older than the package rust-version requirement"
+            )
+
+    frontend_commands, node_version, has_frontend, frontend_build_script, warnings = (
+        _rust_frontend_metadata(root_path)
+    )
+    cargo_lock_path = root_path / "Cargo.lock"
+    has_cargo_lock = cargo_lock_path.is_file() and not cargo_lock_path.is_symlink()
+
+    return LaravelRustManifest(
+        is_rust=True,
+        is_laravel_rust=is_laravel_rust,
+        package_name=package_name,
+        binary_name=binary_name,
+        cargo_features=tuple(cargo_features),
+        toolchain_version=toolchain_version,
+        package_rust_version=package_rust_version,
+        has_frontend=has_frontend,
+        frontend_build_script=frontend_build_script,
+        frontend_build_commands=tuple(frontend_commands),
+        node_version=node_version,
+        has_cargo_lock=has_cargo_lock,
+        dependency_names=dependency_names,
+        warnings=tuple(warnings),
+    )
+
+
+def inspect_laravel_rust_manifest(root: Path) -> LaravelRustManifest:
+    """Compatibility wrapper for callers interested in Laravel Rust metadata."""
+    return inspect_rust_manifest(root)
+
+
+def _empty_rust_manifest() -> LaravelRustManifest:
+    return LaravelRustManifest(
+        is_rust=False,
+        is_laravel_rust=False,
+        package_name="",
+        binary_name="",
+        cargo_features=(),
+        toolchain_version="stable",
+        package_rust_version="",
+        has_frontend=False,
+        frontend_build_script=False,
+        frontend_build_commands=(),
+        node_version="",
+        has_cargo_lock=False,
+        dependency_names=(),
+        warnings=(),
+    )
+
+
+def _rust_binary_name(
+    data: dict[str, Any],
+    root: Path,
+    *,
+    package_name: str,
+    is_laravel_rust: bool,
+) -> str:
+    """Choose the binary produced by the approved Cargo build.
+
+    Laravel Rust deliberately follows the documented Cargo package name. A
+    generic Rust package uses Cargo's ``default-run`` target, then a binary
+    built from ``src/main.rs``, then its only explicit binary.
+    """
+    package = data.get("package") if isinstance(data.get("package"), dict) else {}
+    if is_laravel_rust:
+        if not package_name:
+            raise ValueError("The Laravel Rust package must declare a package name")
+        binary_name = package_name
+    else:
+        default_run = str(package.get("default-run", "")).strip()
+        explicit_bins: list[tuple[str, str]] = []
+        raw_bins = data.get("bin") if isinstance(data.get("bin"), list) else []
+        for entry in raw_bins:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name", "")).strip()
+            path = str(entry.get("path", "")).strip()
+            if name:
+                explicit_bins.append((name, path))
+        binary_name = default_run
+        if not binary_name:
+            main_bins = [
+                name for name, path in explicit_bins if path in {"", "src/main.rs"}
+            ]
+            if main_bins:
+                binary_name = main_bins[0]
+            elif not explicit_bins and (root / "src" / "main.rs").is_file():
+                binary_name = package_name
+            elif len(explicit_bins) == 1:
+                binary_name = explicit_bins[0][0]
+        if not binary_name:
+            raise ValueError(
+                "The Rust package does not identify one runnable binary; set default-run in Cargo.toml"
+            )
+    if not _RUST_BINARY_RE.fullmatch(binary_name):
+        raise ValueError("The Rust package does not declare a valid binary name")
+    return binary_name
+
+
+def _rust_toolchain_version(root: Path) -> str:
+    """Read the repository-pinned Rust channel without executing rustup."""
+    toml_path = root / "rust-toolchain.toml"
+    plain_path = root / "rust-toolchain"
+    channel = ""
+    if toml_path.is_file() and not toml_path.is_symlink():
+        try:
+            toolchain_data = _read_toml(toml_path)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError("rust-toolchain.toml could not be parsed") from exc
+        toolchain = (
+            toolchain_data.get("toolchain")
+            if isinstance(toolchain_data.get("toolchain"), dict)
+            else {}
+        )
+        channel = str(toolchain.get("channel", "")).strip()
+    elif plain_path.is_file() and not plain_path.is_symlink():
+        channel = _read_text(plain_path).strip()
+    if not channel:
+        return "stable"
+    if channel == "stable":
+        return "stable"
+    if _RUST_VERSION_RE.fullmatch(channel):
+        return channel
+    raise ValueError("Rust deployments require a stable or numeric Rust toolchain")
+
+
+def _cargo_dependency_names(data: dict[str, Any]) -> tuple[str, ...]:
+    names: set[str] = set()
+    for section in _dependency_tables(data):
+        for key, value in section.items():
+            normalized = str(key).lower().replace("_", "-")
+            if isinstance(value, dict):
+                package = str(value.get("package", "")).lower().replace("_", "-")
+                if package:
+                    normalized = package
+            names.add(normalized)
+    return tuple(sorted(names))
+
+
+def _dependency_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return every dependency table that applies to the root package.
+
+    Cargo allows dependencies to be declared for a specific target (for
+    example ``[target.'cfg(unix)'.dependencies]``). Those dependencies are
+    part of the default build on the matching platform, so the scanner has
+    to inspect them as well.
+    """
+    tables: list[dict[str, Any]] = []
+    for section_name in ("dependencies", "dev-dependencies", "build-dependencies"):
+        section = data.get(section_name)
+        if isinstance(section, dict):
+            tables.append(section)
+    target_section = data.get("target")
+    if isinstance(target_section, dict):
+        for target in target_section.values():
+            if not isinstance(target, dict):
+                continue
+            for section_name in ("dependencies", "dev-dependencies", "build-dependencies"):
+                section = target.get(section_name)
+                if isinstance(section, dict):
+                    tables.append(section)
+    return tables
+
+
+def _find_laravel_rust_dependency(
+    data: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the dependency alias and table for the Laravel Rust crate.
+
+    Only the root package's own dependency tables are inspected. A workspace
+    dependency is inherited through ``{ workspace = true }``; a workspace
+    entry that the root package never references does not turn the root
+    package into a Laravel Rust application.
+    """
+    workspace = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
+    workspace_dependencies = (
+        workspace.get("dependencies")
+        if isinstance(workspace.get("dependencies"), dict)
+        else {}
+    )
+    for section in _dependency_tables(data):
+        for key, value in section.items():
+            table = value if isinstance(value, dict) else {}
+            normalized_key = str(key).lower().replace("_", "-")
+            package_name = str(table.get("package", "")).lower().replace("_", "-")
+            if table.get("workspace"):
+                inherited = workspace_dependencies.get(key)
+                if not isinstance(inherited, dict):
+                    continue
+                inherited_package = (
+                    str(inherited.get("package", "")).lower().replace("_", "-")
+                )
+                if (
+                    normalized_key != _LARAVEL_RUST_CRATE
+                    and inherited_package != _LARAVEL_RUST_CRATE
+                ):
+                    continue
+                merged = dict(inherited)
+                for field, item in table.items():
+                    if field == "workspace":
+                        continue
+                    merged[field] = item
+                return str(key), merged
+            if normalized_key == _LARAVEL_RUST_CRATE or package_name == _LARAVEL_RUST_CRATE:
+                return str(key), table
+    return None
+
+
+def _enabled_project_features(data: dict[str, Any]) -> set[str]:
+    """Return the project features enabled by the default Cargo build."""
+    project_features = data.get("features") if isinstance(data.get("features"), dict) else {}
+    raw_default_features = project_features.get("default")
+    default_features = [
+        str(item)
+        for item in (raw_default_features if isinstance(raw_default_features, list) else [])
+        if isinstance(item, str)
+    ]
+    enabled: set[str] = set()
+    pending = list(default_features)
+    while pending:
+        feature_name = pending.pop()
+        if feature_name == "default" or feature_name in enabled:
+            continue
+        enabled.add(feature_name)
+        values = project_features.get(feature_name)
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            normalized = value.lower().replace("_", "-")
+            if normalized.startswith("dep:") or "/" in value:
+                continue
+            if value in project_features:
+                pending.append(value)
+    return enabled
+
+
+def _laravel_dependency_is_active(
+    data: dict[str, Any],
+    alias: str,
+    dependency: dict[str, Any],
+) -> bool:
+    """Return whether the Laravel Rust dependency is part of the default build.
+
+    A non-optional dependency is always compiled. An optional dependency is
+    only compiled when a default-enabled project feature activates it, either
+    through ``dep:<alias>`` or through a ``<alias>/<feature>`` edge. The weak
+    ``<alias>?/<feature>`` syntax never activates the dependency itself.
+    """
+    if not dependency.get("optional"):
+        return True
+    project_features = data.get("features") if isinstance(data.get("features"), dict) else {}
+    normalized_alias = alias.lower().replace("_", "-")
+    for feature_name in _enabled_project_features(data):
+        feature_values = project_features.get(feature_name)
+        if not isinstance(feature_values, list):
+            continue
+        for feature_value in feature_values:
+            if not isinstance(feature_value, str):
+                continue
+            normalized = feature_value.lower().replace("_", "-")
+            if normalized in {f"dep:{normalized_alias}", normalized_alias}:
+                return True
+            if normalized.startswith(f"{normalized_alias}/"):
+                return True
+    return False
+
+
+def _effective_laravel_rust_features(
+    data: dict[str, Any],
+    laravel_dependency: tuple[str, dict[str, Any]] | None,
+) -> list[str]:
+    """Resolve the Laravel Rust features enabled by the default Cargo build.
+
+    Cargo features can be enabled directly on the dependency or through the
+    project's default feature graph. The scanner records both kinds in the
+    review plan so the operator can see exactly which database/cache/queue
+    drivers the default build contains. No Cargo command is executed.
+    """
+    if laravel_dependency is None:
+        return []
+    alias, dependency = laravel_dependency
+    features: set[str] = set()
+    optional = bool(dependency.get("optional"))
+    raw_dependency_features = dependency.get("features")
+    dependency_feature_values = {
+        str(item)
+        for item in (raw_dependency_features if isinstance(raw_dependency_features, list) else [])
+        if isinstance(item, str)
+    }
+
+    project_features = data.get("features") if isinstance(data.get("features"), dict) else {}
+    enabled_project_features = _enabled_project_features(data)
+
+    features.update(enabled_project_features)
+
+    normalized_alias = alias.lower().replace("_", "-")
+    dependency_activated = not optional
+    weak_dependency_features: set[str] = set()
+    for feature_name in enabled_project_features:
+        feature_values = project_features.get(feature_name)
+        if not isinstance(feature_values, list):
+            continue
+        for feature_value in feature_values:
+            if not isinstance(feature_value, str):
+                continue
+            normalized = feature_value.lower().replace("_", "-")
+            if normalized in {f"dep:{normalized_alias}", normalized_alias}:
+                dependency_activated = True
+            prefix = f"{normalized_alias}/"
+            weak_prefix = f"{normalized_alias}?/"
+            if normalized.startswith(prefix):
+                dependency_activated = True
+                features.add(normalized.removeprefix(prefix))
+            elif normalized.startswith(weak_prefix):
+                # Cargo's weak dependency-feature syntax enables a dependency
+                # feature only when the dependency is activated elsewhere.
+                weak_dependency_features.add(normalized.removeprefix(weak_prefix))
+
+    # A non-optional dependency always contributes its declared features. An
+    # optional dependency contributes them only after a default-enabled
+    # project feature activates that dependency.
+    if not optional or dependency_activated:
+        features.update(dependency_feature_values)
+        features.update(weak_dependency_features)
+    return sorted(features)
+
+
+def _rust_frontend_metadata(
+    root: Path,
+) -> tuple[list[str], str, bool, bool, list[str]]:
+    package_json_path = root / "package.json"
+    if not package_json_path.is_file() or package_json_path.is_symlink():
+        return [], "", False, False, []
+
+    package_json = _read_json(package_json_path)
+    scripts = package_json.get("scripts") if isinstance(package_json.get("scripts"), dict) else {}
+    engines = package_json.get("engines") if isinstance(package_json.get("engines"), dict) else {}
+    node_version = _version_from_constraint(str(engines.get("node", "")), "nodejs") or "22.18.0"
+    warnings: list[str] = []
+
+    if (root / "package-lock.json").is_file() or (root / "npm-shrinkwrap.json").is_file():
+        manager = "npm"
+        install_command = "npm ci --audit=false --fund=false"
+    elif (root / "yarn.lock").is_file():
+        manager = "yarn"
+        install_command = "corepack yarn install --frozen-lockfile"
+    elif (root / "pnpm-lock.yaml").is_file():
+        manager = "pnpm"
+        install_command = "corepack pnpm install --frozen-lockfile"
+    else:
+        manager = "npm"
+        install_command = "npm install --audit=false --fund=false"
+        warnings.append(
+            "package.json has no supported lockfile; the frontend build will use npm install"
+        )
+
+    commands = [install_command]
+    frontend_build_script = isinstance(scripts.get("build"), str)
+    if frontend_build_script:
+        if manager == "npm":
+            commands.append("npm run build")
+        elif manager == "yarn":
+            commands.append("corepack yarn build")
+        else:
+            commands.append("corepack pnpm build")
+    else:
+        warnings.append("package.json has no build script; frontend assets will not be built")
+    return commands, node_version, True, frontend_build_script, warnings
+
+
+def _detect_rust(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
+    manifest = inspect_rust_manifest(root)
+    if not manifest.is_rust:
+        return None
+
+    warnings: list[str] = list(manifest.warnings)
+    evidence: dict[str, Any] = {
+        "cargo_manifest": True,
+        "binary_name": manifest.binary_name,
+    }
+    detected_files = ["Cargo.toml"]
+    if manifest.has_cargo_lock:
+        evidence["cargo_lock"] = True
+        detected_files.append("Cargo.lock")
+    else:
+        warnings.append(
+            "Cargo.lock is missing; commit it to make Cargo dependency caching reproducible"
+        )
+    if manifest.toolchain_version == "stable":
+        evidence["rust_toolchain"] = "stable"
+        warnings.append(
+            "The repository does not pin a Rust toolchain; the current stable release will be used"
+        )
+    else:
+        evidence["rust_toolchain"] = manifest.toolchain_version
+        if (Path(root) / "rust-toolchain.toml").is_file():
+            detected_files.append("rust-toolchain.toml")
+        elif (Path(root) / "rust-toolchain").is_file():
+            detected_files.append("rust-toolchain")
+    if manifest.has_frontend:
+        evidence["frontend_manifest"] = True
+        evidence["node_version"] = manifest.node_version
+        if manifest.frontend_build_script:
+            evidence["frontend_build_script"] = True
+
+    database = {"enabled": False, "engine": "mariadb"}
+    deploy_commands: list[str] = []
+    if manifest.is_laravel_rust:
+        runtime = "laravel-rust"
+        confidence = 0.97
+        evidence["laravel_rust_dependency"] = True
+        evidence["cargo_features"] = list(manifest.cargo_features)
+        health_check_path = "/up"
+
+        mysql_enabled = "database-mysql" in manifest.cargo_features
+        postgres_enabled = "database-postgres" in manifest.cargo_features
+        if mysql_enabled and postgres_enabled:
+            warnings.append(
+                "both database-mysql and database-postgres are enabled; PostgreSQL will be selected"
+            )
+        if postgres_enabled:
+            database = {"enabled": True, "engine": "postgresql"}
+        elif mysql_enabled:
+            database = {"enabled": True, "engine": "mariadb"}
+        if "redis" in manifest.cargo_features:
+            warnings.append(
+                "the redis Cargo feature needs a separately managed Redis endpoint; "
+                "configure REDIS_URL as a secret if the application uses the Redis cache"
+            )
+        if "sqs" in manifest.cargo_features:
+            warnings.append(
+                "the sqs Cargo feature needs a separately managed queue; "
+                "NexoPanel does not provision SQS for this deployment"
+            )
+        if database["enabled"]:
+            deploy_commands = [
+                f"/app/bin/{manifest.binary_name} migrate --force"
+            ]
+    else:
+        runtime = "rust"
+        confidence = 0.93
+        health_check_path = "/"
+        database = _infer_rust_database(set(manifest.dependency_names))
+        warnings.append(
+            "Generic Rust applications must expose the configured health path themselves"
+        )
+
+    return {
+        "runtime": runtime,
+        "runtime_version": manifest.toolchain_version,
+        "document_root": "",
+        "build_command": "",
+        "build_commands": ["cargo build --release"],
+        "frontend_build_commands": list(manifest.frontend_build_commands),
+        "deploy_commands": deploy_commands,
+        "start_command": f"/app/bin/{manifest.binary_name}",
+        "binary_name": manifest.binary_name,
+        "cargo_features": list(manifest.cargo_features),
+        "node_version": manifest.node_version,
+        "container_port": 3000,
+        "health_check_path": health_check_path,
+        "database": database,
+        "mail": _infer_rust_mail(set(manifest.dependency_names)),
+        "confidence": confidence,
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": detected_files,
+        "score": confidence + 0.25,
+    }
+
+
+def _has_dependency(dependencies: set[str], marker: str) -> bool:
+    return marker in dependencies or any(
+        dependency.startswith(f"{marker}/") for dependency in dependencies
+    )
+
+
+def _infer_database(dependencies: set[str]) -> dict[str, Any]:
+    postgres_markers = {
+        "psycopg",
+        "psycopg2",
+        "psycopg2-binary",
+        "psycopg3",
+        "asyncpg",
+        "pg",
+        "pg8000",
+        "pdo_pgsql",
+        "pdo-pgsql",
+        "@vercel/postgres",
+    }
+    maria_markers = {
+        "mysql",
+        "mysql2",
+        "mysqlclient",
+        "mysql-connector-python",
+        "pymysql",
+        "aiomysql",
+        "asyncmy",
+        "mariadb",
+        "pdo_mysql",
+        "pdo-mysql",
+    }
+    if any(_has_dependency(dependencies, marker) for marker in postgres_markers):
+        return {"enabled": True, "engine": "postgresql"}
+    if any(_has_dependency(dependencies, marker) for marker in maria_markers):
+        return {"enabled": True, "engine": "mariadb"}
+    return {"enabled": False, "engine": "mariadb"}
+
+
+def _infer_rust_database(dependencies: set[str]) -> dict[str, Any]:
+    postgres_markers = {"sqlx", "postgres", "tokio-postgres", "diesel"}
+    maria_markers = {"mysql", "mysql_async", "mysql-common"}
+    if any(_has_dependency(dependencies, marker) for marker in postgres_markers):
+        return {"enabled": True, "engine": "postgresql"}
+    if any(_has_dependency(dependencies, marker) for marker in maria_markers):
+        return {"enabled": True, "engine": "mariadb"}
+    return {"enabled": False, "engine": "mariadb"}
+
+
+def _infer_rust_mail(dependencies: set[str]) -> dict[str, Any]:
+    smtp_markers = {"lettre", "mailer", "sendmail", "aws-sdk-ses", "aws-sdk-sesv2"}
+    if any(_has_dependency(dependencies, marker) for marker in smtp_markers):
+        return {
+            "enabled": False,
+            "mode": "smtp",
+            "host": "",
+            "port": 587,
+            "username": "",
+        }
+    return {
+        "enabled": False,
+        "mode": "local",
+        "host": "",
+        "port": 25,
+        "username": "",
+    }
+
+
+def _infer_mail(dependencies: set[str]) -> dict[str, Any]:
+    smtp_markers = {
+        "smtplib",
+        "sendmail",
+        "sendgrid",
+        "mailgun",
+        "postmark",
+        "ses",
+        "boto3",
+        "nodemailer",
+        "symfony/mailer",
+        "symfony-mailer",
+        "swiftmailer",
+        "phpmailer",
+    }
+    if any(_has_dependency(dependencies, marker) for marker in smtp_markers):
+        # The endpoint and credentials cannot be inferred safely. Keep the
+        # deployment editable and require the operator to select SMTP and
+        # provide the relay details during review.
+        return {
+            "enabled": False,
+            "mode": "smtp",
+            "host": "",
+            "port": 587,
+            "username": "",
+        }
+    return {
+        "enabled": False,
+        "mode": "local",
+        "host": "",
+        "port": 25,
+        "username": "",
+    }

@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -71,6 +72,30 @@ async def csrf_protection_middleware(request: Request, call_next):
                 # response directly.
                 return JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
     return await call_next(request)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    _request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return validation errors without echoing submitted input values.
+
+    FastAPI's default handler includes the rejected ``input`` object in every
+    error. That is useful for ordinary fields but unsafe for deployment plans
+    and Git credentials, which can contain application secrets or private-key
+    material. Keep the stable error location/message/type metadata and omit
+    the submitted value and validation context.
+    """
+    errors = [
+        {
+            "type": str(error.get("type", "validation_error")),
+            "loc": list(error.get("loc", ())),
+            "msg": str(error.get("msg", "Invalid value")),
+        }
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 app.include_router(api_router)

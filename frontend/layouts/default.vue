@@ -124,6 +124,7 @@ import {
   Package,
   PanelLeftClose,
   PanelLeftOpen,
+  Rocket,
   Settings,
   ShieldCheck,
   Store,
@@ -140,6 +141,7 @@ const telemetry = ref<any>(null)
 const navItems = [
   { label: 'Dashboard', to: '/', icon: LayoutDashboard, perm: 'dashboard:read' },
   { label: 'Websites', to: '/websites', icon: Globe, perm: 'websites:read' },
+  { label: 'Deployments', to: '/deployments', icon: Rocket, perm: 'deployments:read' },
   { label: 'Databases', to: '/databases', icon: Database, perm: 'databases:read' },
   { label: 'Mail', to: '/mail', icon: Mail, perm: 'mail:read' },
   { label: 'DNS', to: '/dns', icon: Activity, perm: 'dns:read' },

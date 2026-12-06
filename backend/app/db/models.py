@@ -306,8 +306,148 @@ class InstalledApp(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class DeploymentCredential(Base):
+    """A reusable repository credential for Git-based deployments.
+
+    The secret is encrypted with the panel master key and is never returned by
+    the API. ``scope`` is checked against the normalized repository before the
+    material can be used.
+    """
+
+    __tablename__ = "deployment_credentials"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # pat | ssh_key
+    scope: Mapped[str] = mapped_column(String(512), nullable=False)
+    secret_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class Deployment(Base):
+    """A reviewed and approved application deployment."""
+
+    __tablename__ = "deployments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True, unique=True)
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)  # archive | git
+    source_reference: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    source_branch: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    source_revision: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    source_credential_id: Mapped[int | None] = mapped_column(
+        ForeignKey("deployment_credentials.id", ondelete="SET NULL"), nullable=True
+    )
+    source_path: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="review", nullable=False, index=True)
+    runtime: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    runtime_version: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    install_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    detected_plan: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    plan: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    approved_plan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    plan_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    approved_plan_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    approved_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    database_engine: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    database_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    container_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    host_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    active_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    previous_vhost: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    # Immutable snapshot of the route that existed before this deployment
+    # first took the domain over. It is used to restore Nginx when the
+    # deployment is deleted, even after several successful redeploys.
+    original_vhost: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    original_vhost_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # True while the deployment owns the Nginx route for its domain.
+    vhost_managed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Deletion claims the row atomically. ``cleanup_pending`` keeps the
+    # tracking metadata (and the retry path) when a teardown step fails.
+    cleanup_pending: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    cleanup_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class DeploymentSecret(Base):
+    """An encrypted per-deployment environment value.
+
+    Secret values are kept out of the JSON plan so they are neither returned
+    by the API nor copied into audit snapshots.
+    """
+
+    __tablename__ = "deployment_secrets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    deployment_id: Mapped[int] = mapped_column(
+        ForeignKey("deployments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    encrypted_value: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    __table_args__ = (UniqueConstraint("deployment_id", "name", name="uq_deployment_secret_name"),)
+
+
+class DeploymentJob(Base):
+    """One orchestration attempt for a deployment."""
+
+    __tablename__ = "deployment_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    deployment_id: Mapped[int] = mapped_column(
+        ForeignKey("deployments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False, index=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DeploymentLog(Base):
+    """A persisted, redacted deployment log line."""
+
+    __tablename__ = "deployment_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    deployment_id: Mapped[int] = mapped_column(
+        ForeignKey("deployments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("deployment_jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    stream: Mapped[str] = mapped_column(String(16), default="stdout", nullable=False)
+    message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class RustComponent(Base):
-    """A compiled Rust binary supervised for a website (e.g. a Laravel sidecar)."""
+    """A compiled Rust binary supervised for a website.
+
+    The row is the panel's record of one runtime: where its source lives,
+    which Cargo features it needs, how it is built and which systemd unit
+    supervises it. Secrets are kept apart from the plain environment so the
+    operator can read the configuration without unlocking the credentials.
+    """
 
     __tablename__ = "rust_components"
 
@@ -315,14 +455,44 @@ class RustComponent(Base):
     node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
     website_id: Mapped[int] = mapped_column(ForeignKey("websites.id", ondelete="CASCADE"), nullable=False)
     domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
-    crate_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    # rust | laravel-rust
+    framework: Mapped[str] = mapped_column(String(32), default="rust", nullable=False)
+    # Path of the crate inside the site root (usually "app").
+    crate_path: Mapped[str] = mapped_column(String(512), default="app", nullable=False)
+    # Name of the produced binary, as it appears in target/release.
+    binary_name: Mapped[str] = mapped_column(String(128), default="app", nullable=False)
+    # Absolute path of the deployed release binary.
     binary_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    # Absolute path of the per-site build workspace.
+    workspace_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     unit_name: Mapped[str] = mapped_column(String(128), nullable=False)
     package_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     profile: Mapped[str] = mapped_column(String(16), default="release", nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="built", nullable=False)
+    # TCP port the runtime listens on.
+    port: Mapped[int] = mapped_column(Integer, default=3000, nullable=False)
+    # Health endpoint probed after a deployment.
+    health_path: Mapped[str] = mapped_column(String(64), default="/up", nullable=False)
+    # Source repository (empty when the source is uploaded through the file
+    # manager instead of checked out from git).
+    repo_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    repo_ref: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    # Cargo features detected in the manifest, stored as a comma separated list.
+    cargo_features: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    # Whether the npm build step runs before cargo.
+    npm_build: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Command executed after a successful build (for example "migrate --force").
+    deploy_command: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    # Plain (non secret) environment variables for the runtime.
+    env_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # Secret environment variables, encrypted with the panel master key.
+    secrets_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    # pending | building | built | running | stopped | failed
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     last_build_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_build_log: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    last_build_status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    last_deploy_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     website: Mapped[Website] = relationship("Website")

@@ -111,6 +111,58 @@ class Settings(BaseSettings):
     # pick "Daily at 01:30".
     TIMEZONE: str = ""
 
+    # Automated application deployments -------------------------------------
+    # Source material is kept outside every web root. The worker owns this
+    # private directory and only the panel's privilege-separated daemon can
+    # install an approved tree into a managed application root.
+    DEPLOYMENT_WORKSPACE_DIR: Path = Path("/var/lib/nexopanel/deployments")
+    DEPLOYMENT_LOG_DIR: Path = Path("/var/log/nexopanel/deployments")
+
+    # Archive ingestion is streamed and bounded before and during extraction.
+    DEPLOYMENT_ARCHIVE_MAX_BYTES: int = 100 * 1024 * 1024
+    DEPLOYMENT_EXTRACTED_MAX_BYTES: int = 500 * 1024 * 1024
+    DEPLOYMENT_ARCHIVE_MAX_FILES: int = 10_000
+    DEPLOYMENT_ARCHIVE_MAX_FILE_BYTES: int = 100 * 1024 * 1024
+    DEPLOYMENT_ARCHIVE_MAX_RATIO: int = 100
+
+    # Git acquisition is deliberately separate from the privileged daemon. It
+    # runs as the unprivileged panel worker with prompts, hooks, submodules and
+    # user/global Git configuration disabled.
+    DEPLOYMENT_GIT_TIMEOUT_SECONDS: int = 300
+    DEPLOYMENT_GIT_ALLOWED_HOSTS: list[str] = Field(default_factory=list)
+    DEPLOYMENT_GIT_MAX_FILES: int = 10_000
+    DEPLOYMENT_GIT_MAX_BYTES: int = 500 * 1024 * 1024
+
+    # The deployment runtime must use a rootless Docker daemon. An empty
+    # DOCKER_HOST means "discover $XDG_RUNTIME_DIR/docker.sock"; the rootful
+    # /var/run/docker.sock is never used as a fallback.
+    DEPLOYMENT_DOCKER_HOST: str = ""
+    DEPLOYMENT_REQUIRE_ROOTLESS_DOCKER: bool = True
+    DEPLOYMENT_DOCKER_BINARY: str = "/usr/bin/docker"
+    DEPLOYMENT_COMPOSE_TIMEOUT_SECONDS: int = 1_800
+    DEPLOYMENT_HEALTH_TIMEOUT_SECONDS: int = 120
+    DEPLOYMENT_PORT_MIN: int = 18_000
+    DEPLOYMENT_PORT_MAX: int = 19_999
+
+    # Hard resource ceilings applied to every generated application stack.
+    DEPLOYMENT_MEMORY_LIMIT: str = "512m"
+    DEPLOYMENT_CPU_LIMIT: str = "1.0"
+    DEPLOYMENT_PIDS_LIMIT: int = 256
+    DEPLOYMENT_LOG_MAX_BYTES: int = 2 * 1024 * 1024
+
+    # Rootless containers reach host-only services through an administrator-
+    # managed gateway/forwarder. These defaults deliberately do not fall back
+    # to exposing the database or MTA on a public interface.
+    DEPLOYMENT_DATABASE_HOST: str = "host.docker.internal"
+    # MariaDB account host observed by the local server after the administrator-
+    # managed gateway forwards the connection. Keep this restricted instead of
+    # granting the application user access from every network ("%").
+    DEPLOYMENT_DATABASE_ACCOUNT_HOST: str = "localhost"
+    DEPLOYMENT_MARIADB_PORT: int = 3_306
+    DEPLOYMENT_POSTGRESQL_PORT: int = 5_432
+    DEPLOYMENT_MAIL_HOST: str = "host.docker.internal"
+    DEPLOYMENT_LOCAL_MAIL_PORT: int = 25
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

@@ -51,6 +51,36 @@ async def init_db_schema() -> None:
             "ALTER TABLE cron_jobs ADD COLUMN backup_to VARCHAR(255) NOT NULL DEFAULT ''",
             "ALTER TABLE cron_jobs ADD COLUMN category VARCHAR(64) NOT NULL DEFAULT 'system'",
             "ALTER TABLE cron_jobs ADD COLUMN remark VARCHAR(255) NOT NULL DEFAULT ''",
+            # Automated deployment rollback metadata. New installations get
+            # this from create_all(); this ALTER upgrades existing panels.
+            "ALTER TABLE deployments ADD COLUMN previous_vhost TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE deployments ADD COLUMN source_revision VARCHAR(128) NOT NULL DEFAULT ''",
+            "ALTER TABLE deployments ADD COLUMN active_job_id INTEGER",
+            # Immutable pre-deployment route snapshot plus the deletion claim
+            # state. Existing installations receive them additively.
+            "ALTER TABLE deployments ADD COLUMN original_vhost TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE deployments ADD COLUMN original_vhost_enabled BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE deployments ADD COLUMN vhost_managed BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE deployments ADD COLUMN cleanup_pending BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE deployments ADD COLUMN cleanup_started_at DATETIME",
+            # The Rust runtime module. The table shipped with the very first
+            # (orphaned) schema, so an installation that already has it needs
+            # the newer columns added one by one.
+            "ALTER TABLE rust_components ADD COLUMN framework VARCHAR(32) NOT NULL DEFAULT 'rust'",
+            "ALTER TABLE rust_components ADD COLUMN crate_path VARCHAR(512) NOT NULL DEFAULT 'app'",
+            "ALTER TABLE rust_components ADD COLUMN binary_name VARCHAR(128) NOT NULL DEFAULT 'app'",
+            "ALTER TABLE rust_components ADD COLUMN workspace_path VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN port INTEGER NOT NULL DEFAULT 3000",
+            "ALTER TABLE rust_components ADD COLUMN health_path VARCHAR(64) NOT NULL DEFAULT '/up'",
+            "ALTER TABLE rust_components ADD COLUMN repo_url VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN repo_ref VARCHAR(128) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN cargo_features VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN npm_build BOOLEAN NOT NULL DEFAULT 1",
+            "ALTER TABLE rust_components ADD COLUMN deploy_command VARCHAR(255) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN env_json JSON NOT NULL DEFAULT '{}'",
+            "ALTER TABLE rust_components ADD COLUMN secrets_encrypted TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN last_build_status VARCHAR(32) NOT NULL DEFAULT ''",
+            "ALTER TABLE rust_components ADD COLUMN last_deploy_at DATETIME",
         ):
             try:
                 await conn.execute(text(col_sql))
@@ -58,6 +88,28 @@ async def init_db_schema() -> None:
                     schedule_type_added = True
             except Exception:
                 pass
+
+        try:
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_deployments_active_job_id "
+                    "ON deployments(active_job_id)"
+                )
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_deployments_domain "
+                    "ON deployments(domain)"
+                )
+            )
+        except Exception:
+            # Existing installations with historical duplicate domains keep
+            # their rows; new writes are still protected by the application
+            # invariant and by fresh databases created from the model.
+            pass
 
         # Tasks that existed before the task editor carry a hand-written cron
         # expression. Mark them as "custom" once, so the editor does not
@@ -102,6 +154,8 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
                 "subdomains:write",
                 "apps:read",
                 "apps:deploy",
+                "rust:read",
+                "rust:write",
                 "files:read",
                 "files:write",
                 "ssl:read",
@@ -129,6 +183,15 @@ async def seed_defaults(db: AsyncSession, initial_admin_password: str | None = N
         db.add(auditor_role)
 
     await db.flush()
+
+    # Keep built-in roles current when the panel is upgraded in place. The
+    # administrator always retains the wildcard grant; auditors gain read-only
+    # visibility into the new deployment history without gaining control over
+    # application deployments.
+    if "*" not in (admin_role.permissions or []):
+        admin_role.permissions = ["*", *ALL_PERMISSIONS]
+    if "deployments:read" not in (auditor_role.permissions or []):
+        auditor_role.permissions = [*sorted(set(auditor_role.permissions or [])), "deployments:read"]
 
     # 4. Admin user
     admin_user = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()

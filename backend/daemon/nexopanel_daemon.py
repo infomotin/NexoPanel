@@ -87,6 +87,10 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/rustc",
     "/usr/local/bin/rustup",
     "/usr/bin/rustup",
+    # Node toolchain. The panel runs `npm ci` / `npm run build` as part of the
+    # application build pipeline, always under the site's own account.
+    "/usr/bin/npm",
+    "/usr/local/bin/npm",
     # Privilege-dropping wrapper used to compile Rust crates as the site user
     # instead of as root (cargo build executes arbitrary build.rs code).
     "/usr/bin/setpriv",
@@ -966,7 +970,53 @@ PRIVILEGE_DROP_TARGETS = {
     "/usr/bin/cargo",
     "/usr/local/bin/rustc",
     "/usr/bin/rustc",
+    # `git clone` / `git checkout` execute repository hooks and `npm ci` /
+    # `npm run build` execute package lifecycle scripts, so neither may ever
+    # run as root: both are wrapped in setpriv by the build pipeline.
+    "/usr/bin/git",
+    "/usr/bin/npm",
+    "/usr/local/bin/npm",
 }
+
+# npm subcommands the build pipeline is allowed to run. `npm exec` is
+# deliberately absent: it downloads and executes an arbitrary package.
+NPM_SUBCOMMANDS = {"ci", "install", "run", "ls"}
+NPM_FLAGS = {
+    "--no-audit",
+    "--no-fund",
+    "--ignore-scripts",
+    "--prefer-offline",
+    "--offline",
+    "--production",
+    "--silent",
+    "--quiet",
+}
+NPM_VALUE_FLAGS = {
+    "--audit",
+    "--fund",
+    "--omit",
+    "--include",
+    "--prefix",
+    "--loglevel",
+    "--workspace",
+    "--workspaces",
+}
+
+# git invocations permitted under the privilege-dropping wrapper. The generic
+# `_validate_git` schema stays permissive for the host-level source installer;
+# a repository that belongs to a site must not be able to smuggle arbitrary
+# git configuration (pagers, credential helpers, ssh commands) through the
+# panel, so the wrapped variant gets its own narrow schema.
+GIT_STRICT_ACTIONS = {"clone", "fetch", "checkout", "rev-parse", "reset"}
+GIT_STRICT_FLAGS = {
+    "--quiet",
+    "--progress",
+    "--force",
+    "--no-tags",
+    "--single-branch",
+    "--prune",
+}
+GIT_STRICT_VALUE_FLAGS = {"--depth", "--branch", "--upload-pack", "--config"}
 
 
 def _validate_cargo(args: list[str]) -> str | None:
@@ -1060,6 +1110,73 @@ def _validate_rustup(args: list[str]) -> str | None:
     return f"Unsupported rustup subcommand: {sub}"
 
 
+def _validate_npm(args: list[str]) -> str | None:
+    """Validate an npm invocation used by the application build pipeline."""
+    if not args:
+        return "npm requires a subcommand"
+    sub = args[0]
+    if sub not in NPM_SUBCOMMANDS:
+        return f"Unsupported npm subcommand: {sub}"
+    expect_value = False
+    for arg in args[1:]:
+        if expect_value:
+            expect_value = False
+            if not re.match(r"^[A-Za-z0-9_./@:+-]{1,256}$", arg):
+                return f"Unsupported npm argument value: {arg}"
+            continue
+        if arg in NPM_VALUE_FLAGS:
+            expect_value = True
+            continue
+        if arg in NPM_FLAGS:
+            continue
+        if arg.startswith("--") and "=" in arg:
+            flag = arg.split("=", 1)[0]
+            if flag in NPM_VALUE_FLAGS or flag in NPM_FLAGS:
+                continue
+            return f"Unsupported npm flag: {arg}"
+        if arg.startswith("-"):
+            return f"Unsupported npm flag: {arg}"
+        if re.match(r"^[A-Za-z0-9_@/.:-]{1,128}$", arg):
+            continue  # package name or script name
+        return f"Unsupported npm argument: {arg}"
+    if expect_value:
+        return "npm flag is missing its value"
+    return None
+
+
+def _validate_git_strict(args: list[str]) -> str | None:
+    """Validate a git invocation that runs under the privilege-dropping wrapper."""
+    if not args:
+        return "git requires arguments"
+    action = args[0]
+    if action not in GIT_STRICT_ACTIONS:
+        return f"Unsupported git action: {action}"
+    expect_value = False
+    for arg in args[1:]:
+        if expect_value:
+            expect_value = False
+            if len(arg) > 512 or any(ch in arg for ch in "\n\r\x00"):
+                return f"Unsupported git argument value: {arg}"
+            continue
+        if arg in GIT_STRICT_VALUE_FLAGS:
+            expect_value = True
+            continue
+        if arg in GIT_STRICT_FLAGS:
+            continue
+        if arg.startswith("--") and "=" in arg:
+            flag = arg.split("=", 1)[0]
+            if flag in GIT_STRICT_VALUE_FLAGS or flag in GIT_STRICT_FLAGS:
+                continue
+            return f"Unsupported git flag: {arg}"
+        if arg.startswith("-"):
+            return f"Unsupported git flag: {arg}"
+        if len(arg) > 512 or any(ch in arg for ch in "\n\r\x00"):
+            return "Unsupported git argument"
+    if expect_value:
+        return "git flag is missing its value"
+    return None
+
+
 def _validate_setpriv(args: list[str]) -> str | None:
     """Validate a privilege-dropping wrapper invocation.
 
@@ -1092,7 +1209,9 @@ def _validate_setpriv(args: list[str]) -> str | None:
     target = target_args[0]
     if target not in PRIVILEGE_DROP_TARGETS:
         return f"setpriv may not wrap {target}"
-    validator = _EXEC_VALIDATORS.get(target)
+    # A wrapped binary gets the stricter schema: it runs with the site's own
+    # account, but it must still not be usable as a generic command runner.
+    validator = STRICT_PRIVILEGE_DROP_VALIDATORS.get(target) or _EXEC_VALIDATORS.get(target)
     if validator is None:
         return f"No argument schema for {target}"
     error = validator(target_args[1:])
@@ -1185,6 +1304,17 @@ _EXEC_VALIDATORS = {
     "/usr/local/bin/rustup": _validate_rustup,
     "/usr/bin/rustup": _validate_rustup,
     "/usr/bin/setpriv": _validate_setpriv,
+    "/usr/bin/npm": _validate_npm,
+    "/usr/local/bin/npm": _validate_npm,
+}
+
+# Binaries that are wrapped in `setpriv` get a stricter argument schema than
+# the same binary used directly: a wrapped command runs with the site's own
+# account, but the panel must still not expose it as a generic runner.
+STRICT_PRIVILEGE_DROP_VALIDATORS = {
+    "/usr/bin/git": _validate_git_strict,
+    "/usr/bin/npm": _validate_npm,
+    "/usr/local/bin/npm": _validate_npm,
 }
 
 
@@ -1207,17 +1337,52 @@ EXEC_ENV_KEYS = {
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
     "CARGO_NET_OFFLINE",
+    "CARGO_NET_GIT_FETCH_WITH_CLI",
     "RUSTUP_HOME",
     "HOME",
     "TMPDIR",
     "LANG",
     "LC_ALL",
+    "NODE_ENV",
+    "npm_config_cache",
+    "npm_config_offline",
 }
 
 # Environment variables whose value must point inside a panel-owned root.
-EXEC_ENV_PATH_KEYS = {"CARGO_HOME", "CARGO_TARGET_DIR", "HOME", "TMPDIR"}
+EXEC_ENV_PATH_KEYS = {
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "HOME",
+    "TMPDIR",
+    "npm_config_cache",
+}
 EXEC_ENV_PATH_PREFIXES = ("/var/www/", "/var/backups/nexopanel/", "/run/nexopanel/")
 EXEC_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@=+-]{1,512}$")
+
+# A regular panel command is short-lived. An application build (cargo build /
+# npm ci) legitimately runs for many minutes, so those binaries get a larger
+# ceiling - but never an unbounded one.
+MAX_EXEC_TIMEOUT_SECONDS = 600
+MAX_BUILD_TIMEOUT_SECONDS = 3600
+BUILD_BINARIES = {
+    "/usr/local/bin/cargo",
+    "/usr/bin/cargo",
+    "/usr/bin/npm",
+    "/usr/local/bin/npm",
+    "/usr/bin/git",
+}
+
+
+def _exec_timeout_cap(args: list[str]) -> int:
+    """Return the maximum runtime allowed for the given argv."""
+    target = args[0] if args else ""
+    if target in BUILD_BINARIES:
+        return MAX_BUILD_TIMEOUT_SECONDS
+    if target == "/usr/bin/setpriv" and "--" in args:
+        wrapped = args[args.index("--") + 1] if len(args) > args.index("--") + 1 else ""
+        if wrapped in BUILD_BINARIES:
+            return MAX_BUILD_TIMEOUT_SECONDS
+    return MAX_EXEC_TIMEOUT_SECONDS
 
 
 def _build_exec_env(env_overrides: Any) -> tuple[dict[str, str] | None, str | None]:
@@ -1414,7 +1579,7 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         validation_error = _validate_exec_args(args)
         if validation_error:
             return {"returncode": 126, "stdout": "", "stderr": f"Command rejected: {validation_error}"}
-        timeout = min(int(payload.get("timeout", 120)), 600)
+        timeout = min(int(payload.get("timeout", 120)), _exec_timeout_cap(args))
         stdin_data = payload.get("stdin")
         if stdin_data is not None and not isinstance(stdin_data, str):
             return {"returncode": 1, "stdout": "", "stderr": "Invalid stdin payload"}

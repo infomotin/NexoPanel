@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 
@@ -31,12 +33,17 @@ def create_engine_and_session(database_url: str | None = None):
         if str(db_file) != ":memory:":
             db_file.parent.mkdir(parents=True, exist_ok=True)
 
-    engine = create_async_engine(
-        url,
-        echo=settings.DEBUG,
-        future=True,
-        connect_args={"check_same_thread": False} if "sqlite" in url else {},
-    )
+    engine_options: dict[str, Any] = {
+        "echo": settings.DEBUG,
+        "future": True,
+        "connect_args": {"check_same_thread": False} if "sqlite" in url else {},
+    }
+    # Keep every connection to an in-memory SQLite database on the same
+    # underlying connection. This is required by isolated tests and by any
+    # process that opens more than one session against the test database.
+    if url in {"sqlite+aiosqlite:///:memory:", "sqlite:///:memory:"}:
+        engine_options["poolclass"] = StaticPool
+    engine = create_async_engine(url, **engine_options)
     if "sqlite" in url:
         event.listen(engine.sync_engine, "connect", _configure_sqlite_pragmas)
 
