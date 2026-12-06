@@ -1,0 +1,232 @@
+{#-
+  The nginx configuration of one hosted application.
+
+  The file contains the HTTP server block and - when a certificate is
+  available - the matching HTTPS server block.  Both blocks use exactly the
+  same server name list, so the SNI name of a request selects one site and
+  one site only.  Every value in this template has been validated by
+  ``app.services.hosting.templates`` before it is rendered.
+-#}
+# Managed by NexoPanel - application {{ slug }}
+# Primary domain: {{ primary_domain }}
+{% macro app_locations() %}
+    # ACME HTTP-01 challenge. The directory is shared by every site so one
+    # web root answers the validation request of every domain of the host.
+    location ^~ /.well-known/acme-challenge/ {
+        alias {{ acme_webroot }}/.well-known/acme-challenge/;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+{% if runtime_type == "php" %}
+{% if mount_path != "/" %}
+    # The application is mounted below {{ mount_path }}.
+    location = {{ mount_path }} {
+        return 301 {{ mount_path }}/;
+    }
+
+    location {% if mount_path != "/" %}{{ mount_path }}{% endif %}/ {
+{% if mount_path != "/" %}
+        # The mount prefix is removed before the request reaches PHP.
+        rewrite ^{{ mount_path }}(/.*)?$ $1 break;
+{% endif %}
+        try_files $uri $uri/ {{ php_entry_point }}?$query_string;
+    }
+{% else %}
+    location / {
+        try_files $uri $uri/ {{ php_entry_point }}?$query_string;
+    }
+{% endif %}
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+        fastcgi_index {{ php_entry_point }};
+        fastcgi_pass unix:{{ php_socket }};
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        fastcgi_param HTTPS $https if_not_empty;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_read_timeout {{ fastcgi_timeout }};
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+    }
+{% elif runtime_type == "python" %}
+    # Static assets are served by nginx and never reach the application.
+    location ^~ {% if mount_path != "/" %}{{ mount_path }}{% endif %}/static/ {
+        alias {{ static_root }}/static/;
+        access_log off;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location = {{ mount_path }} {
+{% if mount_path != "/" %}
+        return 301 {{ mount_path }}/;
+{% else %}
+        proxy_pass http://unix:{{ python_socket }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout {{ proxy_timeout }};
+        proxy_connect_timeout 30s;
+        proxy_send_timeout {{ proxy_timeout }};
+{% endif %}
+    }
+
+    location {% if mount_path != "/" %}{{ mount_path }}{% endif %}/ {
+{% if mount_path != "/" %}
+        # The trailing slash of the upstream removes the mount prefix before
+        # the request reaches the application.
+        proxy_pass http://unix:{{ python_socket }}/;
+{% else %}
+        proxy_pass http://unix:{{ python_socket }};
+{% endif %}
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+{% if mount_path != "/" %}
+        proxy_set_header X-Forwarded-Prefix {{ mount_path }};
+{% endif %}
+        proxy_read_timeout {{ proxy_timeout }};
+        proxy_connect_timeout 30s;
+        proxy_send_timeout {{ proxy_timeout }};
+        client_max_body_size {{ client_max_body_size }};
+    }
+{% elif runtime_type == "proxy" %}
+    location = {{ mount_path }} {
+{% if mount_path != "/" %}
+        return 301 {{ mount_path }}/;
+{% else %}
+        proxy_pass {{ proxy_upstream }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout {{ proxy_timeout }};
+        proxy_connect_timeout 30s;
+        proxy_send_timeout {{ proxy_timeout }};
+{% endif %}
+    }
+
+    location {{ mount_path }}/ {
+        proxy_pass {{ proxy_upstream }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_read_timeout {{ proxy_timeout }};
+        proxy_connect_timeout 30s;
+        proxy_send_timeout {{ proxy_timeout }};
+        client_max_body_size {{ client_max_body_size }};
+    }
+{% else %}
+    location = {{ mount_path }} {
+{% if mount_path != "/" %}
+        return 301 {{ mount_path }}/;
+{% else %}
+        try_files $uri $uri/ =404;
+{% endif %}
+    }
+
+    location {{ mount_path }}/ {
+        try_files $uri $uri/ =404;
+    }
+{% endif %}
+
+    # Dot files (``.env``, ``.git``) are never served by the web server.
+    location ~ /\.(?!well-known) {
+        deny all;
+        access_log off;
+    }
+{% endmacro %}
+server {
+    listen 80;
+    listen [::]:80;
+{% if is_default_server %}
+    default_server;
+{% endif %}
+    server_name {{ server_names }};
+
+    root {{ document_root }};
+    index index.php index.html index.htm;
+
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+
+{% if force_https and ssl_enabled %}
+    # Everything except the challenge is redirected to the secure server.
+    location ^~ /.well-known/acme-challenge/ {
+        alias {{ acme_webroot }}/.well-known/acme-challenge/;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+{% else %}
+{{ app_locations() }}
+{% endif %}
+
+{% if custom_directives %}
+{{ custom_directives }}
+{% endif %}
+}
+
+{% if ssl_enabled %}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+{% if is_default_server %}
+    default_server;
+{% endif %}
+    http2 on;
+    server_name {{ server_names }};
+
+    root {{ document_root }};
+    index index.php index.html index.htm;
+
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+
+    ssl_certificate {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:NexoPanelSSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+{% if hsts %}
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+{% endif %}
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+{{ app_locations() }}
+
+{% if custom_directives %}
+{{ custom_directives }}
+{% endif %}
+}
+{% endif %}

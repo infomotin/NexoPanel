@@ -1,0 +1,47 @@
+{#-
+  The server block of a redirect alias.
+
+  A redirect alias never serves the application itself: it answers with the
+  configured status code and points at the primary domain of the site.
+-#}
+# Managed by NexoPanel - redirect alias of {{ slug }}
+{% for alias in redirect_aliases %}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ alias.domain }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        alias {{ acme_webroot }}/.well-known/acme-challenge/;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return {{ alias.code }} https://{{ primary_domain }}$request_uri;
+    }
+}
+{% if ssl_enabled %}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name {{ alias.domain }};
+
+    ssl_certificate {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:NexoPanelSSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+{% if hsts %}
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+{% endif %}
+
+    location / {
+        return {{ alias.code }} https://{{ primary_domain }}$request_uri;
+    }
+}
+{% endif %}
+{% endfor %}

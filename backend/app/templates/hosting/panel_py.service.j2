@@ -1,0 +1,47 @@
+{#-
+  A systemd template unit for one Python application.
+
+  The unit is parameterised by the instance name (``%i``), which is the slug
+  of the application.  Everything that belongs to the individual application
+  (account, directories, environment file) is defined by a drop-in next to
+  the instance; the runner reads the runtime configuration from the
+  environment file of the application.
+-#}
+[Unit]
+Description=NexoPanel Python application %i
+Documentation=https://github.com/infomotin/NexoPanel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The account and the directories of the application are defined by the
+# drop-in /etc/systemd/system/panel-py@%i.service.d/10-application.conf.
+User=nexopanel-app
+Group=nexopanel-app
+RuntimeDirectory=apps/%i
+RuntimeDirectoryMode=0750
+UMask=0007
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre={{ runner_path }} prepare %i
+ExecStart={{ runner_path }} run %i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# The application only ever writes inside its own root and inside its own
+# runtime directory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

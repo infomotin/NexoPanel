@@ -1,0 +1,54 @@
+{#-
+  The default server of the host.
+
+  It answers every request whose host name is not owned by a site.  The
+  catch-all never serves an application, it only publishes the ACME
+  challenge directory and answers with "not found" for everything else.
+-#}
+# Managed by NexoPanel - catch-all server
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    root {{ document_root }};
+    index index.html;
+
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+
+    location ^~ /.well-known/acme-challenge/ {
+        alias {{ acme_webroot }}/.well-known/acme-challenge/;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return 404;
+    }
+}
+{% if ssl_enabled %}
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    http2 on;
+    server_name _;
+
+    root {{ document_root }};
+
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+
+    ssl_certificate {{ ssl_cert_path }};
+    ssl_certificate_key {{ ssl_key_path }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:NexoPanelSSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    location / {
+        return 404;
+    }
+}
+{% endif %}

@@ -1,0 +1,38 @@
+{#-
+  A dedicated PHP-FPM pool for one application.
+
+  Every application gets its own pool, its own Unix socket and its own
+  resource limits, so the PHP version and the limits of one site never affect
+  another site on the same host.
+-#}
+; Managed by NexoPanel - application {{ slug }} (PHP {{ php_version }})
+[{{ pool_name }}]
+user = {{ app_user }}
+group = {{ app_group }}
+
+listen = {{ socket_path }}
+listen.owner = {{ listen_owner }}
+listen.group = {{ listen_group }}
+listen.mode = {{ listen_mode }}
+
+pm = {{ pm }}
+pm.max_children = {{ pm_max_children }}
+pm.start_servers = {{ pm_start_servers }}
+pm.min_spare_servers = {{ pm_min_spare_servers }}
+pm.max_spare_servers = {{ pm_max_spare_servers }}
+pm.max_requests = {{ pm_max_requests }}
+
+request_terminate_timeout = {{ request_terminate_timeout }}
+catch_workers_output = yes
+decorate_workers_output = no
+clear_env = yes
+
+; The application may only read and write inside its own root.
+php_admin_value[open_basedir] = {{ open_basedir }}
+php_admin_value[memory_limit] = {{ memory_limit }}
+php_admin_value[upload_max_filesize] = {{ upload_max_filesize }}
+php_admin_value[post_max_size] = {{ post_max_size }}
+php_admin_value[max_execution_time] = {{ max_execution_time }}
+php_admin_value[error_log] = {{ error_log }}
+php_admin_flag[log_errors] = on
+php_admin_flag[display_errors] = off

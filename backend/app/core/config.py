@@ -175,6 +175,52 @@ class Settings(BaseSettings):
     PACKAGE_OPERATION_LOG_MAX_BYTES: int = 512 * 1024
     PACKAGE_OPERATION_HISTORY_LIMIT: int = 200
 
+    # Application hosting plane ---------------------------------------------
+    # Every hosted application lives in its own root and runs under its own
+    # Linux account.  The roots are deliberately outside every web root so a
+    # compromised site cannot reach the source of another site.
+    HOSTING_APP_ROOT: Path = Path("/srv/apps")
+    HOSTING_LOG_ROOT: Path = Path("/var/log/panel")
+    HOSTING_RUNTIME_ROOT: Path = Path("/run/apps")
+    HOSTING_PHP_FPM_SOCKET_DIR: str = "/run/php"
+    HOSTING_ACME_WEBROOT: Path = Path("/var/www/_letsencrypt")
+    HOSTING_RUNNER_PATH: str = "/usr/lib/nexopanel/panel-py-runner"
+    HOSTING_ACME_HOOK_PATH: str = "/usr/lib/nexopanel/panel-acme-dns-hook"
+    HOSTING_ACME_CREDENTIALS_FILE: str = "/etc/nexopanel/acme/dns-credentials.json"
+
+    # The PHP versions the panel may provision.  A version is only offered
+    # when the matching ``php<version>-fpm`` package is installed on the host.
+    HOSTING_PHP_VERSIONS: list[str] = Field(
+        default_factory=lambda: [
+            "7.0",
+            "7.1",
+            "7.2",
+            "7.3",
+            "7.4",
+            "8.0",
+            "8.1",
+            "8.2",
+            "8.3",
+            "8.4",
+            "8.5",
+        ]
+    )
+    HOSTING_PYTHON_VERSIONS: list[str] = Field(
+        default_factory=lambda: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    )
+
+    # Resource ceilings of a hosted application.
+    HOSTING_FPM_MAX_CHILDREN: int = 20
+    HOSTING_PYTHON_WORKERS: int = 2
+    HOSTING_PYTHON_START_TIMEOUT_SECONDS: int = 60
+    HOSTING_MAX_UPLOAD_MB: int = 64
+    HOSTING_PROXY_TIMEOUT_SECONDS: int = 300
+    HOSTING_FPM_REQUEST_TIMEOUT_SECONDS: int = 300
+
+    # The contact address certbot uses for the expiry notices.  A per-site
+    # address overrides it.
+    HOSTING_CERTBOT_EMAIL: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

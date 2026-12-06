@@ -1,12 +1,13 @@
 """API v1 router aggregation."""
 from fastapi import APIRouter
 
-from app.api.v1 import ai, apps, auth, backups, cron, db_admin, deployments, dns, docker, files, firewall, ftp, mail, packages, processes, rbac, rust, security, sites, ssl, system, terminal
+from app.api.v1 import ai, apps, auth, backups, cron, db_admin, deployments, dns, docker, files, firewall, ftp, mail, packages, processes, rbac, rust, security, sites, ssl, system, terminal, websites
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(auth.router)
 api_router.include_router(rbac.router)
 api_router.include_router(sites.router)
+api_router.include_router(websites.router)
 api_router.include_router(apps.router)
 api_router.include_router(files.router)
 api_router.include_router(ftp.router)

@@ -1,0 +1,184 @@
+"""Tests for the Python application hosting."""
+from __future__ import annotations
+
+import pytest
+
+from app.services.executor import ExecutionResult
+from app.services.hosting.python_app import (
+    MAX_ACCOUNT_LENGTH,
+    SERVER_MODES,
+    app_group,
+    app_root,
+    app_user,
+    render_env_file,
+    render_service_dropin,
+    render_service_unit,
+    render_socket_unit,
+    socket_path,
+    unit_name,
+    validate_entry_point,
+    validate_env_vars,
+    validate_python_version,
+    validate_server_mode,
+)
+from app.services.hosting.spec import HostingError, PythonSpec
+
+
+def python_spec(**overrides) -> PythonSpec:
+    values = {
+        "slug": "pyapp",
+        "app_user": "panel-pyapp",
+        "app_group": "panel-pyapp",
+        "primary_domain": "api.example.com",
+        "document_root": "/srv/apps/pyapp/public",
+        "static_root": "/srv/apps/pyapp/public",
+        "app_socket": "/run/apps/pyapp/app.sock",
+        "runtime_version": "3.12",
+        "server_mode": "gunicorn_wsgi",
+        "entry_point": "app:application",
+        "access_log": "/var/log/panel/pyapp/access.log",
+        "error_log": "/var/log/panel/pyapp/error.log",
+    }
+    values.update(overrides)
+    return PythonSpec(**values)
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("entry", ["app:application", "main:app", "project.wsgi:application"])
+def test_valid_entry_points_are_accepted(entry: str):
+    assert validate_entry_point(entry) == entry
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        "application",
+        "app:",
+        ":application",
+        "app:application; rm -rf /",
+        "app:application\nroot:x",
+        "$(id):application",
+        "app:application application",
+    ],
+)
+def test_invalid_entry_points_are_rejected(entry: str):
+    with pytest.raises(HostingError):
+        validate_entry_point(entry)
+
+
+def test_server_modes_are_restricted():
+    assert validate_server_mode("gunicorn_wsgi") == "gunicorn_wsgi"
+    with pytest.raises(HostingError):
+        validate_server_mode("uwsgi")
+
+
+def test_python_versions_are_validated():
+    assert validate_python_version("3.12") == "3.12"
+    with pytest.raises(HostingError):
+        validate_python_version("3.7")
+    with pytest.raises(HostingError):
+        validate_python_version("3.12; id")
+
+
+def test_environment_variables_are_validated():
+    assert validate_env_vars({"SECRET_KEY": "value"}) == {"SECRET_KEY": "value"}
+    with pytest.raises(HostingError):
+        validate_env_vars({"APP_SLUG": "evil"})
+    with pytest.raises(HostingError):
+        validate_env_vars({"lower_case": "value"})
+    with pytest.raises(HostingError):
+        validate_env_vars({"KEY": "value\nOTHER=1"})
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+def test_paths_of_an_application():
+    assert str(app_root("pyapp")) == "/srv/apps/pyapp"
+    assert socket_path("pyapp") == "/run/apps/pyapp/app.sock"
+    assert unit_name("pyapp") == "panel-py@pyapp.service"
+
+
+def test_the_account_name_is_short_and_unique():
+    assert app_user("pyapp") == "panel-pyapp"
+    assert app_group("pyapp") == "panel-pyapp"
+    long_slug = "a-very-long-application-slug-that-does-not-fit-into-an-account"
+    assert len(app_user(long_slug)) <= MAX_ACCOUNT_LENGTH
+    assert app_user(long_slug) != app_user(long_slug + "b")
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+def test_the_service_unit_protects_the_runtime_directory():
+    unit = render_service_unit()
+    assert "RuntimeDirectory=apps/%i" in unit
+    assert "RuntimeDirectoryMode=0750" in unit
+    assert "UMask=0007" in unit
+    assert "ExecStart=/usr/lib/nexopanel/panel-py-runner run %i" in unit
+    assert "ExecStartPre=/usr/lib/nexopanel/panel-py-runner prepare %i" in unit
+    assert "NoNewPrivileges=yes" in unit
+    assert "ProtectSystem=strict" in unit
+
+
+def test_the_socket_unit_uses_the_runtime_directory():
+    unit = render_socket_unit()
+    assert "ListenStream=/run/apps/%i/app.sock" in unit
+    assert "SocketMode=0660" in unit
+    assert "RuntimeDirectoryMode=0750" in unit
+
+
+def test_the_dropin_binds_the_application_to_its_own_account():
+    dropin = render_service_dropin(python_spec())
+    assert "User=panel-pyapp" in dropin
+    assert "Group=panel-pyapp" in dropin
+    # The web server account is a member of the group of the application, so
+    # nginx can connect to the socket of the application.
+    assert "SupplementaryGroups=www-data" in dropin
+    assert "WorkingDirectory=/srv/apps/pyapp" in dropin
+    assert "EnvironmentFile=-/srv/apps/pyapp/.env" in dropin
+
+
+def test_the_environment_file_carries_the_runtime_configuration():
+    content = render_env_file(python_spec(), {"SECRET_KEY": "value"})
+    assert "APP_SLUG=pyapp" in content
+    assert "APP_MODE=gunicorn_wsgi" in content
+    assert "APP_ENTRY=app:application" in content
+    assert "APP_SOCKET=/run/apps/pyapp/app.sock" in content
+    assert "APP_VENV=/srv/apps/pyapp/venv" in content
+    assert "ROOT_PATH=/" in content
+    assert "SECRET_KEY=value" in content
+
+
+def test_the_environment_file_quotes_a_value_with_spaces():
+    content = render_env_file(python_spec(), {"GREETING": "hello world"})
+    assert 'GREETING="hello world"' in content
+
+
+def test_the_environment_file_rejects_an_injection():
+    with pytest.raises(HostingError):
+        render_env_file(python_spec(), {"GREETING": "hello\nEVIL=1"})
+
+
+# ---------------------------------------------------------------------------
+# The service state
+# ---------------------------------------------------------------------------
+async def test_the_service_state_is_read_from_systemd():
+    class Executor:
+        use_mock = True
+
+        async def run_command(self, args, timeout=120, stdin=None, *, cwd=None, env=None):
+            return ExecutionResult(returncode=0, stdout="active\n", stderr="")
+
+    from app.services.hosting.python_app import service_state
+
+    state = await service_state(Executor(), "pyapp")
+    assert state["active"] is True
+    assert state["unit"] == "panel-py@pyapp.service"
+
+
+def test_the_server_modes_are_documented():
+    assert set(SERVER_MODES) == {"gunicorn_wsgi", "gunicorn_asgi", "uvicorn_asgi"}

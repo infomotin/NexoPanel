@@ -101,9 +101,97 @@ class Website(Base):
     app_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+    # --- The application hosting plane ------------------------------------
+    # The canonical, normalised primary domain of the site.  It mirrors
+    # ``domain`` and carries the punycode form of an internationalised name.
+    primary_domain: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # The additional domains of the site.  Every entry is an object with a
+    # ``domain`` and a ``type`` (``alias``/``redirect_301``/``redirect_302``).
+    domain_aliases: Mapped[list[dict]] = mapped_column(JSON, default=list, nullable=False)
+    # At most one site of the host may be the default server.
+    is_catchall_fallback: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # The ACME mode (none/http01/dns01/custom) and the state of the certificate.
+    ssl_mode: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    ssl_status: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
+    ssl_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ssl_cert_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    ssl_key_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    # The HSTS header of the HTTPS server block.
+    hsts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # The runtime of the site: the PHP version or the Python version.
+    runtime_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # The database instance the site is bound to.
+    db_engine_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The entry point of a Python application (``module:attribute``).
+    entry_point: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    # The server mode of a Python application.
+    python_server_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # The prefix the application is served below.
+    mount_path: Mapped[str] = mapped_column(String(128), default="/", nullable=False)
+    # The environment of the application, encrypted at rest.
+    env_vars: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    # The per-application PHP overrides.
+    php_settings: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # The slug and the Linux account of the application on the host.
+    app_slug: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    app_user: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     subdomains: Mapped[list[Subdomain]] = relationship(
         "Subdomain", back_populates="parent_website", cascade="all, delete-orphan"
     )
+
+
+class DatabaseInstance(Base):
+    """A MySQL/MariaDB server the panel may provision databases on.
+
+    Several instances may run on the same host, each with its own port and
+    its own Unix socket.  The operator chooses the instance a site is bound
+    to.
+    """
+
+    __tablename__ = "database_instances"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    engine: Mapped[str] = mapped_column(String(32), nullable=False)  # mariadb | mysql
+    version: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    host: Mapped[str] = mapped_column(String(128), default="127.0.0.1", nullable=False)
+    port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    socket_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    managed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    def payload(self) -> dict[str, Any]:
+        """The API representation of the instance."""
+        return {
+            "id": self.id,
+            "key": self.key,
+            "engine": self.engine,
+            "version": self.version,
+            "host": self.host,
+            "port": self.port,
+            "socket_path": self.socket_path,
+            "managed": self.managed,
+            "status": self.status,
+        }
+
+
+class WebsiteDatabase(Base):
+    """The database that belongs to a hosted site."""
+
+    __tablename__ = "website_databases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    website_id: Mapped[int] = mapped_column(
+        ForeignKey("websites.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    instance_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    db_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    db_user: Mapped[str] = mapped_column(String(64), nullable=False)
+    db_password_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class Subdomain(Base):

@@ -55,6 +55,8 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/doveconf",
     "/usr/bin/mariadb",
     "/usr/bin/mariadb-dump",
+    "/usr/bin/mysql",
+    "/usr/bin/mysql-dump",
     "/usr/bin/psql",
     "/usr/bin/pg_dump",
     "/usr/bin/certbot",
@@ -96,6 +98,23 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/setpriv",
 }
 
+# The PHP-FPM binaries of the versions the panel may provision.  They are
+# only used to validate a pool configuration (``-t``).
+PHP_FPM_VERSIONS: tuple[str, ...] = (
+    "7.0",
+    "7.1",
+    "7.2",
+    "7.3",
+    "7.4",
+    "8.0",
+    "8.1",
+    "8.2",
+    "8.3",
+    "8.4",
+    "8.5",
+)
+ALLOWED_BINARIES |= {f"/usr/sbin/php-fpm{version}" for version in PHP_FPM_VERSIONS}
+
 ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     "/etc/nginx/",
     "/etc/bind/",
@@ -107,6 +126,28 @@ ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     "/var/www/",
     "/var/mail/vhosts/",
     "/var/backups/nexopanel/",
+    # The application hosting plane: the PHP-FPM pools of the applications,
+    # their roots, their log directories and the helper scripts of the
+    # application units.
+    "/etc/php/",
+    "/srv/apps/",
+    "/var/log/panel/",
+    "/usr/lib/nexopanel/",
+)
+
+# The configuration roots the panel may read (and inspect) for a hosted
+# application.  The read operation never reaches outside these trees, so the
+# privileged daemon cannot be used to exfiltrate arbitrary files.
+HOSTING_READ_PREFIXES: tuple[str, ...] = (
+    "/etc/nginx/sites-available/",
+    "/etc/nginx/sites-enabled/",
+    "/etc/php/",
+    "/etc/systemd/system/",
+    "/etc/letsencrypt/",
+    "/srv/apps/",
+    "/run/apps/",
+    "/var/log/panel/",
+    "/usr/lib/nexopanel/",
 )
 
 # SSH daemon configuration. Deliberately narrower than ALLOWED_WRITE_PREFIXES:
@@ -237,6 +278,9 @@ ZONE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,253}$")
 DOCKER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 DOCKER_IMAGE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$")
 DOMAIN_RE = re.compile(r"^(?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
+
+# The Unix socket of a local database server.
+DB_SOCKET_RE = re.compile(r"^/(?:run|var/run|tmp)/[A-Za-z0-9_./-]*\.sock$")
 PORT_SPEC_RE = re.compile(r"^(?:\d{1,5})(?::\d{1,5})?/(?:tcp|udp)$")
 
 SYSTEMCTL_ACTIONS = {
@@ -357,6 +401,7 @@ SS_ALLOWED_ARGS = {
     ("-H", "-ltnp"),
     ("-H", "-ltnup"),
     ("-H", "-tulnp"),
+    ("-H", "-lxnp"),
 }
 
 UFW_ACTIONS = {"status", "allow", "deny", "reject", "delete", "enable", "disable", "reload", "show", "default", "rule"}
@@ -364,9 +409,50 @@ UFW_ACTIONS = {"status", "allow", "deny", "reject", "delete", "enable", "disable
 UFW_PROTOCOLS = {"tcp", "udp", "icmp", "icmpv6", "esp", "ah", "gre", "sctp", "any"}
 UFW_DEFAULT_POLICIES = {"allow", "deny", "reject"}
 UFW_DIRECTIONS = {"incoming", "outgoing", "routed"}
-CERTBOT_ACTIONS = {"certonly", "renew"}
-CERTBOT_VALUE_FLAGS = {"-d", "--domain", "-n", "--cert-name", "-w", "--webroot-path", "-m", "--email"}
-CERTBOT_FLAGS = {"--non-interactive", "--agree-tos", "--force-renewal", "--quiet", "-q", "--keep-until-expiring", "--standalone", "--nginx", "--apache", "--webroot"}
+CERTBOT_ACTIONS = {"certonly", "renew", "revoke", "delete"}
+CERTBOT_VALUE_FLAGS = {
+    "-d",
+    "--domain",
+    "-n",
+    "--cert-name",
+    "-w",
+    "--webroot-path",
+    "-m",
+    "--email",
+    "--preferred-challenges",
+    "--manual-auth-hook",
+    "--manual-cleanup-hook",
+}
+CERTBOT_FLAGS = {
+    "--non-interactive",
+    "--agree-tos",
+    "--force-renewal",
+    "--quiet",
+    "-q",
+    "--keep-until-expiring",
+    "--standalone",
+    "--nginx",
+    "--apache",
+    "--webroot",
+    "--manual",
+    "--manual-public-ip-logging-ok",
+    "--expand",
+    "--dry-run",
+}
+
+# The webroots the ACME challenge may be published under.
+CERTBOT_WEBROOT_PREFIXES = ("/var/www/acme-challenge", "/var/www/_letsencrypt")
+
+# The hook that publishes the DNS-01 challenge.
+CERTBOT_HOOK_PREFIX = "/usr/lib/nexopanel/"
+
+# A hostname of an ACME certificate.  Beside the ordinary hostnames a
+# wildcard and an internationalised (punycode) top level domain are allowed.
+ACME_DOMAIN_RE = re.compile(
+    r"^(?:\*\.)?"
+    r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
+    r"(?:xn--[a-zA-Z0-9-]{2,59}|[a-zA-Z]{2,63})$"
+)
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[A-Za-z0-9.-]{1,190}$")
 FAIL2BAN_ACTIONS = {"status", "set", "get"}
 FAIL2BAN_JAIL_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -567,6 +653,8 @@ def _validate_db_client(args: list[str], *, allow_sql: bool = True) -> str | Non
 
     Only the SQL text (the argument following -e/--execute/-c/--command) is
     free-form; every other positional argument must be a plain identifier.
+    The connection target is restricted to the local host: the panel may talk
+    to a database of the machine, never to an arbitrary remote server.
     """
     skip_next = False
     value_flag: str | None = None
@@ -575,6 +663,22 @@ def _validate_db_client(args: list[str], *, allow_sql: bool = True) -> str | Non
             skip_next = False
             if value_flag == "-F":
                 # Delimiter can be single character or escaped tab/comma
+                continue
+            if value_flag in ("-u", "--user"):
+                if not DB_IDENTIFIER_RE.match(arg):
+                    return f"Invalid database user: {arg}"
+                continue
+            if value_flag in ("--host", "-h"):
+                if arg not in ("localhost", "127.0.0.1", "::1"):
+                    return f"Unsupported database host: {arg}"
+                continue
+            if value_flag in ("--port", "-P"):
+                if not arg.isdigit() or not (1 <= int(arg) <= 65535):
+                    return f"Invalid database port: {arg}"
+                continue
+            if value_flag in ("--socket", "-S"):
+                if not DB_SOCKET_RE.match(arg):
+                    return f"Invalid database socket: {arg}"
                 continue
             if value_flag is not None and not DB_IDENTIFIER_RE.match(arg):
                 return f"Invalid database identifier: {arg}"
@@ -593,6 +697,27 @@ def _validate_db_client(args: list[str], *, allow_sql: bool = True) -> str | Non
             skip_next = True
             value_flag = "raw"
             continue
+        if arg in ("-u", "--user", "--host", "-h", "--port", "-P", "--socket", "-S"):
+            skip_next = True
+            value_flag = arg
+            continue
+        if arg.startswith("--user="):
+            if not DB_IDENTIFIER_RE.match(arg.split("=", 1)[1]):
+                return f"Invalid database user: {arg}"
+            continue
+        if arg.startswith("--host="):
+            if arg.split("=", 1)[1] not in ("localhost", "127.0.0.1", "::1"):
+                return f"Unsupported database host: {arg}"
+            continue
+        if arg.startswith("--port="):
+            port = arg.split("=", 1)[1]
+            if not port.isdigit() or not (1 <= int(port) <= 65535):
+                return f"Invalid database port: {arg}"
+            continue
+        if arg.startswith("--socket="):
+            if not DB_SOCKET_RE.match(arg.split("=", 1)[1]):
+                return f"Invalid database socket: {arg}"
+            continue
         if _is_flag(arg):
             if arg not in DB_CLIENT_FLAGS and arg not in {"-f"} and not arg.startswith("--format="):
                 return f"Unsupported database client flag: {arg}"
@@ -610,10 +735,10 @@ def _validate_certbot(args: list[str]) -> str | None:
         if pending_flag is not None:
             flag, pending_flag = pending_flag, None
             if flag in {"-d", "--domain"}:
-                if not DOMAIN_RE.match(arg):
+                if not ACME_DOMAIN_RE.match(arg):
                     return f"Invalid domain: {arg}"
             elif flag in {"-w", "--webroot-path"}:
-                if not arg.startswith("/var/www/acme-challenge"):
+                if not any(arg.startswith(prefix) for prefix in CERTBOT_WEBROOT_PREFIXES):
                     return f"Invalid webroot path: {arg}"
             elif flag in {"-m", "--email"}:
                 if not EMAIL_RE.match(arg):
@@ -621,6 +746,12 @@ def _validate_certbot(args: list[str]) -> str | None:
             elif flag in {"-n", "--cert-name"}:
                 if not re.match(r"^[A-Za-z0-9._-]{1,64}$", arg):
                     return "Invalid certificate name"
+            elif flag == "--preferred-challenges":
+                if arg not in {"dns", "http"}:
+                    return "Unsupported ACME challenge type"
+            elif flag in {"--manual-auth-hook", "--manual-cleanup-hook"}:
+                if not arg.startswith(CERTBOT_HOOK_PREFIX):
+                    return f"Invalid hook path: {arg}"
             continue
         if arg in CERTBOT_VALUE_FLAGS:
             pending_flag = arg
@@ -629,10 +760,35 @@ def _validate_certbot(args: list[str]) -> str | None:
             continue
         if arg.startswith("-"):
             return f"Unsupported certbot flag: {arg}"
-        if not DOMAIN_RE.match(arg):
+        if not ACME_DOMAIN_RE.match(arg):
             return f"Invalid domain: {arg}"
     if pending_flag is not None:
         return f"Missing value for {pending_flag}"
+    return None
+
+
+def _validate_php_fpm(args: list[str]) -> str | None:
+    """Validate a PHP-FPM invocation.
+
+    The panel only uses PHP-FPM to validate a pool configuration, so the
+    accepted argument vectors are limited to the test mode.
+    """
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if argument in ("-t", "--test"):
+            index += 1
+            continue
+        if argument in ("-y", "--fpm-config-file"):
+            index += 1
+            if index >= len(args) or not args[index].startswith("/etc/php/"):
+                return "PHP-FPM configuration file not permitted"
+            index += 1
+            continue
+        if argument in ("-n", "--no-php.ini"):
+            index += 1
+            continue
+        return f"Unsupported PHP-FPM argument: {argument}"
     return None
 
 
@@ -1308,6 +1464,8 @@ _EXEC_VALIDATORS = {
     "/usr/sbin/postsuper": _validate_postsuper,
     "/usr/bin/mariadb": _validate_db_client,
     "/usr/bin/mariadb-dump": _validate_db_client,
+    "/usr/bin/mysql": _validate_db_client,
+    "/usr/bin/mysql-dump": _validate_db_client,
     "/usr/bin/psql": _validate_db_client,
     "/usr/bin/pg_dump": _validate_db_client,
     "/usr/bin/certbot": _validate_certbot,
@@ -1343,6 +1501,9 @@ _EXEC_VALIDATORS = {
     "/usr/bin/npm": _validate_npm,
     "/usr/local/bin/npm": _validate_npm,
 }
+_EXEC_VALIDATORS.update(
+    {f"/usr/sbin/php-fpm{version}": _validate_php_fpm for version in PHP_FPM_VERSIONS}
+)
 
 # Binaries that are wrapped in `setpriv` get a stricter argument schema than
 # the same binary used directly: a wrapped command runs with the site's own
@@ -1382,6 +1543,9 @@ EXEC_ENV_KEYS = {
     "NODE_ENV",
     "npm_config_cache",
     "npm_config_offline",
+    # The password of a local database account. It is handed over through the
+    # environment, so it never appears in the argument list of the client.
+    "MYSQL_PWD",
 }
 
 # Environment variables whose value must point inside a panel-owned root.
@@ -1709,6 +1873,190 @@ def _quote_env_value(value: str) -> str:
         .replace("`", "\\`")
     )
     return f'"{escaped}"'
+
+
+# The accounts and groups the hosting plane may create.
+APP_ACCOUNT_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+
+# The credentials of the DNS provider the ACME hook uses.
+ACME_CREDENTIALS_FILE = os.environ.get(
+    "NEXOPANEL_ACME_CREDENTIALS_FILE", "/etc/nexopanel/acme/dns-credentials.json"
+)
+
+# The interpreters an application may use to build its virtual environment.
+APP_PYTHON_BINARIES = ("/usr/bin/python3",) + tuple(
+    f"/usr/bin/python3.{minor}" for minor in range(8, 16)
+)
+
+# The requirement files of an application have to live in its own root.
+APP_REQUIREMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.txt$")
+
+
+class _AccountError(RuntimeError):
+    """Raised when an application account cannot be created."""
+
+
+def _validate_app_user_command(args: list[str]) -> str | None:
+    """Validate a command that runs as the account of an application.
+
+    Only the creation of a virtual environment and the installation of the
+    dependencies of the application are permitted.  Every path has to live
+    inside the root of the application.
+    """
+    if args[0] not in APP_PYTHON_BINARIES:
+        return "Only the Python interpreter may be used"
+    if len(args) < 3 or args[1] != "-m":
+        return "Only a Python module may be executed"
+    module = args[2]
+    rest = args[3:]
+    if module == "venv":
+        allowed_flags = {"--clear", "--without-pip", "--upgrade-deps", "--copies"}
+        paths: list[str] = []
+        for argument in rest:
+            if argument.startswith("-"):
+                if argument not in allowed_flags:
+                    return f"Unsupported venv option: {argument}"
+                continue
+            paths.append(argument)
+        if len(paths) != 1 or not paths[0].startswith("/srv/apps/"):
+            return "The virtual environment has to be created inside the application root"
+        return None
+    if module == "pip":
+        allowed_flags = {
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--upgrade",
+            "--upgrade-strategy",
+            "only-if-needed",
+            "eager",
+        }
+        target = ""
+        editable = False
+        for argument in rest:
+            if argument in ("--requirement", "-r"):
+                continue
+            if argument.startswith("--requirement="):
+                target = argument.split("=", 1)[1]
+                continue
+            if argument == "--editable":
+                editable = True
+                continue
+            if argument.startswith("-"):
+                if argument not in allowed_flags:
+                    return f"Unsupported pip option: {argument}"
+                continue
+            if target or editable:
+                return "Only a requirement file or the project itself may be installed"
+            if not APP_REQUIREMENT_RE.match(argument):
+                return f"Unsupported requirement: {argument}"
+            target = argument
+        if not target and not editable:
+            return "The installation has to name a requirement file"
+        if target and not APP_REQUIREMENT_RE.match(target):
+            return "The requirement file has to live in the application root"
+        return None
+    return f"Unsupported Python module: {module}"
+
+
+async def _run_account_tool(argv: list[str]) -> tuple[int, str, str]:
+    """Run one of the account management tools of the system."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except (FileNotFoundError, PermissionError):
+        return 127, "", "The account management tool is not available"
+    out_b, err_b = await proc.communicate()
+    return (
+        proc.returncode or 0,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+def _account_tool(name: str) -> str | None:
+    """The path of an account management tool."""
+    for candidate in (f"/usr/sbin/{name}", f"/sbin/{name}", f"/usr/bin/{name}"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+async def _ensure_group(group: str) -> bool:
+    """Create a system group when it does not exist yet."""
+    try:
+        grp.getgrnam(group)
+        return False
+    except KeyError:
+        pass
+    tool = _account_tool("groupadd")
+    if tool is None:
+        raise _AccountError("The account management tool is not available")
+    code, _out, err = await _run_account_tool([tool, "--system", group])
+    if code != 0:
+        raise _AccountError(f"The group {group} could not be created: {err.strip()}")
+    return True
+
+
+async def _ensure_user(username: str, group: str, home: str) -> bool:
+    """Create a system account when it does not exist yet."""
+    try:
+        pwd.getpwnam(username)
+        return False
+    except KeyError:
+        pass
+    tool = _account_tool("useradd")
+    if tool is None:
+        raise _AccountError("The account management tool is not available")
+    argv = [
+        tool,
+        "--system",
+        "--gid",
+        group,
+        "--home-dir",
+        home or f"/srv/apps/{username}",
+        "--shell",
+        "/usr/sbin/nologin",
+        "--no-create-home",
+        username,
+    ]
+    code, _out, err = await _run_account_tool(argv)
+    if code != 0:
+        raise _AccountError(f"The account {username} could not be created: {err.strip()}")
+    return True
+
+
+async def _ensure_group_members(group: str, members: list[str]) -> list[str]:
+    """Add accounts to the group of an application.
+
+    The web server account becomes a member of the group, so the Unix socket
+    of the application is reachable without world permissions.
+    """
+    if not members:
+        return []
+    tool = _account_tool("usermod")
+    if tool is None:
+        raise _AccountError("The account management tool is not available")
+    added: list[str] = []
+    for member in members:
+        try:
+            record = grp.getgrnam(group)
+        except KeyError as exc:
+            raise _AccountError(f"The group {group} does not exist") from exc
+        if member in record.gr_mem:
+            continue
+        code, _out, err = await _run_account_tool(
+            [tool, "--append", "--groups", group, member]
+        )
+        if code != 0:
+            raise _AccountError(
+                f"{member} could not be added to the group {group}: {err.strip()}"
+            )
+        added.append(member)
+    return added
 
 
 def _open_regular_file_for_write(target: Path, mode: int) -> int:
@@ -2088,6 +2436,196 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             finally:
                 os.close(fd)
             _chown_path(env_path, "root", "nexopanel")
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Write failed: {exc.strerror or exc}",
+            }
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "ensure_app_user":
+        # Create the Linux account of a hosted application.  The account is a
+        # system account without a login shell and without a home directory
+        # of its own; the application root is created by the panel itself.
+        username = str(payload.get("username", ""))
+        group = str(payload.get("group", "")) or username
+        home = str(payload.get("home", ""))
+        members = payload.get("member_groups")
+        if not isinstance(members, list):
+            members = []
+        if not APP_ACCOUNT_RE.match(username):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid account name: {username}"}
+        if not APP_ACCOUNT_RE.match(group):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid group name: {group}"}
+        if home and not home.startswith("/srv/apps/"):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid home directory: {home}"}
+        for member in members:
+            name = str(member)
+            if not APP_ACCOUNT_RE.match(name) or name == "root":
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": f"Invalid group member: {name}",
+                }
+        try:
+            created_group = await _ensure_group(group)
+            created_user = await _ensure_user(username, group, home)
+            added_members = await _ensure_group_members(group, [str(m) for m in members])
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
+        return {
+            "returncode": 0,
+            "stdout": json.dumps(
+                {
+                    "user": username,
+                    "group": group,
+                    "group_created": created_group,
+                    "user_created": created_user,
+                    "members_added": added_members,
+                }
+            ),
+            "stderr": "",
+        }
+
+    if op == "run_as_app_user":
+        # Run an allowlisted command as the account of a hosted application.
+        # The command never runs as root: a dependency of the application may
+        # execute arbitrary code during the installation.
+        args = payload.get("args")
+        username = str(payload.get("user", ""))
+        cwd = str(payload.get("cwd", ""))
+        timeout = min(int(payload.get("timeout", 600)), 1800)
+        if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid command argument list"}
+        if not APP_ACCOUNT_RE.match(username):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid account name: {username}"}
+        invalid = _validate_app_user_command(args)
+        if invalid:
+            return {"returncode": 126, "stdout": "", "stderr": f"Command rejected: {invalid}"}
+        if cwd and not cwd.startswith("/srv/apps/"):
+            return {"returncode": 126, "stdout": "", "stderr": f"Working directory not permitted: {cwd}"}
+        try:
+            account = pwd.getpwnam(username)
+        except KeyError:
+            return {"returncode": 126, "stdout": "", "stderr": f"Unknown account: {username}"}
+        environment = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": account.pw_dir or "/tmp",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "PIP_NO_CACHE_DIR": "1",
+        }
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd or None,
+                env=environment,
+                user=account.pw_uid,
+                group=account.pw_gid,
+                extra_groups=[account.pw_gid],
+            )
+        except FileNotFoundError:
+            return {"returncode": 127, "stdout": "", "stderr": "The interpreter is not installed"}
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return {"returncode": 124, "stdout": "", "stderr": "Command timed out"}
+        return {
+            "returncode": proc.returncode or 0,
+            "stdout": out_b.decode("utf-8", errors="replace"),
+            "stderr": err_b.decode("utf-8", errors="replace"),
+        }
+
+    if op == "read_hosting_file":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, HOSTING_READ_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        if target.is_symlink():
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        if not target.exists():
+            return {"returncode": 1, "stdout": "", "stderr": f"File not found: {path_str}"}
+        try:
+            data = _read_regular_file(target)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Read failed: {exc.strerror or exc}"}
+        return {"returncode": 0, "stdout": base64.b64encode(data).decode("ascii"), "stderr": ""}
+
+    if op == "stat_path":
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, HOSTING_READ_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        try:
+            info = target.lstat()
+        except OSError:
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not found: {path_str}"}
+        if stat.S_ISLNK(info.st_mode):
+            kind = "symlink"
+        elif stat.S_ISSOCK(info.st_mode):
+            kind = "socket"
+        elif stat.S_ISDIR(info.st_mode):
+            kind = "directory"
+        elif stat.S_ISREG(info.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return {
+            "returncode": 0,
+            "stdout": json.dumps(
+                {
+                    "type": kind,
+                    "mode": oct(info.st_mode & 0o7777),
+                    "uid": info.st_uid,
+                    "gid": info.st_gid,
+                    "size": info.st_size,
+                }
+            ),
+            "stderr": "",
+        }
+
+    if op == "write_acme_credentials":
+        # The DNS-01 hook reads the provider credentials from this file.  The
+        # path is fixed, the file is only readable by root and the credential
+        # names are limited to the keys the hook understands.
+        provider = str(payload.get("provider", ""))
+        credentials = payload.get("credentials")
+        if provider not in ("cloudflare", "digitalocean"):
+            return {"returncode": 126, "stdout": "", "stderr": f"Unsupported DNS provider: {provider}"}
+        if not isinstance(credentials, dict):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid DNS credentials"}
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_value in credentials.items():
+            key = str(raw_key)
+            if key not in ("api_token", "zone"):
+                return {"returncode": 126, "stdout": "", "stderr": f"Unsupported credential: {key}"}
+            if not isinstance(raw_value, str) or not raw_value:
+                return {"returncode": 126, "stdout": "", "stderr": f"Invalid credential: {key}"}
+            if len(raw_value.encode("utf-8")) > 4096 or "\n" in raw_value or "\x00" in raw_value:
+                return {"returncode": 126, "stdout": "", "stderr": f"Invalid credential: {key}"}
+            cleaned[key] = raw_value
+        if "api_token" not in cleaned:
+            return {"returncode": 126, "stdout": "", "stderr": "The API token is missing"}
+        document = json.dumps({"provider": provider, "credentials": cleaned})
+        credentials_path = Path(ACME_CREDENTIALS_FILE)
+        try:
+            credentials_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(credentials_path.parent, 0o700)
+            fd = _open_regular_file_for_write(credentials_path, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, document.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _chown_path(credentials_path, "root", "root")
         except OSError as exc:
             return {
                 "returncode": 1,

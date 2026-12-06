@@ -213,16 +213,20 @@ def normalize_slug(value: str) -> str:
 
 
 def slug_from_domain(domain: str) -> str:
-    """Derive a valid slug from a hostname."""
-    base = domain.lower()
-    if base.startswith("*."):
-        base = base[2:]
+    """Derive a valid slug from a hostname.
+
+    Internationalised labels are converted to punycode before punctuation is
+    mapped to ``-`` so the slug stays stable for every accepted TLD.
+    """
+    normalized = normalize_hostname(domain)
+    base = normalized[2:] if normalized.startswith("*.") else normalized
     base = base.replace(".", "-")
     base = re.sub(r"[^a-z0-9-]+", "-", base)
-    base = re.sub(r"-{2,}", "-", base).strip("-")
+    base = base.strip("-")
+    base = base[:63].strip("-")
     if not base or not base[0].isalpha():
-        base = "app-" + base if base else "app"
-    return normalize_slug(base[:63])
+        base = f"app-{base}" if base else "app"
+    return normalize_slug(base[:63].strip("-"))
 
 
 def is_wildcard(domain: str) -> bool:
@@ -246,37 +250,55 @@ def domain_collision(
     own_domain: str = "",
     own_aliases: Iterable[dict] | None = None,
 ) -> str | None:
-    """Check a hostname against the domains already in use.
+    """Check a hostname against the domains already in use by other sites.
 
-    Returns the conflicting domain or ``None``.  A wildcard overlaps every
-    hostname below it, and a hostname overlaps a wildcard that covers it.
+    ``own_domain``/``own_aliases`` describe the site being edited and are
+    excluded from the occupied set, so a deployment may keep its current
+    primary name while an alias is added or a wildcard binding is refined.
+
+    Returns the conflicting domain or ``None``. A wildcard overlaps every
+    hostname strictly below its apex, and a hostname overlaps a wildcard that
+    covers it. The apex itself is a distinct SNI name, so ``example.com`` and
+    ``*.example.com`` may coexist when they belong to different deployments.
     """
     candidate = normalize_hostname(domain)
-    others = {normalize_hostname(item) for item in other_domains if item}
+
+    def _covered_by(wildcard_domain: str, host: str) -> bool:
+        if not is_wildcard(wildcard_domain):
+            return False
+        wildcard_apex = apex_of(wildcard_domain)
+        host_apex = apex_of(host)
+        return host_apex != wildcard_apex and host_apex.endswith("." + wildcard_apex)
+
+    def _overlaps(left: str, right: str) -> bool:
+        return (
+            left == right
+            or _covered_by(left, right)
+            or _covered_by(right, left)
+        )
+
     own = {normalize_hostname(own_domain)} if own_domain else set()
-    alias_domains = {
-        normalize_hostname(str(entry.get("domain") or ""))
-        for entry in (aliases or [])
-        if entry and entry.get("domain")
-    }
     own_alias_domains = {
         normalize_hostname(str(entry.get("domain") or ""))
         for entry in (own_aliases or [])
         if entry and entry.get("domain")
     }
 
-    for existing in others | alias_domains:
-        if existing == candidate:
-            return existing
-        if is_wildcard(existing) and apex_of(candidate).endswith(apex_of(existing)):
-            return existing
-        if is_wildcard(candidate) and apex_of(existing).endswith(apex_of(candidate)):
-            return existing
-    for existing in own | own_alias_domains:
-        if existing == candidate:
-            return existing
-        if is_wildcard(existing) and apex_of(candidate).endswith(apex_of(existing)):
-            return existing
-        if is_wildcard(candidate) and apex_of(existing).endswith(apex_of(candidate)):
+    occupied: set[str] = set()
+    for existing in other_domains:
+        if existing:
+            normalized = normalize_hostname(existing)
+            if normalized not in own:
+                occupied.add(normalized)
+    for entry in aliases or []:
+        if not entry or not entry.get("domain"):
+            continue
+        normalized = normalize_hostname(str(entry.get("domain") or ""))
+        if normalized in own or normalized in own_alias_domains:
+            continue
+        occupied.add(normalized)
+
+    for existing in occupied:
+        if _overlaps(existing, candidate):
             return existing
     return None

@@ -1,0 +1,20 @@
+{#-
+  The socket unit of the Python applications.
+
+  It is only used by the applications that run under uvicorn: the socket is
+  created by systemd, so its ownership and its permissions do not depend on
+  the umask of the application process.
+-#}
+[Unit]
+Description=NexoPanel Python application socket %i
+Documentation=https://github.com/infomotin/NexoPanel
+
+[Socket]
+ListenStream=/run/apps/%i/app.sock
+SocketMode=0660
+RuntimeDirectory=apps/%i
+RuntimeDirectoryMode=0750
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -84,6 +84,27 @@ async def init_db_schema() -> None:
             "ALTER TABLE rust_components ADD COLUMN secrets_encrypted TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE rust_components ADD COLUMN last_build_status VARCHAR(32) NOT NULL DEFAULT ''",
             "ALTER TABLE rust_components ADD COLUMN last_deploy_at DATETIME",
+            # The application hosting plane. Every site may own several
+            # domains, run its own PHP version or its own Python runtime and
+            # is bound to one database instance.
+            "ALTER TABLE websites ADD COLUMN primary_domain VARCHAR(255)",
+            "ALTER TABLE websites ADD COLUMN domain_aliases JSON NOT NULL DEFAULT '[]'",
+            "ALTER TABLE websites ADD COLUMN is_catchall_fallback BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE websites ADD COLUMN ssl_mode VARCHAR(16) NOT NULL DEFAULT 'none'",
+            "ALTER TABLE websites ADD COLUMN ssl_status VARCHAR(16) NOT NULL DEFAULT 'none'",
+            "ALTER TABLE websites ADD COLUMN ssl_expires_at DATETIME",
+            "ALTER TABLE websites ADD COLUMN ssl_cert_path VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN ssl_key_path VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN hsts BOOLEAN NOT NULL DEFAULT 0",
+            "ALTER TABLE websites ADD COLUMN runtime_version VARCHAR(16)",
+            "ALTER TABLE websites ADD COLUMN db_engine_version VARCHAR(64)",
+            "ALTER TABLE websites ADD COLUMN entry_point VARCHAR(255) NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN python_server_mode VARCHAR(32)",
+            "ALTER TABLE websites ADD COLUMN mount_path VARCHAR(128) NOT NULL DEFAULT '/'",
+            "ALTER TABLE websites ADD COLUMN env_vars TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN php_settings JSON NOT NULL DEFAULT '{}'",
+            "ALTER TABLE websites ADD COLUMN app_slug VARCHAR(64)",
+            "ALTER TABLE websites ADD COLUMN app_user VARCHAR(64)",
         ):
             try:
                 await conn.execute(text(col_sql))
@@ -91,6 +112,36 @@ async def init_db_schema() -> None:
                     schedule_type_added = True
             except Exception:
                 pass
+
+        # The canonical primary domain mirrors the domain of the site.  The
+        # rows that existed before the hosting plane receive it here.
+        try:
+            await conn.execute(
+                text(
+                    "UPDATE websites SET primary_domain = domain "
+                    "WHERE primary_domain IS NULL OR primary_domain = ''"
+                )
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_websites_primary_domain "
+                    "ON websites(primary_domain)"
+                )
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_websites_app_slug "
+                    "ON websites(app_slug)"
+                )
+            )
+        except Exception:
+            pass
 
         try:
             await conn.execute(

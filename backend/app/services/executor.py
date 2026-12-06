@@ -8,6 +8,7 @@ import os
 import pwd
 import grp
 import shutil
+import stat
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,6 +159,74 @@ class NodeExecutor(ABC):
             returncode=126,
             stdout="",
             stderr="Updating the agent environment requires the privileged daemon",
+        )
+
+    async def ensure_app_user(
+        self,
+        username: str,
+        *,
+        group: str = "",
+        home: str = "",
+        member_groups: list[str] | None = None,
+    ) -> ExecutionResult:
+        """Create the Linux account of a hosted application.
+
+        The accounts in ``member_groups`` become members of the group of the
+        application, so the web server may use the Unix socket of the
+        application without world permissions.
+
+        Only the privileged daemon may create an account; the worker itself
+        runs unprivileged.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Creating an application account requires the privileged daemon",
+        )
+
+    async def run_as_app_user(
+        self,
+        args: list[str],
+        *,
+        user: str,
+        cwd: str = "",
+        timeout: int = 600,
+        env: dict[str, str] | None = None,
+    ) -> ExecutionResult:
+        """Run an allowlisted command as the account of a hosted application.
+
+        The command runs with the privileges of the application, never with
+        the privileges of the panel.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Running a command as an application requires the privileged daemon",
+        )
+
+    async def read_hosting_file(self, path: str) -> bytes | None:
+        """Read a file of the hosting configuration roots.
+
+        Returns ``None`` when the file does not exist or cannot be read.
+        """
+        return None
+
+    async def path_exists(self, path: str) -> bool:
+        """Does a file of the hosting configuration roots exist?"""
+        return False
+
+    async def stat_path(self, path: str) -> dict[str, Any] | None:
+        """The metadata of a file of the hosting configuration roots."""
+        return None
+
+    async def write_acme_credentials(
+        self, provider: str, credentials: dict[str, str]
+    ) -> ExecutionResult:
+        """Store the DNS provider credentials used by the ACME hook."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Storing the DNS credentials requires the privileged daemon",
         )
 
     async def install_source_tree(self, source: str, destination: str) -> ExecutionResult:
@@ -621,6 +690,111 @@ class LocalNodeExecutor(NodeExecutor):
         if remove:
             payload["remove"] = list(remove)
         return await self._send_daemon_request(payload, timeout=60)
+
+    async def ensure_app_user(
+        self,
+        username: str,
+        *,
+        group: str = "",
+        home: str = "",
+        member_groups: list[str] | None = None,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="created", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "ensure_app_user",
+                "username": username,
+                "group": group,
+                "home": home,
+                "member_groups": list(member_groups or []),
+            },
+            timeout=120,
+        )
+
+    async def run_as_app_user(
+        self,
+        args: list[str],
+        *,
+        user: str,
+        cwd: str = "",
+        timeout: int = 600,
+        env: dict[str, str] | None = None,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="[mock-executor] ok", stderr="")
+        payload: dict[str, object] = {
+            "op": "run_as_app_user",
+            "args": list(args),
+            "user": user,
+            "cwd": cwd,
+            "timeout": timeout,
+        }
+        if env:
+            payload["env"] = dict(env)
+        return await self._send_daemon_request(payload, timeout=timeout + 30)
+
+    async def read_hosting_file(self, path: str) -> bytes | None:
+        if self.use_mock:
+            return None
+        if not self.socket_path.exists():
+            try:
+                return Path(path).read_bytes()
+            except OSError:
+                return None
+        res = await self._send_daemon_request({"op": "read_hosting_file", "path": path})
+        if not res.ok:
+            return None
+        try:
+            return base64.b64decode(res.stdout.encode("ascii"), validate=True)
+        except Exception:
+            return None
+
+    async def path_exists(self, path: str) -> bool:
+        if self.use_mock:
+            return False
+        if not self.socket_path.exists():
+            return Path(path).exists() or Path(path).is_symlink()
+        res = await self._send_daemon_request({"op": "stat_path", "path": path})
+        return res.ok and bool(res.stdout)
+
+    async def stat_path(self, path: str) -> dict[str, Any] | None:
+        if self.use_mock:
+            return None
+        if not self.socket_path.exists():
+            try:
+                info = Path(path).stat()
+            except OSError:
+                return None
+            return {
+                "type": "socket" if stat.S_ISSOCK(info.st_mode) else "file",
+                "mode": oct(info.st_mode & 0o7777),
+                "uid": info.st_uid,
+                "gid": info.st_gid,
+                "size": info.st_size,
+            }
+        res = await self._send_daemon_request({"op": "stat_path", "path": path})
+        if not res.ok or not res.stdout:
+            return None
+        try:
+            payload = json.loads(res.stdout)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    async def write_acme_credentials(
+        self, provider: str, credentials: dict[str, str]
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="written", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "write_acme_credentials",
+                "provider": provider,
+                "credentials": dict(credentials),
+            },
+            timeout=60,
+        )
 
     async def list_maildir_files(self, path: str) -> list[dict[str, Any]]:
         """List the messages in a Maildir bucket.
