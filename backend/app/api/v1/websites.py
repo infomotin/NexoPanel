@@ -625,7 +625,8 @@ async def list_runtimes(
     python_versions = [
         {
             "version": version,
-            "available": python_app.python_binary(version).startswith("/usr/bin/"),
+            "available": bool(getattr(executor, "use_mock", False))
+            or python_app.interpreter_installed(version),
         }
         for version in python_app.SUPPORTED_VERSIONS
     ]

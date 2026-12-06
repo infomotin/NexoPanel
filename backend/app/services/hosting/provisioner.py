@@ -336,6 +336,17 @@ async def apply_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
 
     # 2. The runtime of the application.
     if spec.is_php:
+        environment = await python_app.write_application_environment(
+            executor, slug, plan.env_vars
+        )
+        if not environment.ok:
+            return ApplyResult(
+                ok=False,
+                message=environment.message,
+                steps=result.steps,
+                stdout=environment.stdout,
+                stderr=environment.stderr,
+            )
         pool = await php_fpm.write_pool(
             executor,
             spec,  # type: ignore[arg-type]

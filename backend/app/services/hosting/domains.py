@@ -277,24 +277,42 @@ def domain_collision(
             or _covered_by(right, left)
         )
 
-    own = {normalize_hostname(own_domain)} if own_domain else set()
+    def _normalise_or_skip(value: str) -> str:
+        """Normalise a hostname of another site.
+
+        A site of the legacy module may carry a value that is not a
+        hostname at all (an IP address with a port, for example). Such a
+        value can never collide with a hostname, so it is skipped instead of
+        refusing the whole request.
+        """
+        try:
+            return normalize_hostname(value)
+        except DomainError:
+            return ""
+
+    own = {_normalise_or_skip(own_domain)} if own_domain else set()
+    own.discard("")
     own_alias_domains = {
-        normalize_hostname(str(entry.get("domain") or ""))
-        for entry in (own_aliases or [])
-        if entry and entry.get("domain")
+        normalized
+        for normalized in (
+            _normalise_or_skip(str(entry.get("domain") or ""))
+            for entry in (own_aliases or [])
+            if entry and entry.get("domain")
+        )
+        if normalized
     }
 
     occupied: set[str] = set()
     for existing in other_domains:
         if existing:
-            normalized = normalize_hostname(existing)
-            if normalized not in own:
+            normalized = _normalise_or_skip(existing)
+            if normalized and normalized not in own:
                 occupied.add(normalized)
     for entry in aliases or []:
         if not entry or not entry.get("domain"):
             continue
-        normalized = normalize_hostname(str(entry.get("domain") or ""))
-        if normalized in own or normalized in own_alias_domains:
+        normalized = _normalise_or_skip(str(entry.get("domain") or ""))
+        if not normalized or normalized in own or normalized in own_alias_domains:
             continue
         occupied.add(normalized)
 

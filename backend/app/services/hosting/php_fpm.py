@@ -194,6 +194,21 @@ async def write_pool(
     content = render_pool(spec, app_root=app_root)
     path = pool_path(spec.php_version, spec.slug)
     await executor.ensure_directory(str(path.parent), owner="root", group="root", mode=0o755)
+
+    # The error log of the pool is opened by the worker of the application,
+    # so the file has to belong to the account of the application.
+    if spec.error_log:
+        log = await executor.write_privileged_file(
+            spec.error_log, "", mode=0o640, owner=spec.app_user, group=spec.app_group
+        )
+        if not log.ok:
+            return PoolState(
+                ok=False,
+                message="The error log of the application could not be prepared",
+                stdout=log.stdout,
+                stderr=log.stderr,
+            )
+
     result = await executor.write_privileged_file(
         str(path), content, mode=0o644, owner="root", group="root"
     )
@@ -259,8 +274,10 @@ async def discover_versions(executor: NodeExecutor) -> list[str]:
     The panel only offers a version that is really installed: a pool of a
     missing version would never start.
     """
+    # The privileged daemon only accepts a package listing without a
+    # positional pattern, so the packages are filtered here.
     result = await executor.run_command(
-        ["/usr/bin/dpkg-query", "-W", "-f=${Package}\n", "php*-fpm"], timeout=30
+        ["/usr/bin/dpkg-query", "-W", "-f=${Package}\n"], timeout=30
     )
     versions: list[str] = []
     if result.ok:

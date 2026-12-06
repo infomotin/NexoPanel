@@ -206,7 +206,7 @@ class Settings(BaseSettings):
         ]
     )
     HOSTING_PYTHON_VERSIONS: list[str] = Field(
-        default_factory=lambda: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        default_factory=lambda: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     )
 
     # Resource ceilings of a hosted application.
