@@ -163,6 +163,18 @@ class Settings(BaseSettings):
     DEPLOYMENT_MAIL_HOST: str = "host.docker.internal"
     DEPLOYMENT_LOCAL_MAIL_PORT: int = 25
 
+    # System package manager -----------------------------------------------
+    # A source build downloads and compiles third-party code on the host. The
+    # worker refuses a source host that resolves to a non-public address
+    # unless the administrator explicitly allowlists that host.
+    PACKAGE_SOURCE_ALLOWED_HOSTS: list[str] = Field(default_factory=list)
+    PACKAGE_SOURCE_MAX_DOWNLOAD_BYTES: int = 256 * 1024 * 1024
+    PACKAGE_SOURCE_BUILD_TIMEOUT_SECONDS: int = 1_800
+    # Every package operation is persisted so the operator can review what
+    # happened after the live stream is gone.
+    PACKAGE_OPERATION_LOG_MAX_BYTES: int = 512 * 1024
+    PACKAGE_OPERATION_HISTORY_LIMIT: int = 200
+
     @property
     def resolved_database_url(self) -> str:
         if self.DATABASE_URL:

@@ -195,6 +195,18 @@ FILE_MANAGER_PREFIXES: tuple[str, ...] = (
 # live inside this directory may be installed into the panel-owned roots.
 TEMP_BASE = Path(os.environ.get("NEXOPANEL_DAEMON_TEMP_DIR", "/run/nexopanel/tmp"))
 
+# A source build is compiled and installed *unprivileged* into a staging
+# directory. Only this daemon may publish the result, and only below the
+# prefixes listed here: a build can never overwrite the panel, the operating
+# system or a hosted site.
+SOURCE_INSTALL_PREFIXES: tuple[str, ...] = (
+    "/usr/local",
+)
+
+# Limits for the privileged publish step of a source build.
+SOURCE_INSTALL_MAX_FILES = 50_000
+SOURCE_INSTALL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
 # `cp` is only used to migrate FTP home directories, so it is restricted to the
 # panel-owned web/backups roots instead of every writable configuration root.
 CP_ALLOWED_PREFIXES: tuple[str, ...] = (
@@ -1518,6 +1530,117 @@ def _copy_tree_contents(src: Path, dst: Path) -> None:
             shutil.copy2(entry, target, follow_symlinks=False)
 
 
+def _safe_join(root: Path, relative: Path) -> Path | None:
+    """Join *relative* onto *root* without ever escaping it.
+
+    Every component must be a real directory; a symlink planted in the
+    destination tree must not be able to redirect a privileged write to an
+    arbitrary location.
+    """
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+        if current.exists() and not current.is_dir():
+            return None
+    return current
+
+
+def _copy_regular_file(source: Path, target: Path) -> int:
+    """Copy one regular file without following symlinks and return its size."""
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".np-publish-")
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                while True:
+                    chunk = os.read(fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+            # Group/other write bits and every setuid/setgid bit are dropped:
+            # a published file must never become a privilege escalation.
+            os.chmod(tmp_name, (info.st_mode & 0o777) & 0o755)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return int(info.st_size)
+    finally:
+        os.close(fd)
+
+
+def _publish_source_tree(src: Path, dst_root: Path) -> tuple[int, int, list[str]]:
+    """Copy a staged tree into *dst_root* and return a summary.
+
+    Only regular files and directories are published. A symlink is recreated
+    when it is relative and stays inside the destination tree; every other
+    special file is skipped and reported. The privileged side therefore
+    never executes upstream code - it only moves regular files into place.
+    """
+    installed_files = 0
+    installed_bytes = 0
+    skipped: list[str] = []
+    dst_root.mkdir(parents=True, exist_ok=True)
+    real_root = Path(os.path.realpath(dst_root))
+    for current, dirs, files in os.walk(src, followlinks=False):
+        current_path = Path(current)
+        rel_dir = current_path.relative_to(src)
+        target_dir = _safe_join(real_root, rel_dir)
+        if target_dir is None:
+            skipped.append(str(rel_dir))
+            dirs[:] = []
+            continue
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in list(dirs) + list(files):
+            source_entry = current_path / name
+            relative = rel_dir / name
+            target = _safe_join(real_root, relative)
+            if target is None:
+                skipped.append(str(relative))
+                continue
+            if source_entry.is_symlink():
+                link_value = os.readlink(source_entry)
+                if os.path.isabs(link_value):
+                    skipped.append(f"{relative} (absolute symlink)")
+                    continue
+                resolved = os.path.normpath(str(target.parent / link_value))
+                root_prefix = str(real_root) + os.sep
+                if resolved != str(real_root) and not resolved.startswith(root_prefix):
+                    skipped.append(f"{relative} (symlink leaves the destination)")
+                    continue
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                os.symlink(link_value, target)
+                continue
+            if source_entry.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(target, (source_entry.stat().st_mode & 0o777) & 0o755)
+                except OSError:
+                    pass
+                continue
+            if not source_entry.is_file():
+                skipped.append(f"{relative} (unsupported file type)")
+                continue
+            if installed_files + 1 > SOURCE_INSTALL_MAX_FILES:
+                raise OSError(errno.EFBIG, "the staged tree contains too many files")
+            size = source_entry.stat().st_size
+            if installed_bytes + size > SOURCE_INSTALL_MAX_BYTES:
+                raise OSError(errno.EFBIG, "the staged tree is too large")
+            installed_bytes += _copy_regular_file(source_entry, target)
+            installed_files += 1
+    return installed_files, installed_bytes, skipped
+
+
 def _ensure_owner_accessible(root: Path, owner: str | None, group: str | None) -> None:
     """Make the installed tree usable by its owner and give it the right owner.
 
@@ -2166,6 +2289,52 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             return {"returncode": 1, "stdout": "", "stderr": f"Install failed: {exc.strerror or exc}"}
         _ensure_owner_accessible(dst, owner, group)
         return {"returncode": 0, "stdout": "installed", "stderr": ""}
+
+    if op == "install_source_tree":
+        # Publish a staged source build. The upstream code was compiled and
+        # installed *unprivileged* into a staging directory; this step only
+        # copies regular files into the one prefix that is allowed.
+        source = str(payload.get("source", ""))
+        destination = str(payload.get("destination", ""))
+        if destination not in SOURCE_INSTALL_PREFIXES:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Destination prefix not permitted: {destination}",
+            }
+        if not _is_staging_path(source):
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Staging path not permitted: {source}",
+            }
+        src = Path(source)
+        if src.is_symlink() or not src.is_dir():
+            return {"returncode": 1, "stdout": "", "stderr": "Source is not a directory"}
+        # A staged tree usually mirrors the target layout (``<stage>/usr/local``).
+        nested = src / "usr" / "local"
+        if nested.is_dir() and not nested.is_symlink():
+            src = nested
+            if not _is_staging_path(str(src)):
+                return {
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": f"Staging path not permitted: {source}",
+                }
+        try:
+            installed_files, installed_bytes, skipped = _publish_source_tree(
+                src, Path(destination)
+            )
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Publish failed: {exc.strerror or exc}",
+            }
+        summary = f"installed {installed_files} files ({installed_bytes} bytes) into {destination}"
+        if skipped:
+            summary += f"; skipped {len(skipped)} entries: " + ", ".join(skipped[:10])
+        return {"returncode": 0, "stdout": summary, "stderr": ""}
 
     if op == "read_log_file":
         path_str = str(payload.get("path", ""))

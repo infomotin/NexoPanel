@@ -1,0 +1,158 @@
+# NexoPanel Package Manager Module
+
+## 1. Scope and status
+
+This document describes the `/packages` page and the `/system/packages` API that
+back it. The module manages the host's APT packages (catalogue, curated stacks,
+bulk operations, update centre, source builds) and keeps a durable history of
+every operation it performed.
+
+The authoritative implementation areas are:
+
+| Area | Production path |
+|---|---|
+| HTTP API, request models, SSE streaming | `backend/app/api/v1/packages.py` |
+| Policy: validation, command construction, parsers, presets | `backend/app/services/packages.py` |
+| Privileged host actions | `backend/app/services/executor.py`, `backend/daemon/nexopanel_daemon.py` |
+| ORM records | `backend/app/db/models.py` (`PackageOperation`) |
+| Frontend page | `frontend/pages/packages.vue` |
+
+The module is registered under the prefix `/system/packages` (the same URLs the
+former `system.py` endpoints used) and is guarded by the existing
+`packages:read` / `packages:write` permissions.
+
+## 2. Trust boundaries
+
+1. **Control plane** - the unprivileged API worker, the control-plane database
+   and the browser UI. Every policy decision (what may be installed, which
+   command is built, which hosts may be contacted) is taken here, in
+   `app/services/packages.py`, and is unit-testable without a package manager.
+2. **Package manager** - APT is driven through the privilege-separated daemon
+   (`/usr/bin/apt-get`, `/usr/bin/apt-mark`, `/usr/bin/dpkg-query`,
+   `/usr/bin/apt-cache`) with a per-binary argument schema. The worker never
+   invokes APT itself.
+3. **Upstream source** - downloaded archives, cloned repositories and the
+   build systems inside them are untrusted. They are never executed with root
+   privileges (see section 6).
+
+## 3. API surface
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/system/packages/catalog` | Curated stack catalogue with the critical flag |
+| `POST` | `/system/packages/curated/{slug}/install` | Install a curated stack (SSE) |
+| `POST` | `/system/packages/curated/{slug}/uninstall` | Remove a curated stack (SSE) |
+| `POST` | `/system/packages/curated/{slug}/control` | Start/stop/restart a curated service |
+| `GET` | `/system/packages/search` | Search the APT catalogue |
+| `GET` | `/system/packages/info` | Detailed information about one package |
+| `GET` | `/system/packages/updates` | Upgradable packages and their impact |
+| `GET` | `/system/packages/presets` | Source-build presets (single source of truth) |
+| `POST` | `/system/packages/simulate` | Dry run of a bulk action (`apt-get -s`) |
+| `POST` | `/system/packages/bulk` | Bulk action (SSE) |
+| `POST` | `/system/packages/source/install` | Build and install from source (SSE) |
+| `GET` | `/system/packages` | Installed DPKG packages |
+| `GET` | `/system/packages/operations` | Operation history |
+| `GET` | `/system/packages/operations/{id}` | Operation detail including the log |
+| `POST` | `/system/packages/operations/clear` | Clear the operation history |
+| `POST` | `/system/packages/php/security-update` | Update the installed PHP runtime |
+| `POST` | `/system/packages/python/security-update` | Update the installed Python runtime |
+| `POST` | `/system/packages/{action}` | Legacy single-action entry point (`install`, `remove`, `upgrade`) |
+
+## 4. Bulk operations and the dry run
+
+Supported bulk actions: `install`, `remove`, `purge`, `upgrade`,
+`dist-upgrade`, `hold`, `unhold` and `autoremove`. Every action except
+`hold`/`unhold` is executed with `apt-get`; hold and unhold use `apt-mark`.
+
+`POST /system/packages/simulate` runs the same action with `apt-get -s` and
+returns the plan *before* anything is changed: the new, upgraded and removed
+packages plus the download and disk footprint. The UI shows this impact
+panel before the operator confirms a bulk operation.
+
+## 5. Critical-package protection
+
+The following packages are protected because removing them takes the panel,
+the SSH access, the web server or a hosted site's database down with it:
+
+`apt`, `ca-certificates`, `certbot`, `containerd`, `dpkg`, `docker.io`,
+`fail2ban`, `libc6`, `libssl3`, `mariadb-server`, `mysql-server`, `nginx`,
+`nginx-core`, `openssh-server`, `postgresql`, `python3`, `python3-minimal`,
+`pure-ftpd`, `sudo`, `supervisor`, `systemd`, `systemd-sysv`, `ufw`.
+
+A removal that touches one of them is refused with **HTTP 409** unless the
+request explicitly carries `"force": true`. The catalogue and `/info` report
+the same information (`is_critical`), so the UI can warn before the request is
+sent.
+
+## 6. Source builds
+
+`POST /system/packages/source/install` compiles software from an upstream
+tarball or Git repository.
+
+**Acquisition**
+
+* The URL syntax is validated up front (HTTP 422 for an unusable URL).
+* The host is resolved and pinned to the validated address, and every redirect
+  hop is re-validated, so a public URL cannot bounce the download into the
+  cloud metadata service or an internal management interface. The original
+  host name is kept for the `Host` header and the TLS SNI.
+* Git sources are HTTPS-only (the package builder has no credential store, so
+  an SSH source would silently fall back to the worker's private keys).
+* A SHA-256 checksum may be supplied and is enforced when present.
+* `PACKAGE_SOURCE_ALLOWED_HOSTS` restricts the hosts that may be contacted.
+  The package module keeps its own allowlist; it does not inherit the
+  deployment allowlist.
+
+**Build and install**
+
+* The workspace is a private directory (`0700`) inside the daemon's staging
+  root, created with `mkdtemp` so a pre-existing path or a planted symlink
+  can never be reused.
+* The command grammar allows only `cmake`, `make`, `ninja`, `pip`, `pip3` and
+  `python3` with simple arguments. Shell operators, redirections, command
+  substitution, globs and absolute paths are rejected.
+* The build and the install step run **unprivileged** with a minimal
+  environment. The install command is redirected into the staging area
+  (`DESTDIR` for `make`/`ninja`/`cmake`, `--root` for `pip`, `--prefix` for
+  `python3 setup.py install`), so no upstream build system ever runs as root
+  and nothing is written to the live filesystem during the build.
+* The privileged daemon then publishes the staged tree. It copies **regular
+  files and directories only**, recreates a symlink only when it is relative
+  and stays inside the destination, strips every setuid/setgid bit and every
+  group/other write bit, and refuses every destination except `/usr/local`.
+* If the install command produces no staged installation, the operation fails
+  with a clear message instead of writing to the live system.
+
+**Configuration**
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PACKAGE_SOURCE_ALLOWED_HOSTS` | `[]` | Hosts the source builder may contact |
+| `PACKAGE_SOURCE_MAX_DOWNLOAD_BYTES` | `256 MiB` | Maximum size of a source archive |
+| `PACKAGE_SOURCE_BUILD_TIMEOUT_SECONDS` | `1800` | Timeout of a single build step |
+| `PACKAGE_OPERATION_LOG_MAX_BYTES` | `512 KiB` | Size budget of a stored operation log |
+| `PACKAGE_OPERATION_HISTORY_LIMIT` | `200` | Number of operations kept in the history |
+
+## 7. Operation history
+
+Every operation (bulk action, curated install, source build, legacy action)
+is stored in the new `package_operations` table with the action, the affected
+packages, the status, the exact command, a detail object, the log, the return
+code, the actor and the start/finish timestamps.
+
+The log is kept in a bounded buffer (`_LogBuffer`, a `deque` with an O(1)
+append) that drops the oldest lines once the byte budget is reached, so a
+chatty compiler cannot exhaust the control-plane database. The history is
+readable through `/system/packages/operations` and can be cleared with
+`POST /system/packages/operations/clear`.
+
+## 8. Frontend
+
+`frontend/pages/packages.vue` exposes nine tabs: Curated Stack, Global Store,
+Bulk Operations, Install from Source, PHP, Python, Installed DPKG, Update
+Centre and Operation History. The Store and Installed tables support
+multi-selection, the Bulk Operations tab renders the dry-run impact before the
+confirmation, the Update Centre lists the upgradable packages with their
+suite and candidate versions, and the Operation History tab shows the stored
+log of every operation. The source-build form and the presets are driven by
+`GET /system/packages/presets`, so the UI and the backend cannot drift apart.

@@ -376,9 +376,19 @@ async def test_packages_catalog_and_runtimes(client: AsyncClient, admin_headers:
     assert "text/event-stream" in query_param_res.headers.get("content-type", "")
 
     # 5. Curated package uninstall streaming
+    # Removing a critical package (nginx) is refused unless the operator
+    # explicitly confirms it.
+    protected_uninstall_res = await client.post(
+        "/api/v1/system/packages/curated/nginx/uninstall",
+        headers=admin_headers,
+    )
+    assert protected_uninstall_res.status_code == 409
+    assert "critical" in protected_uninstall_res.json()["detail"].lower()
+
     uninstall_res = await client.post(
         "/api/v1/system/packages/curated/nginx/uninstall",
         headers=admin_headers,
+        json={"force": True},
     )
     assert uninstall_res.status_code == 200
     assert "text/event-stream" in uninstall_res.headers.get("content-type", "")
@@ -421,7 +431,7 @@ async def test_packages_catalog_and_runtimes(client: AsyncClient, admin_headers:
             "source_type": "tarball",
             "url": "https://download.redis.io/redis-stable.tar.gz",
             "build_tool": "make",
-            "install_command": "true",
+            "install_command": "make install",
         },
     )
     assert src_res.status_code == 200

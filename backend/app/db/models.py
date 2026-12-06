@@ -558,6 +558,32 @@ class CronScript(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
 
+class PackageOperation(Base):
+    """A persisted system package operation.
+
+    Every install, removal, upgrade or source build is recorded here so the
+    operator can review what happened after the live stream has been closed.
+    The row only ever holds package *names* and command output - never a
+    secret.
+    """
+
+    __tablename__ = "package_operations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    packages: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="running", nullable=False)
+    command: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    log: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    returncode: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor_name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class CronJob(Base):
     __tablename__ = "cron_jobs"
 

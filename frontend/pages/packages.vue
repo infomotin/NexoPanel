@@ -7,6 +7,10 @@
         <p class="text-xs text-slate-500">Global Linux package store, source compiler, and security-hardened PHP & Python runtime managers.</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <button @click="switchMainTab('updates')" :disabled="isStreaming" class="np-btn-secondary flex items-center gap-1.5">
+          <RefreshCw class="w-3.5 h-3.5 text-slate-600" />
+          <span>Update Centre</span>
+        </button>
         <button @click="updateRepoCache" :disabled="isStreaming" class="np-btn-secondary flex items-center gap-1.5">
           <RefreshCw :class="{ 'animate-spin': isStreaming }" class="w-3.5 h-3.5 text-slate-600" />
           <span>Update Repo Cache (apt update)</span>
@@ -268,6 +272,7 @@
         <table v-else class="np-table">
           <thead>
             <tr>
+              <th class="w-10"></th>
               <th class="w-64">Package Name</th>
               <th>Description</th>
               <th class="w-32 text-center">Status</th>
@@ -276,6 +281,15 @@
           </thead>
           <tbody>
             <tr v-for="pkg in globalResults" :key="pkg.name" class="hover:bg-slate-50/80">
+              <td class="text-center">
+                <input
+                  type="checkbox"
+                  :checked="bulkSelection.includes(pkg.name)"
+                  @change="toggleBulkSelection(pkg.name)"
+                  class="cursor-pointer align-middle"
+                  :title="`Select ${pkg.name} for a bulk operation`"
+                />
+              </td>
               <td class="font-mono font-semibold text-slate-900">
                 <div class="flex items-center gap-1.5">
                   <Box class="w-3.5 h-3.5 text-slate-400" />
@@ -310,6 +324,13 @@
                     Details
                   </button>
                   <button
+                    @click="toggleBulkSelection(pkg.name)"
+                    class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium"
+                    title="Stage for a bulk operation"
+                  >
+                    {{ bulkSelection.includes(pkg.name) ? 'Unstage' : 'Stage' }}
+                  </button>
+                  <button
                     v-if="!pkg.is_installed"
                     @click="installGlobalPackage(pkg.name)"
                     :disabled="isStreaming"
@@ -333,7 +354,150 @@
       </div>
     </div>
 
-    <!-- TAB 3: INSTALL FROM SOURCE COMPILER -->
+    <!-- TAB 3: BULK OPERATIONS WORKSPACE -->
+    <div v-else-if="activeMainTab === 'bulk'" class="space-y-3">
+      <div class="np-card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <ListChecks class="w-4 h-4 text-emerald-600" />
+              <span>Bulk Package Operations</span>
+            </h2>
+            <p class="text-xs text-slate-500">Select packages from the global store or the installed list, preview the exact dependency impact with a dry run, then apply the change.</p>
+          </div>
+          <button
+            @click="clearBulkSelection"
+            :disabled="bulkSelection.length === 0"
+            class="np-btn-secondary"
+          >
+            Clear Selection ({{ bulkSelection.length }})
+          </button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div>
+            <label class="block text-[11px] font-medium text-slate-700 mb-1">Action</label>
+            <select v-model="bulkAction" class="np-input" @change="bulkPreview = null">
+              <option value="install">Install</option>
+              <option value="upgrade">Upgrade (only-upgrade)</option>
+              <option value="remove">Remove</option>
+              <option value="purge">Purge (remove + config)</option>
+              <option value="hold">Hold (freeze version)</option>
+              <option value="unhold">Unhold</option>
+              <option value="autoremove">Auto-remove unused packages</option>
+            </select>
+          </div>
+          <div class="md:col-span-2">
+            <label class="block text-[11px] font-medium text-slate-700 mb-1">Selected Packages</label>
+            <div class="np-input flex flex-wrap gap-1 items-center min-h-[34px]">
+              <span v-if="bulkSelection.length === 0" class="text-slate-400 text-[11px]">
+                No packages selected — pick them in the Store or Installed tabs.
+              </span>
+              <span
+                v-for="pkg in bulkSelection"
+                :key="pkg"
+                class="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono text-[11px] px-1.5 py-0.5 rounded"
+              >
+                {{ pkg }}
+                <button @click="toggleBulkSelection(pkg)" class="text-emerald-500 hover:text-rose-600" title="Remove from selection">
+                  ×
+                </button>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <label v-if="bulkAction === 'remove' || bulkAction === 'purge'" class="flex items-center gap-2 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-2">
+          <input v-model="bulkForce" type="checkbox" />
+          <span>
+            <strong>Force removal of critical packages.</strong>
+            Removing nginx, a database server, python3 or the security tooling will break the panel and the hosted sites. Only enable this when you are certain.
+          </span>
+        </label>
+
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            @click="previewBulkAction"
+            :disabled="loadingPreview || isStreaming || (bulkAction !== 'autoremove' && bulkSelection.length === 0)"
+            class="np-btn-secondary flex items-center gap-1.5"
+          >
+            <RefreshCw v-if="loadingPreview" class="w-3.5 h-3.5 animate-spin" />
+            <Search v-else class="w-3.5 h-3.5" />
+            <span>Preview Dependency Impact</span>
+          </button>
+          <button
+            @click="executeBulkAction"
+            :disabled="isStreaming || (bulkAction !== 'autoremove' && bulkSelection.length === 0)"
+            class="np-btn-primary flex items-center gap-1.5"
+          >
+            <Package class="w-3.5 h-3.5" />
+            <span>Execute {{ bulkAction }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Impact preview -->
+      <div v-if="bulkPreview" class="np-card p-4 space-y-3">
+        <h3 class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+          <ShieldCheck class="w-3.5 h-3.5 text-emerald-600" />
+          <span>Dry-Run Result (no changes were made)</span>
+        </h3>
+
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-center">
+          <div class="rounded border border-slate-200 bg-slate-50 p-2">
+            <div class="text-lg font-bold text-slate-900">{{ bulkPreview.new_packages?.length || 0 }}</div>
+            <div class="text-[10px] uppercase tracking-wide text-slate-500">New packages</div>
+          </div>
+          <div class="rounded border border-slate-200 bg-slate-50 p-2">
+            <div class="text-lg font-bold text-slate-900">{{ bulkPreview.upgraded_packages?.length || 0 }}</div>
+            <div class="text-[10px] uppercase tracking-wide text-slate-500">Upgraded</div>
+          </div>
+          <div class="rounded border border-slate-200 bg-slate-50 p-2">
+            <div class="text-lg font-bold text-rose-600">{{ bulkPreview.removed_packages?.length || 0 }}</div>
+            <div class="text-[10px] uppercase tracking-wide text-slate-500">Removed</div>
+          </div>
+          <div class="rounded border border-slate-200 bg-slate-50 p-2">
+            <div class="text-lg font-bold text-slate-900">{{ formatBytes(bulkPreview.download_bytes || 0) }}</div>
+            <div class="text-[10px] uppercase tracking-wide text-slate-500">Download</div>
+          </div>
+        </div>
+
+        <p v-if="bulkPreview.summary" class="text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded px-2 py-1.5">
+          {{ bulkPreview.summary }}
+        </p>
+        <p v-if="bulkPreview.disk_bytes" class="text-[11px] text-slate-600">
+          Disk space required after the operation: <span class="font-mono font-medium">{{ formatBytes(bulkPreview.disk_bytes) }}</span>
+        </p>
+
+        <div v-if="bulkPreview.removed_packages?.length" class="rounded border border-rose-200 bg-rose-50 p-2.5">
+          <div class="flex items-center gap-1.5 text-[11px] font-bold text-rose-800 uppercase tracking-wide mb-1">
+            <AlertTriangle class="w-3.5 h-3.5" />
+            <span>These packages will be REMOVED</span>
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <span v-for="pkg in bulkPreview.removed_packages" :key="pkg" class="font-mono text-[10px] bg-white border border-rose-200 text-rose-700 px-1.5 py-0.5 rounded">
+              {{ pkg }}
+            </span>
+          </div>
+        </div>
+
+        <div v-if="bulkPreview.new_packages?.length" class="rounded border border-emerald-200 bg-emerald-50 p-2.5">
+          <div class="text-[11px] font-bold text-emerald-800 uppercase tracking-wide mb-1">New dependencies</div>
+          <div class="flex flex-wrap gap-1">
+            <span v-for="pkg in bulkPreview.new_packages" :key="pkg" class="font-mono text-[10px] bg-white border border-emerald-200 text-emerald-700 px-1.5 py-0.5 rounded">
+              {{ pkg }}
+            </span>
+          </div>
+        </div>
+
+        <details v-if="bulkPreview.output" class="text-[11px]">
+          <summary class="cursor-pointer text-slate-500 hover:text-slate-800">Show raw APT dry-run output</summary>
+          <pre class="mt-1 max-h-48 overflow-auto bg-slate-900 text-slate-200 rounded p-2 font-mono text-[10px] whitespace-pre-wrap">{{ bulkPreview.output }}</pre>
+        </details>
+      </div>
+    </div>
+
+    <!-- TAB 4: INSTALL FROM SOURCE COMPILER -->
     <div v-else-if="activeMainTab === 'source'" class="space-y-4">
       <!-- Source Build Presets -->
       <div class="space-y-2">
@@ -349,7 +513,7 @@
                 <span class="font-bold text-slate-900">{{ preset.name }}</span>
                 <span class="text-[10px] font-mono bg-slate-100 px-1 py-0.5 rounded text-slate-600">{{ preset.build_tool }}</span>
               </div>
-              <p class="text-[11px] text-slate-500 mt-1">{{ preset.desc }}</p>
+              <p class="text-[11px] text-slate-500 mt-1">{{ preset.description || preset.desc }}</p>
               <div class="text-[10px] font-mono text-slate-400 mt-2 truncate" :title="preset.url">
                 {{ preset.url }}
               </div>
@@ -406,7 +570,13 @@
             <select v-model="sourceForm.build_tool" class="np-input">
               <option value="make">Make (./configure && make && make install)</option>
               <option value="cmake">CMake (cmake -B build && cmake --build)</option>
+              <option value="python">Python (pip wheel)</option>
+              <option value="custom">Custom command</option>
             </select>
+          </div>
+          <div v-if="sourceForm.build_tool === 'custom'">
+            <label class="block text-[11px] font-medium text-slate-700 mb-1">Custom Build Command</label>
+            <input v-model="sourceForm.custom_build_command" placeholder="e.g. make -j4" class="np-input font-mono" />
           </div>
           <div>
             <label class="block text-[11px] font-medium text-slate-700 mb-1">Configure Flags (optional)</label>
@@ -415,6 +585,20 @@
           <div>
             <label class="block text-[11px] font-medium text-slate-700 mb-1">Install Command</label>
             <input v-model="sourceForm.install_command" placeholder="default: make install or make altinstall" class="np-input font-mono" />
+            <p class="text-[10px] text-slate-400 mt-1">
+              The build never runs as root: the install command is redirected into a private staging area
+              (<code class="bg-slate-100 px-1 py-0.5 rounded font-mono">DESTDIR</code>,
+              <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">--root</code> or
+              <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">--prefix</code>) and only the staged
+              files are published into <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">/usr/local</code>.
+            </p>
+          </div>
+          <div class="md:col-span-2">
+            <label class="block text-[11px] font-medium text-slate-700 mb-1">Expected SHA-256 Checksum (optional, strongly recommended)</label>
+            <input v-model="sourceForm.checksum_sha256" placeholder="64 hexadecimal characters" class="np-input font-mono" />
+            <p class="text-[10px] text-slate-400 mt-1">
+              The download is aborted when the digest does not match. Only <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">make</code>, <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">cmake</code>, <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">ninja</code>, <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">pip</code> and <code class="bg-slate-100 px-1 py-0.5 rounded font-mono">python3</code> are accepted, and shell operators are rejected.
+            </p>
           </div>
         </div>
 
@@ -676,6 +860,7 @@
         <table v-else class="np-table">
           <thead>
             <tr>
+              <th class="w-10"></th>
               <th>Package Name</th>
               <th>Installed Version</th>
               <th>Status</th>
@@ -684,6 +869,15 @@
           </thead>
           <tbody>
             <tr v-for="p in rawPackages" :key="p.name" class="hover:bg-slate-50/80">
+              <td class="text-center">
+                <input
+                  type="checkbox"
+                  :checked="bulkSelection.includes(p.name)"
+                  @change="toggleBulkSelection(p.name)"
+                  class="cursor-pointer align-middle"
+                  :title="`Select ${p.name} for a bulk operation`"
+                />
+              </td>
               <td class="font-mono font-semibold text-slate-900">{{ p.name }}</td>
               <td class="font-mono text-[11px] text-slate-600">{{ p.version }}</td>
               <td>
@@ -692,22 +886,270 @@
                 </span>
               </td>
               <td class="text-right">
-                <button
-                  @click="removeRawApt(p.name)"
-                  :disabled="isStreaming"
-                  class="text-rose-600 hover:underline font-medium text-[11px]"
-                >
-                  Remove
-                </button>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    @click="inspectPackageDetails(p.name)"
+                    class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium"
+                    title="View package details"
+                  >
+                    Details
+                  </button>
+                  <button
+                    @click="removeRawApt(p.name)"
+                    :disabled="isStreaming"
+                    class="text-rose-600 hover:underline font-medium text-[11px]"
+                  >
+                    Remove
+                  </button>
+                </div>
               </td>
             </tr>
             <tr v-if="rawPackages.length === 0">
-              <td colspan="4" class="p-8 text-center text-slate-400">
+              <td colspan="5" class="p-8 text-center text-slate-400">
                 No installed packages match your filter.
               </td>
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- TAB 7: UPDATE CENTRE -->
+    <div v-else-if="activeMainTab === 'updates'" class="space-y-3">
+      <div class="np-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+            <RefreshCw class="w-4 h-4 text-emerald-600" />
+            <span>Update Centre</span>
+          </h2>
+          <p class="text-xs text-slate-500">Query the configured APT repositories for packages with a newer candidate version, review the impact, then upgrade them in one transaction.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button @click="loadUpdates" :disabled="loadingUpdates" class="np-btn-secondary flex items-center gap-1.5">
+            <RefreshCw :class="{ 'animate-spin': loadingUpdates }" class="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          <button
+            @click="upgradeAllPackages"
+            :disabled="loadingUpdates || isStreaming || availableUpdates.length === 0"
+            class="np-btn-primary flex items-center gap-1.5"
+          >
+            <Download class="w-3.5 h-3.5" />
+            <span>Upgrade All ({{ availableUpdates.length }})</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="updateImpact" class="np-card p-3 grid grid-cols-2 md:grid-cols-4 gap-2 text-center">
+        <div class="rounded border border-slate-200 bg-slate-50 p-2">
+          <div class="text-lg font-bold text-slate-900">{{ updateImpact.new_packages?.length || 0 }}</div>
+          <div class="text-[10px] uppercase tracking-wide text-slate-500">New dependencies</div>
+        </div>
+        <div class="rounded border border-slate-200 bg-slate-50 p-2">
+          <div class="text-lg font-bold text-slate-900">{{ updateImpact.upgraded_packages?.length || 0 }}</div>
+          <div class="text-[10px] uppercase tracking-wide text-slate-500">Upgraded</div>
+        </div>
+        <div class="rounded border border-slate-200 bg-slate-50 p-2">
+          <div class="text-lg font-bold text-rose-600">{{ updateImpact.removed_packages?.length || 0 }}</div>
+          <div class="text-[10px] uppercase tracking-wide text-slate-500">Removed</div>
+        </div>
+        <div class="rounded border border-slate-200 bg-slate-50 p-2">
+          <div class="text-lg font-bold text-slate-900">{{ formatBytes(updateImpact.download_bytes || 0) }}</div>
+          <div class="text-[10px] uppercase tracking-wide text-slate-500">Download</div>
+        </div>
+      </div>
+
+      <div class="np-card overflow-hidden">
+        <div v-if="loadingUpdates" class="p-8 text-center text-slate-400">
+          <RefreshCw class="w-6 h-6 animate-spin mx-auto mb-2 text-emerald-600" />
+          <p>Querying the APT repositories for candidate versions...</p>
+        </div>
+        <div v-else-if="availableUpdates.length === 0" class="p-8 text-center text-slate-400">
+          <ShieldCheck class="w-7 h-7 mx-auto mb-2 text-emerald-500" />
+          <p class="font-medium text-slate-700">Everything is up to date</p>
+          <p class="text-[11px] mt-1">No installed package has a newer candidate version in the configured repositories.</p>
+        </div>
+        <table v-else class="np-table">
+          <thead>
+            <tr>
+              <th>Package</th>
+              <th>Suite</th>
+              <th>Installed Version</th>
+              <th>Candidate Version</th>
+              <th>Architecture</th>
+              <th class="text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="pkg in availableUpdates" :key="pkg.name" class="hover:bg-slate-50/80">
+              <td class="font-mono font-semibold text-slate-900">{{ pkg.name }}</td>
+              <td class="font-mono text-[11px] text-slate-500">{{ pkg.suite }}</td>
+              <td class="font-mono text-[11px] text-slate-600">{{ pkg.installed_version }}</td>
+              <td class="font-mono text-[11px] text-emerald-700 font-medium">{{ pkg.candidate_version }}</td>
+              <td class="font-mono text-[11px] text-slate-500">{{ pkg.architecture }}</td>
+              <td class="text-right">
+                <button
+                  @click="toggleBulkSelection(pkg.name); activeMainTab = 'bulk'"
+                  class="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium"
+                >
+                  Stage for upgrade
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 8: OPERATION HISTORY -->
+    <div v-else-if="activeMainTab === 'history'" class="space-y-3">
+      <div class="np-card p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+            <History class="w-4 h-4 text-emerald-600" />
+            <span>Package Operation History</span>
+          </h2>
+          <p class="text-[11px] text-slate-500">Every install, removal, upgrade and source build is persisted so it can be reviewed after the live stream is gone.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button @click="loadOperationHistory" :disabled="loadingHistory" class="np-btn-secondary flex items-center gap-1.5">
+            <RefreshCw :class="{ 'animate-spin': loadingHistory }" class="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          <button @click="clearOperationHistory" :disabled="operationHistory.length === 0" class="np-btn-secondary flex items-center gap-1.5 text-rose-600">
+            <Trash2 class="w-3.5 h-3.5" />
+            <span>Clear History</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="np-card overflow-hidden">
+        <div v-if="loadingHistory" class="p-8 text-center text-slate-400">
+          <RefreshCw class="w-6 h-6 animate-spin mx-auto mb-2 text-emerald-600" />
+          <p>Loading recorded operations...</p>
+        </div>
+        <div v-else-if="operationHistory.length === 0" class="p-8 text-center text-slate-400">
+          <Clock class="w-7 h-7 mx-auto mb-2 text-slate-300" />
+          <p class="font-medium text-slate-600">No package operations have been recorded yet</p>
+        </div>
+        <table v-else class="np-table">
+          <thead>
+            <tr>
+              <th class="w-20">ID</th>
+              <th class="w-40">Action</th>
+              <th>Packages</th>
+              <th class="w-32 text-center">Status</th>
+              <th class="w-32">Actor</th>
+              <th class="w-44">Started</th>
+              <th class="w-24 text-right">Log</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="op in operationHistory" :key="op.id" class="hover:bg-slate-50/80">
+              <td class="font-mono text-[11px] text-slate-500">#{{ op.id }}</td>
+              <td>
+                <span class="font-mono text-[11px] bg-slate-100 text-slate-700 border border-slate-200 px-1.5 py-0.5 rounded">
+                  {{ op.action }}
+                </span>
+              </td>
+              <td class="font-mono text-[11px] text-slate-600">
+                <span class="line-clamp-2">{{ (op.packages || []).join(', ') || '—' }}</span>
+              </td>
+              <td class="text-center">
+                <span
+                  v-if="op.status === 'succeeded'"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200"
+                >
+                  Succeeded
+                </span>
+                <span
+                  v-else-if="op.status === 'failed'"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200"
+                >
+                  Failed
+                </span>
+                <span
+                  v-else
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                >
+                  {{ op.status }}
+                </span>
+              </td>
+              <td class="text-[11px] text-slate-600">{{ op.actor_name || 'system' }}</td>
+              <td class="font-mono text-[10px] text-slate-500">{{ formatTimestamp(op.started_at) }}</td>
+              <td class="text-right">
+                <button
+                  @click="viewOperation(op.id)"
+                  class="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium"
+                >
+                  View
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-if="operationTotal > operationHistory.length" class="text-[11px] text-slate-400">
+        Showing {{ operationHistory.length }} of {{ operationTotal }} recorded operations.
+      </p>
+    </div>
+
+    <!-- Package Operation Detail Modal -->
+    <div v-if="showOperationModal" class="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-3xl max-h-[80vh] flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between border-b px-4 py-2.5">
+          <h3 class="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+            <Clock class="w-4 h-4 text-emerald-600" />
+            <span>Operation #{{ selectedOperation?.id ?? '…' }} — {{ selectedOperation?.action || '' }}</span>
+          </h3>
+          <button @click="showOperationModal = false" class="text-slate-400 hover:text-slate-600 text-sm">✕</button>
+        </div>
+        <div class="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+          <div v-if="loadingOperation" class="p-8 text-center text-slate-400">
+            <RefreshCw class="w-6 h-6 animate-spin mx-auto mb-2 text-emerald-600" />
+            <p>Loading the recorded log...</p>
+          </div>
+          <template v-else-if="selectedOperation">
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-center">
+              <div class="rounded border border-slate-200 bg-slate-50 p-2">
+                <div class="text-sm font-bold" :class="selectedOperation.status === 'succeeded' ? 'text-emerald-600' : 'text-rose-600'">
+                  {{ selectedOperation.status }}
+                </div>
+                <div class="text-[10px] uppercase tracking-wide text-slate-500">Status</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50 p-2">
+                <div class="text-sm font-bold text-slate-900">{{ selectedOperation.returncode ?? '—' }}</div>
+                <div class="text-[10px] uppercase tracking-wide text-slate-500">Exit code</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50 p-2">
+                <div class="text-sm font-bold text-slate-900">{{ selectedOperation.actor_name || 'system' }}</div>
+                <div class="text-[10px] uppercase tracking-wide text-slate-500">Actor</div>
+              </div>
+              <div class="rounded border border-slate-200 bg-slate-50 p-2">
+                <div class="text-sm font-bold text-slate-900">{{ formatTimestamp(selectedOperation.started_at) }}</div>
+                <div class="text-[10px] uppercase tracking-wide text-slate-500">Started</div>
+              </div>
+            </div>
+            <div v-if="selectedOperation.command" class="text-[11px]">
+              <span class="text-slate-400">Command:</span>
+              <code class="block mt-1 bg-slate-900 text-slate-200 rounded p-2 font-mono text-[10px] break-all">{{ selectedOperation.command }}</code>
+            </div>
+            <div v-if="selectedOperation.packages?.length" class="text-[11px]">
+              <span class="text-slate-400">Packages:</span>
+              <div class="flex flex-wrap gap-1 mt-1">
+                <span v-for="pkg in selectedOperation.packages" :key="pkg" class="font-mono text-[10px] bg-slate-50 border border-slate-200 text-slate-700 px-1.5 py-0.5 rounded">{{ pkg }}</span>
+              </div>
+            </div>
+            <div v-if="selectedOperation.log" class="text-[11px]">
+              <span class="text-slate-400">Recorded output:</span>
+              <pre class="mt-1 max-h-72 overflow-auto bg-slate-900 text-emerald-300 rounded p-2.5 font-mono text-[10px] whitespace-pre-wrap">{{ selectedOperation.log }}</pre>
+            </div>
+            <p v-else class="text-slate-400 text-[11px]">No output was recorded for this operation.</p>
+          </template>
+        </div>
+        <div class="flex justify-end px-4 py-2.5 border-t bg-slate-50">
+          <button @click="showOperationModal = false" class="np-btn-secondary">Close</button>
+        </div>
       </div>
     </div>
 
@@ -811,16 +1253,22 @@
 
 <script setup lang="ts">
 import {
+  AlertTriangle,
   Box,
+  Clock,
   Cpu,
   Download,
   FileCode,
+  History,
   Layers,
+  ListChecks,
+  Package,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Terminal,
+  Trash2,
 } from 'lucide-vue-next'
 import { useAuthStore } from '~/stores/auth'
 
@@ -858,6 +1306,28 @@ const logContainer = ref<HTMLElement | null>(null)
 const showCustomModal = ref(false)
 const customPkgName = ref('')
 
+// --- Bulk / multi-package workspace ---------------------------------------
+const bulkSelection = ref<string[]>([])
+const bulkAction = ref<'install' | 'remove' | 'purge' | 'upgrade' | 'hold' | 'unhold' | 'autoremove'>('install')
+const bulkForce = ref(false)
+const bulkPreview = ref<any>(null)
+const loadingPreview = ref(false)
+
+// --- Update centre ---------------------------------------------------------
+const availableUpdates = ref<any[]>([])
+const updateImpact = ref<any>(null)
+const loadingUpdates = ref(false)
+
+// --- Operation history -----------------------------------------------------
+const operationHistory = ref<any[]>([])
+const operationTotal = ref(0)
+const loadingHistory = ref(false)
+const showOperationModal = ref(false)
+const selectedOperation = ref<any>(null)
+const loadingOperation = ref(false)
+
+// --- Source build presets (loaded from the API so they stay in sync) -------
+const sourcePresets = ref<any[]>([])
 const sourceForm = reactive({
   name: 'redis-7.4',
   source_type: 'tarball',
@@ -865,59 +1335,21 @@ const sourceForm = reactive({
   branch_or_tag: '',
   configure_flags: '',
   build_tool: 'make',
+  custom_build_command: '',
   install_command: 'make install',
+  checksum_sha256: '',
 })
-
-const sourcePresets = [
-  {
-    name: 'Redis Stable',
-    desc: 'High performance in-memory database built from latest stable source tarball.',
-    source_type: 'tarball',
-    url: 'https://download.redis.io/redis-stable.tar.gz',
-    branch_or_tag: '',
-    configure_flags: '',
-    build_tool: 'make',
-    install_command: 'make install',
-  },
-  {
-    name: 'Nginx Mainline',
-    desc: 'Nginx HTTP server compiled with SSL, HTTP/2, and standard optimizations.',
-    source_type: 'tarball',
-    url: 'https://nginx.org/download/nginx-1.27.4.tar.gz',
-    branch_or_tag: '',
-    configure_flags: '--prefix=/usr/local/nginx --with-http_ssl_module --with-http_v2_module',
-    build_tool: 'make',
-    install_command: 'make install',
-  },
-  {
-    name: 'Python 3.13 Source',
-    desc: 'Official Python 3.13 source build compiled with full LTO optimizations.',
-    source_type: 'tarball',
-    url: 'https://www.python.org/ftp/python/3.13.2/Python-3.13.2.tar.xz',
-    branch_or_tag: '',
-    configure_flags: '--enable-optimizations --with-lto',
-    build_tool: 'make',
-    install_command: 'make altinstall',
-  },
-  {
-    name: 'Node.js LTS Source',
-    desc: 'Node.js V22 LTS JavaScript runtime compiled from official source archive.',
-    source_type: 'tarball',
-    url: 'https://nodejs.org/dist/v22.14.0/node-v22.14.0.tar.gz',
-    branch_or_tag: '',
-    configure_flags: '',
-    build_tool: 'make',
-    install_command: 'make install',
-  },
-]
 
 const mainTabs = [
   { id: 'curated', label: 'Curated Stack', icon: Layers },
   { id: 'global', label: 'Linux & Ubuntu Store', icon: Box, badge: '60k+' },
+  { id: 'bulk', label: 'Bulk Operations', icon: ListChecks, badge: bulkSelection.value.length || undefined },
   { id: 'source', label: 'Install from Source', icon: Terminal },
   { id: 'php', label: 'PHP Security & Versions', icon: FileCode },
   { id: 'python', label: 'Python Runtimes', icon: Cpu },
   { id: 'installed', label: 'Installed DPKG Packages', icon: Box },
+  { id: 'updates', label: 'Update Centre', icon: RefreshCw },
+  { id: 'history', label: 'Operation History', icon: History },
 ]
 
 const categories = [
@@ -933,8 +1365,28 @@ const categories = [
   { id: 'Installed', label: 'Installed Only' },
 ]
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`
+}
+
+function formatTimestamp(value?: string | null): string {
+  if (!value) return '—'
+  try {
+    return new Date(value).toLocaleString()
+  } catch {
+    return value
+  }
+}
+
 function switchMainTab(tabId: string) {
-  activeMainTab.value = tabId
   if (tabId === 'curated') {
     loadCatalog()
   } else if (tabId === 'php') {
@@ -943,6 +1395,12 @@ function switchMainTab(tabId: string) {
     loadPythonRuntimes()
   } else if (tabId === 'installed') {
     loadInstalledPackages()
+  } else if (tabId === 'updates') {
+    loadUpdates()
+  } else if (tabId === 'history') {
+    loadOperationHistory()
+  } else if (tabId === 'source') {
+    loadSourcePresets()
   }
 }
 
@@ -994,6 +1452,168 @@ async function loadPythonRuntimes() {
   }
 }
 
+// --- Bulk operation workspace ----------------------------------------------
+
+function toggleBulkSelection(name: string) {
+  const index = bulkSelection.value.indexOf(name)
+  if (index >= 0) {
+    bulkSelection.value.splice(index, 1)
+  } else {
+    bulkSelection.value.push(name)
+  }
+  bulkPreview.value = null
+}
+
+function clearBulkSelection() {
+  bulkSelection.value = []
+  bulkPreview.value = null
+}
+
+async function previewBulkAction() {
+  if (bulkAction.value === 'autoremove') {
+    bulkPreview.value = {
+      action: bulkAction.value,
+      packages: [],
+      new_packages: [],
+      upgraded_packages: [],
+      removed_packages: [],
+      held_packages: [],
+      summary: 'Automatic removal of unused packages',
+      changed: true,
+    }
+    return
+  }
+  if (bulkSelection.value.length === 0) {
+    bulkPreview.value = null
+    return
+  }
+  loadingPreview.value = true
+  try {
+    const res = await apiFetch<any>('/system/packages/simulate', {
+      method: 'POST',
+      body: {
+        action: bulkAction.value,
+        packages: bulkSelection.value,
+        force: bulkForce.value,
+      },
+    })
+    bulkPreview.value = res
+  } catch (err: any) {
+    bulkPreview.value = null
+    alert(`Simulation failed: ${err.data?.detail || err.message}`)
+  } finally {
+    loadingPreview.value = false
+  }
+}
+
+async function executeBulkAction() {
+  const action = bulkAction.value
+  const packages = [...bulkSelection.value]
+  if (action !== 'autoremove' && packages.length === 0) {
+    alert('Select at least one package before running this action.')
+    return
+  }
+  const labels: Record<string, string> = {
+    install: 'Installing',
+    remove: 'Removing',
+    purge: 'Purging',
+    upgrade: 'Upgrading',
+    hold: 'Holding',
+    unhold: 'Unholding',
+    autoremove: 'Auto-removing',
+  }
+  const label = labels[action] || action
+  const target = packages.length ? packages.join(', ') : 'unused packages'
+  if (!confirm(`${label} ${target}?`)) return
+
+  await startSseStream(
+    `${label}: ${target}`,
+    `${apiBase}/system/packages/bulk`,
+    { action, packages, force: bulkForce.value }
+  )
+  bulkPreview.value = null
+  loadInstalledPackages()
+}
+
+// --- Update centre ---------------------------------------------------------
+
+async function loadUpdates() {
+  loadingUpdates.value = true
+  try {
+    const res = await apiFetch<any>('/system/packages/updates')
+    availableUpdates.value = res?.packages || []
+    updateImpact.value = res?.impact || null
+  } catch (err: any) {
+    console.error('Failed to load available updates:', err)
+    alert(`Unable to query available updates: ${err.data?.detail || err.message}`)
+  } finally {
+    loadingUpdates.value = false
+  }
+}
+
+async function upgradeAllPackages() {
+  const count = availableUpdates.value.length
+  if (count === 0) return
+  if (!confirm(`Upgrade ${count} package(s) to their candidate versions now?`)) return
+  await startSseStream(
+    `Upgrading ${count} package(s)`,
+    `${apiBase}/system/packages/bulk`,
+    { action: 'upgrade', packages: availableUpdates.value.map(p => p.name), force: false }
+  )
+  loadUpdates()
+}
+
+// --- Operation history -----------------------------------------------------
+
+async function loadOperationHistory() {
+  loadingHistory.value = true
+  try {
+    const res = await apiFetch<any>('/system/packages/operations?limit=100')
+    operationHistory.value = res?.operations || []
+    operationTotal.value = res?.total || 0
+  } catch (err) {
+    console.error('Failed to load package operation history:', err)
+  } finally {
+    loadingHistory.value = false
+  }
+}
+
+async function viewOperation(operationId: number) {
+  loadingOperation.value = true
+  showOperationModal.value = true
+  selectedOperation.value = null
+  try {
+    selectedOperation.value = await apiFetch<any>(`/system/packages/operations/${operationId}`)
+  } catch (err: any) {
+    alert(`Unable to load the operation log: ${err.data?.detail || err.message}`)
+    showOperationModal.value = false
+  } finally {
+    loadingOperation.value = false
+  }
+}
+
+async function clearOperationHistory() {
+  if (!confirm('Delete the recorded package operation history? This cannot be undone.')) return
+  try {
+    await apiFetch('/system/packages/operations/clear', { method: 'POST', body: {} })
+    loadOperationHistory()
+  } catch (err: any) {
+    alert(`Unable to clear the history: ${err.data?.detail || err.message}`)
+  }
+}
+
+// --- Source build presets --------------------------------------------------
+
+async function loadSourcePresets() {
+  if (sourcePresets.value.length) return
+  try {
+    const res = await apiFetch<any>('/system/packages/presets')
+    sourcePresets.value = res?.presets || []
+  } catch (err) {
+    console.error('Failed to load source build presets:', err)
+  }
+}
+
 async function searchGlobalStore() {
   const q = globalQuery.value.trim()
   if (!q) return
@@ -1021,11 +1641,12 @@ async function inspectPackageDetails(pkgName: string) {
 
 function populateSourceForm(preset: any) {
   sourceForm.name = preset.name.toLowerCase().replace(/\s+/g, '-')
-  sourceForm.source_type = preset.source_type
+  sourceForm.source_type = preset.source_type || 'tarball'
   sourceForm.url = preset.url
   sourceForm.branch_or_tag = preset.branch_or_tag || ''
   sourceForm.configure_flags = preset.configure_flags || ''
   sourceForm.build_tool = preset.build_tool || 'make'
+  sourceForm.custom_build_command = preset.custom_build_command || ''
   sourceForm.install_command = preset.install_command || 'make install'
 }
 
@@ -1080,13 +1701,19 @@ async function confirmInstall(item: any) {
 }
 
 async function confirmUninstall(item: any) {
-  if (!confirm(`Warning: Are you sure you want to uninstall ${item.name}?\n\nThis will stop its service and remove packages: ${item.apt_packages.join(', ')}.`)) {
+  const critical = item.apt_packages?.some((p: string) =>
+    ['nginx', 'mariadb-server', 'mysql-server', 'postgresql', 'python3', 'docker.io', 'fail2ban', 'ufw', 'supervisor', 'pure-ftpd'].includes(p)
+  )
+  const warning = critical
+    ? '\n\nWARNING: this removes a CRITICAL system package. The web server, database or security tooling may stop working.'
+    : ''
+  if (!confirm(`Warning: Are you sure you want to uninstall ${item.name}?${warning}\n\nThis will stop its service and remove packages: ${item.apt_packages.join(', ')}.`)) {
     return
   }
   await startSseStream(
     `Uninstalling ${item.name}`,
     `${apiBase}/system/packages/curated/${item.slug}/uninstall`,
-    {}
+    { force: Boolean(critical) }
   )
 }
 
@@ -1153,7 +1780,9 @@ async function triggerSourceInstall(recipe: any) {
       branch_or_tag: recipe.branch_or_tag || null,
       configure_flags: recipe.configure_flags || null,
       build_tool: recipe.build_tool || 'make',
+      custom_build_command: recipe.custom_build_command || null,
       install_command: recipe.install_command || 'make install',
+      checksum_sha256: recipe.checksum_sha256 || null,
     }
   )
 }
@@ -1320,5 +1949,6 @@ onMounted(() => {
   loadCatalog()
   loadPhpRuntimes()
   loadPythonRuntimes()
+  loadSourcePresets()
 })
 </script>

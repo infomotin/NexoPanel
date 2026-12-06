@@ -16,6 +16,31 @@ from typing import Any
 from app.core.config import settings
 
 
+def _copy_regular_files(source: Path, destination: Path) -> int:
+    """Copy the regular files of *source* into *destination*.
+
+    Development fallback for the privileged publish step of a source build.
+    Symlinks and special files are never copied and never followed, so a
+    staged tree cannot smuggle an arbitrary file into the destination.
+    """
+    copied = 0
+    destination.mkdir(parents=True, exist_ok=True)
+    for current, _dirs, files in os.walk(source, followlinks=False):
+        current_path = Path(current)
+        relative = current_path.relative_to(source)
+        target_dir = destination / relative
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            entry = current_path / name
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            target = target_dir / name
+            shutil.copyfile(entry, target, follow_symlinks=False)
+            os.chmod(target, (entry.stat().st_mode & 0o777) & 0o755)
+            copied += 1
+    return copied
+
+
 @dataclass
 class ExecutionResult:
     returncode: int
@@ -120,6 +145,18 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def install_tree(self, source: str, destination: str, *, owner: str | None = None, group: str | None = None) -> ExecutionResult: ...
+
+    async def install_source_tree(self, source: str, destination: str) -> ExecutionResult:
+        """Publish a staged source build into the allowed install prefix.
+
+        The build itself ran unprivileged; only the daemon may copy the
+        staged tree into the live filesystem.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Publishing a source build requires the privileged daemon",
+        )
 
     @abstractmethod
     async def list_maildir_files(self, path: str) -> list[dict[str, Any]]: ...
@@ -542,6 +579,23 @@ class LocalNodeExecutor(NodeExecutor):
             return ExecutionResult(returncode=0, stdout="installed", stderr="")
         return await self._send_daemon_request(
             {"op": "install_tree", "source": source, "destination": destination, "owner": owner, "group": group}
+        )
+
+    async def install_source_tree(self, source: str, destination: str) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="installed", stderr="")
+        if not self.socket_path.exists():
+            # Development fallback: the panel process runs with its own
+            # privileges, so the staged tree is copied directly. Only regular
+            # files are copied - a symlink is never followed.
+            copied = _copy_regular_files(Path(source), Path(destination))
+            return ExecutionResult(
+                returncode=0,
+                stdout=f"installed {copied} files into {destination}",
+                stderr="",
+            )
+        return await self._send_daemon_request(
+            {"op": "install_source_tree", "source": source, "destination": destination}
         )
 
     async def list_maildir_files(self, path: str) -> list[dict[str, Any]]:
