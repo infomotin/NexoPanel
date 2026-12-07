@@ -78,6 +78,8 @@ class SiteSpec:
     acme_webroot: str = "/var/www/_letsencrypt"
     client_max_body_size: str = "64m"
     is_catchall_fallback: bool = False
+    #: The additional ports the site is published on (besides 80 and 443).
+    extra_ports: list[int] = field(default_factory=list)
 
     @property
     def server_names(self) -> str:

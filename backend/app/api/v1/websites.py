@@ -20,11 +20,16 @@ hosting plane and the sites it creates.
 """
 from __future__ import annotations
 
+import base64
 import json
+import re
 import secrets
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,11 +38,20 @@ from app.core.audit import record_audit_event
 from app.core.config import settings
 from app.core.rbac import require_permission
 from app.core.security import secret_manager
-from app.db.models import DatabaseInstance as DatabaseInstanceRow
-from app.db.models import DnsProviderCredential, User, Website, WebsiteDatabase
+from app.db.models import BackupManifest, DatabaseInstance as DatabaseInstanceRow
+from app.db.models import DnsProviderCredential, PanelSetting, User, Website, WebsiteDatabase
 from app.db.session import get_db
 from app.services.executor import get_node_executor
-from app.services.hosting import databases, php_fpm, python_app, ssl, verification
+from app.services.hosting import (
+    databases,
+    php_fpm,
+    python_app,
+    site_catalog,
+    site_source,
+    ssl,
+    templates,
+    verification,
+)
 from app.services.hosting.domains import (
     DomainError,
     domain_collision,
@@ -81,13 +95,58 @@ class DomainAliasInput(BaseModel):
     type: str = Field(default="alias", pattern="^(alias|redirect_301|redirect_302)$")
 
 
+class SiteSourceInput(BaseModel):
+    """Where the files of a new site come from.
+
+    ``manual`` creates an empty site, ``one_click`` installs a template of the
+    catalogue, ``git`` publishes the files of a public repository and
+    ``backup`` restores a backup archive.
+    """
+
+    mode: str = Field(default="manual", pattern="^(manual|one_click|git|backup)$")
+    template: str = Field(default="", max_length=64)
+    template_version: str = Field(default="", max_length=32)
+    repository_url: str = Field(default="", max_length=2048)
+    git_ref: str = Field(default="", max_length=255)
+    backup_manifest_id: int | None = None
+    backup_path: str = Field(default="", max_length=512)
+    document_root: str = Field(default="", max_length=255)
+
+
+class DatabaseCreateInput(BaseModel):
+    """The database a new site is created with."""
+
+    create: bool = False
+    instance_key: str = Field(default="", max_length=64)
+    engine: str = Field(default="", pattern="^(mariadb|mysql|)$")
+    charset: str = Field(default="utf8mb4", pattern="^(utf8mb4|utf8)$")
+    db_name: str = Field(default="", max_length=63)
+    db_user: str = Field(default="", max_length=63)
+
+
+class FtpCreateInput(BaseModel):
+    """The FTP account of a new site.
+
+    The panel does not create FTP accounts: the file manager of the panel and
+    the SSH account of the application are the way into the files of a site.
+    The field exists so the operator sees that the request was understood.
+    """
+
+    create: bool = False
+    username: str = Field(default="", max_length=64)
+    password: str = Field(default="", max_length=128)
+    root: str = Field(default="", max_length=512)
+
+
 class WebsiteCreate(BaseModel):
     """The description of a new site."""
 
-    domain: str = Field(min_length=1, max_length=255)
+    domain: str = Field(default="", max_length=255)
+    domains: list[str] = Field(default_factory=list)
     aliases: list[DomainAliasInput] = Field(default_factory=list)
     runtime_type: str = Field(default="php", pattern="^(php|python)$")
     runtime_version: str = Field(default="", max_length=16)
+    php_version: str = Field(default="", max_length=16)
     mount_path: str = Field(default="/", max_length=128)
     slug: str = Field(default="", max_length=64)
     entry_point: str = Field(default="", max_length=255)
@@ -105,6 +164,14 @@ class WebsiteCreate(BaseModel):
     node_id: str = Field(default=settings.LOCAL_NODE_ID, max_length=64)
     requirements: str = Field(default="requirements.txt", max_length=64)
     pyproject: bool = False
+    # The fields of the creation wizard of the site list.
+    description: str = Field(default="", max_length=255)
+    category: str = Field(default="default", max_length=64)
+    website_path: str = Field(default="", max_length=512)
+    create_html_file: bool = True
+    source: SiteSourceInput = Field(default_factory=SiteSourceInput)
+    database: DatabaseCreateInput = Field(default_factory=DatabaseCreateInput)
+    ftp: FtpCreateInput = Field(default_factory=FtpCreateInput)
 
     @field_validator("custom_directives")
     @classmethod
@@ -185,6 +252,13 @@ class CatchAllRequest(BaseModel):
     enabled: bool = True
 
 
+class GitConnectRequest(BaseModel):
+    """The Git provider a site is created from."""
+
+    provider: str = Field(default="github", max_length=32)
+    account: str = Field(default="", max_length=64)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -215,6 +289,679 @@ def _normalize_mount_path(mount_path: str | None) -> str:
         return normalize_mount_path(mount_path)
     except DomainError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# The creation wizard
+# ---------------------------------------------------------------------------
+def _resolve_domain_entries(body: WebsiteCreate) -> list[site_source.DomainEntry]:
+    """The domains of a new site.
+
+    The operator may enter the domains one per line; the first one is the
+    primary domain of the site and every further one becomes an additional
+    domain.  A domain may carry the port the site is published on.
+    """
+    lines: list[str] = []
+    if body.domain.strip():
+        lines.append(body.domain.strip())
+    lines.extend(entry.strip() for entry in body.domains if entry.strip())
+    if not lines:
+        raise HTTPException(status_code=422, detail="At least one domain is required")
+    try:
+        entries = site_source.parse_domain_lines("\n".join(lines))
+    except site_source.SiteSourceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return entries
+
+
+def _document_root(slug: str, relative: str = "") -> str:
+    """The document root of a site inside the root of the application.
+
+    The document root always lives inside the root of its own application,
+    so a site can never serve the files of another site.
+    """
+    root = python_app.app_root(slug)
+    cleaned = (relative or "").strip().strip("/")
+    if not cleaned:
+        return str(root)
+    if ".." in cleaned.split("/"):
+        raise HTTPException(
+            status_code=422, detail="The document root may not contain '..'"
+        )
+    target = root / cleaned
+    if not str(target).startswith(str(root) + "/"):
+        raise HTTPException(
+            status_code=422,
+            detail="The document root has to live inside the root of the website",
+        )
+    return str(target)
+
+
+def _resolve_website_path(slug: str, path: str) -> str:
+    """The document root the operator entered.
+
+    The path may only point into the root of the application; the panel
+    manages that root itself, so a site can never be published somewhere
+    else.
+    """
+    raw = (path or "").strip()
+    if not raw:
+        return ""
+    root = str(python_app.app_root(slug))
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    if raw != root and not raw.startswith(root + "/"):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"The website path has to live inside {root}; the panel manages "
+                "the root of every website"
+            ),
+        )
+    if ".." in raw.split("/"):
+        raise HTTPException(
+            status_code=422, detail="The website path may not contain '..'"
+        )
+    return raw
+
+
+def _template_environment(body: WebsiteCreate, domain: str) -> dict[str, str]:
+    """The environment variables the framework of a template needs.
+
+    A template that ships its source code expects a few variables in the
+    environment file of the site - the encryption key of Laravel, for example.
+    They are generated by the panel, so the website runs right after the
+    deployment.
+    """
+    if body.source.mode != "one_click":
+        return {}
+    try:
+        template = site_catalog.get_template(body.source.template)
+    except HostingError:
+        return {}
+    if not template.env_defaults:
+        return {}
+    name = (body.description or "").strip() or domain
+    app_key = "base64:" + base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    values: dict[str, str] = {}
+    for key, value in template.env_defaults.items():
+        values[key] = (
+            value.replace("{domain}", domain)
+            .replace("{name}", name)
+            .replace("{app_key}", app_key)
+        )
+    return values
+
+
+def _relative_to_app_root(slug: str, path: str) -> str:
+    """The part of a path that lies inside the root of the application."""
+    root = str(python_app.app_root(slug))
+    if path == root:
+        return ""
+    if path.startswith(root + "/"):
+        return path[len(root) + 1 :]
+    return ""
+
+
+async def _backup_archive_of(
+    db: AsyncSession, source: SiteSourceInput
+) -> tuple[Path, str]:
+    """The backup archive a site is created from.
+
+    The second value of the result is the name of the directory the archive
+    wraps the files of the site in - the panel removes that wrapper when it
+    is present.
+    """
+    unwrap_name = ""
+    if source.backup_manifest_id:
+        manifest = (
+            (
+                await db.execute(
+                    select(BackupManifest).where(
+                        BackupManifest.id == source.backup_manifest_id
+                    )
+                )
+            )
+            .scalar_one_or_none()
+        )
+        if manifest is None:
+            raise HTTPException(status_code=404, detail="The backup was not found")
+        archive = Path(manifest.artifact_path)
+        if manifest.target_type == "website":
+            unwrap_name = manifest.target_identifier
+    else:
+        raw = (source.backup_path or "").strip()
+        if not raw:
+            raise HTTPException(
+                status_code=422, detail="A backup file has to be selected"
+            )
+        archive = Path(raw)
+
+    backup_dir = Path(settings.BACKUP_DIR).resolve()
+    try:
+        resolved = archive.resolve()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=422, detail="The backup file cannot be read"
+        ) from exc
+    if resolved != backup_dir and backup_dir not in resolved.parents:
+        raise HTTPException(
+            status_code=422,
+            detail=f"The backup file has to live inside {backup_dir}",
+        )
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="The backup file was not found")
+    return resolved, unwrap_name
+
+
+@dataclass
+class _PreparedSource:
+    """The files of a new website and the way they were obtained."""
+
+    #: The staging directory with the prepared tree (``None`` for a site
+    #: without files of its own).
+    staging: Path | None = None
+    #: The document root of the site.
+    document_root: str = ""
+    #: The kind of the source (``manual``, ``one_click``, ``git``, ``backup``).
+    source_type: str = "manual"
+    #: A description of the source.
+    reference: str = ""
+    #: The dependencies of the release have to be installed with Composer.
+    composer_install: bool = False
+
+
+async def _prepare_source(
+    db: AsyncSession,
+    body: WebsiteCreate,
+    slug: str,
+) -> _PreparedSource:
+    """Prepare the files of a new site."""
+    source = body.source
+    mode = source.mode
+    if mode == "manual":
+        return _PreparedSource(document_root=_document_root(slug, "public"))
+
+    staging = site_source.new_staging_directory("site")
+    composer_install = False
+    try:
+        if mode == "one_click":
+            try:
+                template = site_catalog.get_template(source.template)
+                version = template.version(source.template_version)
+            except HostingError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            tree = await site_source.prepare_template(template, version, staging)
+            relative = template.document_root
+            source_type = "one_click"
+            reference = f"{template.slug}:{version.version}"
+            composer_install = template.composer_install
+        elif mode == "git":
+            if not (source.repository_url or "").strip():
+                raise HTTPException(
+                    status_code=422, detail="The repository of the site is required"
+                )
+            tree = site_source.prepare_git_source(
+                source.repository_url, source.git_ref, staging
+            )
+            relative = "public" if (tree / "public" / "index.php").is_file() else ""
+            source_type = "git"
+            reference = (source.repository_url or "").strip()
+            if (source.git_ref or "").strip():
+                reference = f"{reference}@{source.git_ref.strip()}"
+        else:
+            archive, unwrap_name = await _backup_archive_of(db, source)
+            tree = site_source.prepare_backup_source(
+                archive, staging, unwrap_name=unwrap_name
+            )
+            relative = "public" if (tree / "public").is_dir() else ""
+            source_type = "backup"
+            reference = archive.name
+    except HTTPException:
+        site_source.discard_staging_directory(staging)
+        raise
+    except site_source.SiteSourceError as exc:
+        site_source.discard_staging_directory(staging)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        site_source.discard_staging_directory(staging)
+        raise HTTPException(
+            status_code=502,
+            detail={"message": "The source of the website could not be prepared", "stderr": str(exc)[:2000]},
+        ) from exc
+
+    relative = (source.document_root or relative or "").strip().strip("/")
+    document_root = _document_root(slug, relative)
+    return _PreparedSource(
+        staging=staging,
+        document_root=document_root,
+        source_type=source_type,
+        reference=reference,
+        composer_install=composer_install,
+    )
+
+
+async def _publish_source(
+    executor: Any, staging: Path | None, slug: str
+) -> None:
+    """Publish the prepared files into the root of the application."""
+    if staging is None:
+        return
+    source = staging / "source"
+    if not source.is_dir():
+        site_source.discard_staging_directory(staging)
+        raise HTTPException(
+            status_code=502, detail="The prepared source of the website is missing"
+        )
+    site_source.sanitize_tree(source)
+    result = await executor.install_app_tree(
+        str(source),
+        str(python_app.app_root(slug)),
+        owner=python_app.app_user(slug),
+        group=python_app.app_group(slug),
+    )
+    if not result.ok:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "The files of the website could not be published",
+                "stderr": (result.stderr or result.stdout or "")[:4000],
+            },
+        )
+
+
+async def _install_dependencies(executor: Any, slug: str) -> None:
+    """Install the dependencies of a release that ships its source code.
+
+    The installation runs as the account of the application and never as
+    root: a dependency of the application may execute arbitrary code while it
+    is installed.  The scripts and the plugins of the packages stay disabled.
+    """
+    root = str(python_app.app_root(slug))
+    result = await executor.run_as_app_user(
+        [
+            "/usr/local/bin/composer",
+            "install",
+            "--no-dev",
+            "--no-interaction",
+            "--no-progress",
+            "--no-scripts",
+            "--no-plugins",
+            "--optimize-autoloader",
+        ],
+        user=python_app.app_user(slug),
+        cwd=root,
+        timeout=1800,
+    )
+    if not result.ok:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "The dependencies of the website could not be installed",
+                "stderr": (result.stderr or result.stdout or "")[:4000],
+            },
+        )
+
+
+async def _write_html_file(executor: Any, slug: str, document_root: str) -> None:
+    """Create the welcome page of a site that has no index file yet."""
+    index = Path(document_root) / "index.html"
+    if await executor.path_exists(str(index)):
+        return
+    if await executor.path_exists(str(Path(document_root) / "index.php")):
+        return
+    content = (
+        "<!doctype html>\n"
+        "<html lang=\"en\">\n"
+        "  <head>\n"
+        "    <meta charset=\"utf-8\">\n"
+        "    <title>Welcome</title>\n"
+        "  </head>\n"
+        "  <body>\n"
+        "    <h1>The website is ready</h1>\n"
+        "    <p>This page was created by NexoPanel. Replace it with the files "
+        "of your website.</p>\n"
+        "  </body>\n"
+        "</html>\n"
+    )
+    result = await executor.write_privileged_file(
+        str(index),
+        content,
+        mode=0o644,
+        owner=python_app.app_user(slug),
+        group=python_app.app_group(slug),
+    )
+    if not result.ok:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "The welcome page of the website could not be written",
+                "stderr": (result.stderr or "")[:2000],
+            },
+        )
+
+
+async def _create_site(
+    db: AsyncSession,
+    body: WebsiteCreate,
+    entries: list[site_source.DomainEntry],
+    actor: User,
+    request: Request,
+) -> Website:
+    """Create one site and apply its configuration to the host."""
+    primary = entries[0]
+    aliases = _normalize_aliases(
+        [
+            {"domain": entry.domain, "type": "alias"}
+            for entry in entries[1:]
+        ]
+        + [
+            alias.model_dump() if isinstance(alias, DomainAliasInput) else alias
+            for alias in body.aliases
+        ]
+    )
+    domain = primary.domain
+    mount_path = _normalize_mount_path(body.mount_path)
+
+    try:
+        slug = normalize_slug(body.slug) if body.slug else slug_from_domain(domain)
+    except DomainError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await _assert_no_collision(db, domain, aliases)
+    await _assert_unique_slug(db, slug)
+
+    if body.ftp.create:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "The panel does not create FTP accounts. The files of a website "
+                "are managed by the panel itself."
+            ),
+        )
+
+    runtime_type = body.runtime_type
+    if body.source.mode != "manual":
+        # A template, a repository and a backup are PHP applications.
+        runtime_type = "php"
+
+    if runtime_type == "php":
+        try:
+            php_version = php_fpm.validate_php_version(
+                body.php_version or body.runtime_version or DEFAULT_PHP_VERSION
+            )
+        except HostingError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        python_version = ""
+        entry_point = ""
+        server_mode = ""
+    else:
+        try:
+            python_version = python_app.validate_python_version(
+                body.runtime_version or DEFAULT_PYTHON_VERSION
+            )
+            server_mode = python_app.validate_server_mode(body.python_server_mode)
+            entry_point = python_app.validate_entry_point(
+                body.entry_point or "app:application"
+            )
+        except HostingError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        php_version = ""
+
+    try:
+        php_settings = php_fpm.validate_php_settings(body.php_settings)
+    except HostingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        env_vars = python_app.validate_env_vars(
+            body.env_vars, allow_reserved=(runtime_type == "php")
+        )
+    except HostingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    env_vars.update(
+        python_app.validate_env_vars(
+            _template_environment(body, domain), allow_reserved=True
+        )
+    )
+
+    extra_ports = sorted(
+        {
+            entry.port
+            for entry in entries
+            if entry.port and not entry.uses_standard_ports
+        }
+    )
+    try:
+        extra_ports = templates.validate_extra_ports(extra_ports)
+    except HostingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    prepared = await _prepare_source(db, body, slug)
+    staging = prepared.staging
+    document_root = prepared.document_root
+    source_type = prepared.source_type
+    source_reference = prepared.reference
+    website_path = _resolve_website_path(slug, body.website_path)
+    if website_path:
+        document_root = website_path
+
+    app_root = python_app.app_root(slug)
+    site = Website(
+        node_id=body.node_id,
+        domain=domain,
+        primary_domain=domain,
+        aliases=[alias["domain"] for alias in aliases],
+        domain_aliases=aliases,
+        document_root=document_root,
+        runtime_type=runtime_type,
+        runtime_version=php_version or python_version,
+        php_version=php_version or None,
+        python_server_mode=server_mode or None,
+        entry_point=entry_point,
+        mount_path=mount_path,
+        ssl_mode=body.ssl_mode,
+        ssl_status="pending" if body.ssl_mode in ("http01", "dns01") else "none",
+        force_https=body.force_https,
+        hsts=body.hsts,
+        custom_directives=body.custom_directives,
+        php_settings=php_settings,
+        env_vars=_encrypt_env_vars(env_vars),
+        app_slug=slug,
+        app_user=python_app.app_user(slug),
+        is_catchall_fallback=body.is_catchall_fallback,
+        description=(body.description or "").strip(),
+        category=(body.category or "default").strip() or "default",
+        source_type=source_type,
+        source_reference=source_reference,
+        bind_ports=extra_ports,
+    )
+    db.add(site)
+    await db.flush()
+
+    executor = get_node_executor(body.node_id)
+    plan = _plan_for(site)
+    plan.requirements = body.requirements or None
+    plan.pyproject = bool(body.pyproject)
+    plan.extra_ports = extra_ports
+
+    binding: WebsiteDatabase | None = None
+    instance: DatabaseInstanceRow | None = None
+    if body.database.create:
+        binding, instance = await _provision_site_database(
+            db, executor, site, body.database
+        )
+        plan = _plan_for(site, database=binding, instance=instance)
+        plan.requirements = body.requirements or None
+        plan.pyproject = bool(body.pyproject)
+        plan.extra_ports = extra_ports
+
+    try:
+        account = await python_app.ensure_account(executor, slug)
+        if not account.ok:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": account.message,
+                    "stderr": (account.stderr or "")[:4000],
+                },
+            )
+        await _publish_source(executor, staging, slug)
+
+        # The dependencies of a release that ships its source code are
+        # installed before the configuration of the site is applied.
+        if prepared.composer_install:
+            await _install_dependencies(executor, slug)
+
+        result = await apply_site(executor, plan)
+        if not result.ok:
+            await db.delete(site)
+            await db.commit()
+            raise _failure(result)
+
+        if body.create_html_file:
+            await _write_html_file(executor, slug, document_root)
+
+        if body.is_catchall_fallback:
+            catchall = await apply_catchall(
+                executor, enabled=True, **_catchall_arguments(plan)
+            )
+            if not catchall.ok:
+                await db.delete(site)
+                await db.commit()
+                raise _failure(catchall)
+            await _disable_other_catchalls(db, site.id)
+        else:
+            catchall = await _sync_catchall(db, executor)
+            if catchall is not None and not catchall.ok:
+                await db.delete(site)
+                await db.commit()
+                raise _failure(catchall)
+    finally:
+        if staging is not None:
+            site_source.discard_staging_directory(staging)
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="websites:write",
+        action="create_hosting_website",
+        target_resource=f"website:{site.domain}",
+        after_state={
+            "runtime": runtime_type,
+            "runtime_version": site.runtime_version,
+            "domains": [domain, *[alias["domain"] for alias in aliases]],
+            "source": source_type,
+            "source_reference": source_reference,
+            "category": site.category,
+        },
+    )
+    await db.commit()
+    return site
+
+
+async def _provision_site_database(
+    db: AsyncSession,
+    executor: Any,
+    site: Website,
+    request_model: DatabaseCreateInput,
+) -> tuple[WebsiteDatabase, DatabaseInstanceRow]:
+    """Create the database of a new site and bind it to the application."""
+    key = (request_model.instance_key or "").strip()
+    if not key:
+        rows = await _sync_instances(db, executor)
+        candidates = [
+            row
+            for row in rows
+            if not request_model.engine or row.engine == request_model.engine
+        ]
+        if not candidates:
+            raise HTTPException(
+                status_code=422,
+                detail="No database instance was found on the host",
+            )
+        row = candidates[0]
+    else:
+        row = await _resolve_instance(db, executor, key)
+
+    instance = _service_instance(row)
+    slug = site.app_slug or ""
+    db_name = request_model.db_name or slug.replace("-", "_")
+    db_user = request_model.db_user or slug.replace("-", "_")
+    try:
+        db_name = databases.validate_db_name(db_name)
+        db_user = databases.validate_db_user(db_user)
+    except HostingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    password = secrets.token_urlsafe(24)
+    ok, error = await databases.provision_database(
+        executor,
+        instance,
+        db_name=db_name,
+        db_user=db_user,
+        db_password=password,
+        charset=request_model.charset,
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "The database could not be created",
+                "stderr": error[:4000],
+            },
+        )
+
+    binding = WebsiteDatabase(
+        website_id=site.id,
+        instance_key=row.key,
+        db_name=db_name,
+        db_user=db_user,
+        db_password_encrypted=secret_manager.encrypt(password),
+    )
+    db.add(binding)
+    site.db_engine_version = row.key
+    await db.flush()
+    return binding, row
+
+
+async def _github_repositories(account: str) -> list[dict[str, Any]]:
+    """The public repositories of a GitHub account or organisation."""
+    url = (
+        "https://api.github.com/users/"
+        f"{account}/repos?per_page=100&type=public&sort=full_name"
+    )
+    try:
+        payload = await site_source.fetch_json(url)
+    except site_source.SiteSourceError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"message": "GitHub could not be reached", "stderr": str(exc)},
+        ) from exc
+    if not isinstance(payload, list):
+        raise HTTPException(
+            status_code=502, detail="GitHub did not answer with a list of repositories"
+        )
+    repositories: list[dict[str, Any]] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        clone_url = str(entry.get("clone_url") or "")
+        if not name or not clone_url.startswith("https://"):
+            continue
+        repositories.append(
+            {
+                "name": name,
+                "full_name": str(entry.get("full_name") or name),
+                "clone_url": clone_url,
+                "default_branch": str(entry.get("default_branch") or "main"),
+                "private": bool(entry.get("private")),
+                "description": str(entry.get("description") or ""),
+                "archived": bool(entry.get("archived")),
+            }
+        )
+    return repositories
 
 
 async def _load_site(db: AsyncSession, site_id: int) -> Website:
@@ -438,6 +1185,11 @@ def _plan_for(
     ]
     app_root = python_app.app_root(slug)
     env_vars = _decrypt_env_vars(site)
+    document_root = site.document_root or str(app_root / "public")
+    if not document_root.startswith(str(app_root)):
+        # A site of the legacy module may carry a document root outside of the
+        # root of the hosting plane; such a site is not managed here.
+        document_root = str(app_root / "public")
     if database is not None:
         binding = databases.DatabaseBinding(
             instance_key=database.instance_key,
@@ -457,8 +1209,8 @@ def _plan_for(
         mount_path=site.mount_path or "/",
         app_user=python_app.app_user(slug),
         app_group=python_app.app_group(slug),
-        document_root=str(app_root / "public"),
-        static_root=str(app_root / "public" / "static"),
+        document_root=document_root,
+        static_root=str(Path(document_root) / "static"),
         php_version=(
             site.php_version
             or (site.runtime_version if site.runtime_type == "php" else "")
@@ -477,6 +1229,7 @@ def _plan_for(
         custom_directives=site.custom_directives or "",
         env_vars=env_vars,
         is_catchall_fallback=bool(site.is_catchall_fallback),
+        extra_ports=[int(port) for port in (site.bind_ports or [])],
     )
 
 
@@ -523,6 +1276,11 @@ def _site_payload(
         "app_type": site.app_type,
         "proxy_upstream": site.proxy_upstream,
         "managed": managed,
+        "description": site.description or "",
+        "category": site.category or "default",
+        "source_type": site.source_type or "manual",
+        "source_reference": site.source_reference or "",
+        "bind_ports": [int(port) for port in (site.bind_ports or [])],
         "database": (
             {
                 "instance_key": database.instance_key,
@@ -701,6 +1459,244 @@ async def list_runtimes(
     }
 
 
+@router.get("/templates")
+async def list_site_templates(
+    _: User = Depends(require_permission("websites:read")),
+) -> list[dict[str, Any]]:
+    """The one-click templates the panel can install."""
+    return site_catalog.catalogue_payload()
+
+
+@router.get("/git/providers")
+async def list_git_providers(
+    _: User = Depends(require_permission("websites:read")),
+) -> dict[str, Any]:
+    """The Git providers a site can be created from.
+
+    Only public repositories are supported: the panel has no credential store
+    for a Git provider, so a private repository can never be read.
+    """
+    return {
+        "providers": [
+            {
+                "id": "github",
+                "name": "GitHub",
+                "host": "github.com",
+                "private_repositories": False,
+                "api": "https://api.github.com",
+            }
+        ]
+    }
+
+
+@router.post("/git/connect")
+async def connect_git_provider(
+    body: GitConnectRequest,
+    request: Request,
+    actor: User = Depends(require_permission("websites:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Connect a Git provider and list its public repositories."""
+    if body.provider != "github":
+        raise HTTPException(
+            status_code=422, detail=f"The provider '{body.provider}' is not supported"
+        )
+    account = body.account.strip()
+    if not account:
+        raise HTTPException(
+            status_code=422, detail="The GitHub account or organisation is required"
+        )
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", account):
+        raise HTTPException(
+            status_code=422, detail="The GitHub account or organisation is invalid"
+        )
+
+    repositories = await _github_repositories(account)
+    setting = (
+        (
+            await db.execute(
+                select(PanelSetting).where(PanelSetting.key == "git_github_account")
+            )
+        )
+        .scalar_one_or_none()
+    )
+    if setting is None:
+        setting = PanelSetting(key="git_github_account", value=account, is_secret=False)
+        db.add(setting)
+    else:
+        setting.value = account
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="websites:write",
+        action="connect_git_provider",
+        target_resource=f"git:github:{account}",
+        after_state={"provider": "github", "account": account},
+    )
+    await db.commit()
+    return {"provider": "github", "account": account, "repositories": repositories}
+
+
+@router.get("/git/connection")
+async def git_connection(
+    _: User = Depends(require_permission("websites:read")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The Git provider connection of the panel."""
+    setting = (
+        (
+            await db.execute(
+                select(PanelSetting).where(PanelSetting.key == "git_github_account")
+            )
+        )
+        .scalar_one_or_none()
+    )
+    return {
+        "provider": "github",
+        "account": setting.value if setting else "",
+        "repositories": [],
+    }
+
+
+@router.get("/backups/files")
+async def list_backup_files(
+    _: User = Depends(require_permission("websites:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """The backup archives a website can be created from."""
+    manifests = (
+        (await db.execute(select(BackupManifest).order_by(BackupManifest.id.desc())))
+        .scalars()
+        .all()
+    )
+    files: list[dict[str, Any]] = []
+    for manifest in manifests:
+        files.append(
+            {
+                "manifest_id": manifest.id,
+                "name": Path(manifest.artifact_path).name,
+                "path": manifest.artifact_path,
+                "target_type": manifest.target_type,
+                "target_identifier": manifest.target_identifier,
+                "size_bytes": manifest.size_bytes,
+                "checksum_sha256": manifest.checksum_sha256,
+                "status": manifest.status,
+                "created_at": manifest.created_at.isoformat() if manifest.created_at else None,
+            }
+        )
+    known = {entry["path"] for entry in files}
+    backup_dir = Path(settings.BACKUP_DIR)
+    if backup_dir.is_dir():
+        for archive in sorted(backup_dir.glob("*.tar.gz")):
+            path = str(archive)
+            if path in known:
+                continue
+            try:
+                size = archive.stat().st_size
+            except OSError:
+                continue
+            files.append(
+                {
+                    "manifest_id": None,
+                    "name": archive.name,
+                    "path": path,
+                    "target_type": "website",
+                    "target_identifier": "",
+                    "size_bytes": size,
+                    "checksum_sha256": "",
+                    "status": "available",
+                    "created_at": None,
+                }
+            )
+    return files
+
+
+@router.post("/backups/upload", status_code=status.HTTP_201_CREATED)
+async def upload_backup_file(
+    request: Request,
+    file: UploadFile = File(...),
+    actor: User = Depends(require_permission("backups:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Upload a backup archive a website can be created from."""
+    name = Path(file.filename or "backup.tar.gz").name
+    if not name.endswith((".tar.gz", ".tgz", ".tar", ".zip")):
+        raise HTTPException(
+            status_code=422,
+            detail="The backup file has to be a tar.gz, tar or zip archive",
+        )
+    backup_dir = Path(settings.BACKUP_DIR)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    target = backup_dir / f"upload_{secrets.token_hex(8)}_{name}"
+    total = 0
+    try:
+        with target.open("xb") as handle:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="The backup file exceeds the upload limit of the panel",
+                    )
+                handle.write(chunk)
+            handle.flush()
+        target.chmod(0o600)
+    except HTTPException:
+        target.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        target.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500, detail="The backup file could not be stored"
+        ) from exc
+    finally:
+        await file.close()
+
+    digest = site_source.sha256_of_file(target)
+    # The name of the uploaded archive is kept as the identifier of the
+    # backup: an archive that wraps its files in a directory of that name is
+    # restored without the wrapper.
+    identifier = name
+    for suffix in (".tar.gz", ".tgz", ".tar", ".zip"):
+        if identifier.endswith(suffix):
+            identifier = identifier[: -len(suffix)]
+            break
+    manifest = BackupManifest(
+        job_id=None,
+        target_type="website",
+        target_identifier=identifier,
+        storage_backend="local",
+        artifact_path=str(target),
+        size_bytes=total,
+        checksum_sha256=digest,
+        status="completed",
+    )
+    db.add(manifest)
+    await db.flush()
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="backups:write",
+        action="upload_backup_file",
+        target_resource=f"backup_manifest:{manifest.id}",
+        after_state={"name": target.name, "size_bytes": total},
+    )
+    await db.commit()
+    return {
+        "manifest_id": manifest.id,
+        "name": target.name,
+        "path": str(target),
+        "size_bytes": total,
+        "checksum_sha256": digest,
+    }
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_website(
     body: WebsiteCreate,
@@ -708,121 +1704,70 @@ async def create_website(
     actor: User = Depends(require_permission("websites:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Create a site and apply its configuration to the host."""
-    domain = _normalize_domain(body.domain)
-    aliases = _normalize_aliases(body.aliases)
-    mount_path = _normalize_mount_path(body.mount_path)
+    """Create a site and apply its configuration to the host.
 
-    try:
-        slug = normalize_slug(body.slug) if body.slug else slug_from_domain(domain)
-    except DomainError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    await _assert_no_collision(db, domain, aliases)
-    await _assert_unique_slug(db, slug)
-
-    if body.runtime_type == "php":
-        try:
-            php_version = php_fpm.validate_php_version(
-                body.runtime_version or DEFAULT_PHP_VERSION
-            )
-        except HostingError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        python_version = ""
-        entry_point = ""
-        server_mode = ""
-    else:
-        try:
-            python_version = python_app.validate_python_version(
-                body.runtime_version or DEFAULT_PYTHON_VERSION
-            )
-            server_mode = python_app.validate_server_mode(body.python_server_mode)
-            entry_point = python_app.validate_entry_point(
-                body.entry_point or "app:application"
-            )
-        except HostingError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        php_version = ""
-
-    try:
-        php_settings = php_fpm.validate_php_settings(body.php_settings)
-    except HostingError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    try:
-        env_vars = python_app.validate_env_vars(body.env_vars)
-    except HostingError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    app_root = python_app.app_root(slug)
-    site = Website(
-        node_id=body.node_id,
-        domain=domain,
-        primary_domain=domain,
-        aliases=[alias["domain"] for alias in aliases],
-        domain_aliases=aliases,
-        document_root=str(app_root / "public"),
-        runtime_type=body.runtime_type,
-        runtime_version=php_version or python_version,
-        php_version=php_version or None,
-        python_server_mode=server_mode or None,
-        entry_point=entry_point,
-        mount_path=mount_path,
-        ssl_mode=body.ssl_mode,
-        ssl_status="pending" if body.ssl_mode in ("http01", "dns01") else "none",
-        force_https=body.force_https,
-        hsts=body.hsts,
-        custom_directives=body.custom_directives,
-        php_settings=php_settings,
-        env_vars=_encrypt_env_vars(env_vars),
-        app_slug=slug,
-        app_user=python_app.app_user(slug),
-        is_catchall_fallback=body.is_catchall_fallback,
-    )
-    db.add(site)
-    await db.flush()
-
-    executor = get_node_executor(body.node_id)
-    plan = _plan_for(site)
-    plan.requirements = body.requirements or None
-    plan.pyproject = bool(body.pyproject)
-
-    result = await apply_site(executor, plan)
-    if not result.ok:
-        await db.delete(site)
-        await db.commit()
-        raise _failure(result)
-
-    if body.is_catchall_fallback:
-        catchall = await apply_catchall(
-            executor, enabled=True, **_catchall_arguments(plan)
+    The site is either empty, created from a template of the catalogue, from
+    a public Git repository or from a backup archive.
+    """
+    entries = _resolve_domain_entries(body)
+    if len(entries) > 1 and entries[0].is_wildcard:
+        raise HTTPException(
+            status_code=422,
+            detail="A wildcard domain can only be the primary domain of a website",
         )
-        if not catchall.ok:
-            await db.delete(site)
-            await db.commit()
-            raise _failure(catchall)
-        await _disable_other_catchalls(db, site.id)
-    else:
-        catchall = await _sync_catchall(db, executor)
-        if catchall is not None and not catchall.ok:
-            await db.delete(site)
-            await db.commit()
-            raise _failure(catchall)
-
-    await record_audit_event(
-        db,
-        actor=actor,
-        request=request,
-        permission="websites:write",
-        action="create_hosting_website",
-        target_resource=f"website:{site.domain}",
-        after_state={
-            "runtime": body.runtime_type,
-            "runtime_version": site.runtime_version,
-            "domains": [domain, *[alias["domain"] for alias in aliases]],
-        },
-    )
-    await db.commit()
+    for entry in entries[1:]:
+        if entry.is_wildcard:
+            raise HTTPException(
+                status_code=422,
+                detail="A wildcard domain can only be the primary domain of a website",
+            )
+    site = await _create_site(db, body, entries, actor, request)
     return _site_payload(site)
+
+
+@router.post("/batch", status_code=status.HTTP_201_CREATED)
+async def batch_create_websites(
+    body: WebsiteCreate,
+    request: Request,
+    actor: User = Depends(require_permission("websites:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Create several websites at once.
+
+    Every line of the domain list becomes a website of its own with the same
+    configuration.  A website that could not be created does not stop the
+    others: the response names the website that failed and why.
+    """
+    entries = _resolve_domain_entries(body)
+    if body.source.mode != "manual":
+        raise HTTPException(
+            status_code=422,
+            detail="A batch only creates empty websites",
+        )
+
+    created: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for entry in entries:
+        request_body = body.model_copy(deep=True)
+        request_body.domain = entry.domain
+        request_body.domains = []
+        request_body.aliases = []
+        try:
+            site = await _create_site(db, request_body, [entry], actor, request)
+            created.append(_site_payload(site))
+        except HTTPException as exc:
+            detail = exc.detail
+            message = (
+                detail
+                if isinstance(detail, str)
+                else str(detail.get("message", detail) if isinstance(detail, dict) else detail)
+            )
+            failed.append({"domain": entry.domain, "message": message})
+    if not created and failed:
+        raise HTTPException(
+            status_code=422, detail={"created": [], "failed": failed}
+        )
+    return {"created": created, "failed": failed}
 
 
 @router.get("/{site_id}")
@@ -1652,6 +2597,15 @@ async def website_health(
         report.add(await verification.check_routing(executor, domain, scheme="https"))
     else:
         report.add(await verification.check_routing(executor, domain, scheme="http"))
+
+    # Every additional port of the site has to answer as well; a port that is
+    # taken by another service of the host is reported here.
+    for port in site.bind_ports or []:
+        report.add(
+            await verification.check_routing(
+                executor, domain, port=int(port)
+            )
+        )
 
     if site.runtime_type == "php" and site.php_version:
         report.add(

@@ -26,7 +26,7 @@
     <!-- Toolbar -->
     <div class="np-card p-2.5 flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <button v-if="auth.can('websites:write')" @click="openAddModal" class="np-btn-primary">Add site</button>
+        <button v-if="auth.can('websites:write')" @click="openAddModal" class="np-btn-primary">Create site</button>
         <NuxtLink
           v-if="auth.can('deployments:write')"
           to="/deployments"
@@ -135,7 +135,7 @@
             </tr>
             <tr v-if="!filteredSites.length">
               <td colspan="7" class="text-center text-slate-400 py-8">
-                No websites in this category yet. Click "Add site" to create one.
+                No websites in this category yet. Click "Create site" to create one.
               </td>
             </tr>
           </tbody>
@@ -147,124 +147,350 @@
       </div>
     </div>
 
-    <!-- Add site modal -->
+    <!-- Create site modal -->
     <div v-if="showSiteModal" class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-lg shadow-xl w-full max-w-2xl max-h-[88vh] overflow-y-auto p-5 space-y-3">
-        <h3 class="text-sm font-bold text-slate-800">Add website</h3>
-
-        <div class="space-y-1">
-          <label class="block text-[11px] font-medium text-slate-600">Primary domain</label>
-          <input v-model="newSite.domain" placeholder="example.com, *.example.com or a.b.example.com" class="np-input" />
-          <p class="text-[10px] text-slate-500">
-            Any hostname is accepted - every TLD, deep subdomains, internationalised domains (punycode) and
-            wildcards. A wildcard may only be used as the primary domain.
-          </p>
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-5 space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-bold text-slate-800">Create website</h3>
+          <button class="text-slate-400 hover:text-slate-700" title="Close" @click="closeSiteModal">✕</button>
         </div>
 
-        <div class="space-y-1">
-          <div class="flex items-center justify-between">
-            <label class="block text-[11px] font-medium text-slate-600">Additional domains</label>
-            <button type="button" @click="addAliasRow" class="np-btn-secondary">+ Add alias</button>
-          </div>
-          <div v-for="(alias, index) in newSite.aliases" :key="index" class="flex items-center gap-2">
-            <input v-model="alias.domain" placeholder="alias.example.com" class="np-input flex-1" />
-            <select v-model="alias.type" class="np-input w-40">
-              <option value="alias">Alias (same site)</option>
-              <option value="redirect_301">Redirect 301</option>
-              <option value="redirect_302">Redirect 302</option>
-            </select>
-            <button type="button" @click="newSite.aliases.splice(index, 1)" class="text-rose-600 hover:underline">✕</button>
-          </div>
+        <!-- The modes of the wizard -->
+        <div class="flex items-center gap-1 border-b border-slate-200 pb-2">
+          <button
+            v-for="mode in createModes"
+            :key="mode.id"
+            type="button"
+            class="px-3 py-1.5 text-xs font-medium rounded transition-colors"
+            :class="createMode === mode.id
+              ? 'bg-emerald-600 text-white'
+              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+            @click="selectCreateMode(mode.id)"
+          >
+            <span class="mr-1">{{ mode.icon }}</span>{{ mode.label }}
+          </button>
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <label class="block text-[11px] font-medium text-slate-600">Runtime</label>
-            <select v-model="newSite.runtime_type" class="np-input">
-              <option value="php">PHP (own PHP-FPM pool)</option>
-              <option value="python">Python (WSGI / ASGI)</option>
-            </select>
-          </div>
+        <p class="text-[11px] text-slate-500">
+          {{ createModeHint }}
+        </p>
+
+        <!-- Step 1: the form -->
+        <div v-if="createStep === 'form'" class="space-y-3">
+          <!-- The domains -->
           <div class="space-y-1">
             <label class="block text-[11px] font-medium text-slate-600">
-              {{ newSite.runtime_type === 'php' ? 'PHP version' : 'Python version' }}
+              {{ createMode === 'batch' ? 'Domains (one website per line)' : 'Domain(s)' }}
             </label>
-            <select v-if="newSite.runtime_type === 'php'" v-model="newSite.runtime_version" class="np-input">
-              <option v-for="version in phpVersions" :key="version" :value="version">PHP {{ version }}</option>
-            </select>
-            <select v-else v-model="newSite.runtime_version" class="np-input">
-              <option v-for="version in pythonVersions" :key="version" :value="version">Python {{ version }}</option>
-            </select>
+            <textarea
+              v-model="newSite.domains"
+              rows="3"
+              placeholder="example.com&#10;*.example.com&#10;www.example.com:88"
+              class="np-input font-mono"
+            ></textarea>
+            <p class="text-[10px] text-slate-500">
+              One domain per line. The first line is the primary domain, every further line becomes an
+              additional domain of the website. A wildcard (<span class="font-mono">*.example.com</span>) and
+              a port (<span class="font-mono">www.example.com:88</span>) are accepted; without a port the
+              website is served on 80 and 443.
+            </p>
+          </div>
+
+          <!-- The one-click templates -->
+          <div v-if="createMode === 'one_click'" class="np-card p-3 space-y-2">
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Application</label>
+                <select v-model="newSite.template" class="np-input" @change="onTemplateChange">
+                  <option value="">Please choose…</option>
+                  <option v-for="template in templates" :key="template.slug" :value="template.slug">
+                    {{ template.name }} ({{ template.category }})
+                  </option>
+                </select>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Version</label>
+                <select v-model="newSite.template_version" class="np-input" :disabled="!currentTemplate">
+                  <option v-for="version in currentTemplate?.versions || []" :key="version.version" :value="version.version">
+                    {{ version.version }}
+                  </option>
+                </select>
+              </div>
+            </div>
+            <p v-if="currentTemplate" class="text-[10px] text-slate-500">
+              {{ currentTemplate.description }}
+              The release is downloaded from the upstream project and its checksum is verified
+              before it is installed.
+            </p>
+            <p v-else class="text-[10px] text-slate-400">No application is selected yet.</p>
+          </div>
+
+          <!-- The Git source -->
+          <div v-if="createMode === 'git'" class="np-card p-3 space-y-2">
+            <div class="flex items-end gap-2">
+              <div class="flex-1 space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">GitHub account or organisation</label>
+                <input v-model="gitAccount" placeholder="octocat" class="np-input" />
+              </div>
+              <button type="button" class="np-btn-secondary" :disabled="busy" @click="connectGitHub">
+                <span aria-hidden="true">🔗</span> Connect GitHub
+              </button>
+            </div>
+            <div v-if="gitRepositories.length" class="space-y-1">
+              <label class="block text-[11px] font-medium text-slate-600">Public repositories</label>
+              <select v-model="gitRepository" class="np-input">
+                <option value="">Please choose…</option>
+                <option v-for="repo in gitRepositories" :key="repo.full_name" :value="repo.clone_url">
+                  {{ repo.full_name }} — {{ repo.description || repo.default_branch }}
+                </option>
+              </select>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Repository URL</label>
+                <input v-model="gitRepository" placeholder="https://github.com/user/project.git" class="np-input font-mono" />
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Branch or tag</label>
+                <input v-model="gitRef" placeholder="main" class="np-input font-mono" />
+              </div>
+            </div>
+            <p class="text-[10px] text-amber-700">
+              Only public repositories are supported. A private repository is not read by the panel.
+            </p>
+          </div>
+
+          <!-- The backups -->
+          <div v-if="createMode === 'backup'" class="np-card p-3 space-y-2">
+            <div class="flex items-center justify-between">
+              <label class="block text-[11px] font-medium text-slate-600">Backup file</label>
+              <div class="flex items-center gap-2">
+                <input ref="backupFileInput" type="file" class="hidden" accept=".tar.gz,.tgz,.tar,.zip" @change="uploadBackup" />
+                <button type="button" class="np-btn-secondary" :disabled="busy" @click="backupFileInput?.click()">
+                  <span aria-hidden="true">⬆</span> Upload backup
+                </button>
+              </div>
+            </div>
+            <div class="max-h-40 overflow-y-auto border border-slate-200 rounded">
+              <label
+                v-for="file in backupFiles"
+                :key="file.manifest_id || file.path"
+                class="flex items-center gap-2 px-2 py-1.5 border-b border-slate-100 last:border-b-0 cursor-pointer hover:bg-slate-50"
+              >
+                <input type="radio" :value="file" v-model="selectedBackup" name="backup-file" />
+                <span class="flex-1 font-mono text-[11px] text-slate-700">{{ file.name }}</span>
+                <span class="text-[10px] text-slate-400">{{ formatBytes(file.size_bytes) }}</span>
+              </label>
+              <p v-if="!backupFiles.length" class="px-2 py-3 text-center text-[11px] text-slate-400">
+                No backup archive was found on the host.
+              </p>
+            </div>
+          </div>
+
+          <!-- The shared fields -->
+          <div class="np-card p-3 space-y-2">
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Description</label>
+                <input v-model="newSite.description" placeholder="A short description of the website" class="np-input" />
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Website path</label>
+                <input v-model="newSite.website_path" :placeholder="suggestedPath" class="np-input font-mono" />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">FTP</label>
+                <select class="np-input" disabled>
+                  <option>Not create (the panel manages the files)</option>
+                </select>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Site category</label>
+                <select v-model="newSite.category" class="np-input">
+                  <option v-for="category in categories" :key="category" :value="category">{{ category }}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="np-card p-2 space-y-2 bg-slate-50">
+              <label class="flex items-center gap-2">
+                <input type="checkbox" v-model="newSite.database_create" />
+                <span class="text-[11px] font-medium text-slate-700">Create a database</span>
+              </label>
+              <div class="grid grid-cols-2 gap-3">
+                <div class="space-y-1">
+                  <label class="block text-[10px] text-slate-500">Database server</label>
+                  <select v-model="newSite.database_instance" class="np-input" :disabled="!newSite.database_create">
+                    <option value="">The first server of the host</option>
+                    <option v-for="instance in databaseInstances" :key="instance.key" :value="instance.key">
+                      {{ instance.engine }} {{ instance.version || instance.key }}
+                    </option>
+                  </select>
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[10px] text-slate-500">Character set</label>
+                  <select v-model="newSite.database_charset" class="np-input" :disabled="!newSite.database_create">
+                    <option value="utf8mb4">utf8mb4</option>
+                    <option value="utf8">utf8</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div class="space-y-1">
+                  <label class="block text-[10px] text-slate-500">Database name</label>
+                  <input v-model="newSite.database_name" placeholder="The name of the website" class="np-input font-mono" :disabled="!newSite.database_create" />
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[10px] text-slate-500">Database user</label>
+                  <input v-model="newSite.database_user" placeholder="Generated" class="np-input font-mono" :disabled="!newSite.database_create" />
+                </div>
+              </div>
+              <p class="text-[10px] text-slate-500">
+                The panel creates an isolated database with <span class="font-mono">utf8mb4</span> and a
+                least-privilege account. The password is generated and written into the environment file
+                of the website — it is never shown here.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">PHP version</label>
+                <select v-model="newSite.php_version" class="np-input">
+                  <option v-for="version in phpVersions" :key="version" :value="version">PHP-{{ version.replace('.', '') }}</option>
+                </select>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">SSL</label>
+                <select v-model="newSite.ssl_mode" class="np-input">
+                  <option value="none">None</option>
+                  <option value="http01">HTTP-01 (Let's Encrypt)</option>
+                  <option value="dns01">DNS-01 (wildcard)</option>
+                  <option value="custom">Custom certificate</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="flex items-center gap-2">
+              <input type="checkbox" v-model="newSite.create_html_file" />
+              <span class="text-[11px] text-slate-700">Create an index.html file when the website has no index file</span>
+            </label>
+          </div>
+
+          <!-- The other configuration -->
+          <div class="border border-slate-200 rounded">
+            <button
+              type="button"
+              class="w-full flex items-center justify-between px-3 py-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+              @click="showOtherConfig = !showOtherConfig"
+            >
+              <span>Other Config / Edit Config</span>
+              <span class="text-slate-400">{{ showOtherConfig ? '▾' : '▸' }}</span>
+            </button>
+            <div v-if="showOtherConfig" class="px-3 pb-3 space-y-2">
+              <div class="grid grid-cols-2 gap-3">
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-slate-600">Mount path</label>
+                  <input v-model="newSite.mount_path" placeholder="/" class="np-input" />
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-slate-600">Runtime</label>
+                  <select v-model="newSite.runtime_type" class="np-input">
+                    <option value="php">PHP (own PHP-FPM pool)</option>
+                    <option value="python">Python (WSGI / ASGI)</option>
+                  </select>
+                  <p v-if="createMode !== 'batch'" class="text-[10px] text-slate-400">
+                    A template, a repository and a backup are PHP applications.
+                  </p>
+                </div>
+              </div>
+              <div v-if="newSite.runtime_type === 'python'" class="grid grid-cols-2 gap-3">
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-slate-600">Server mode</label>
+                  <select v-model="newSite.python_server_mode" class="np-input">
+                    <option value="gunicorn_wsgi">Gunicorn (WSGI)</option>
+                    <option value="gunicorn_asgi">Gunicorn (ASGI)</option>
+                    <option value="uvicorn_asgi">Uvicorn (ASGI)</option>
+                  </select>
+                </div>
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-slate-600">Entry point</label>
+                  <input v-model="newSite.entry_point" placeholder="app:application" class="np-input" />
+                </div>
+              </div>
+              <label class="flex items-center gap-2">
+                <input type="checkbox" v-model="newSite.force_https" />
+                <span class="text-[11px] text-slate-700">Redirect HTTP to HTTPS (301)</span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input type="checkbox" v-model="newSite.hsts" />
+                <span class="text-[11px] text-slate-700">Send HSTS (Strict-Transport-Security)</span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input type="checkbox" v-model="newSite.is_catchall_fallback" />
+                <span class="text-[11px] text-slate-700">Use this site as the default server (catch-all)</span>
+              </label>
+              <div v-if="newSite.runtime_type === 'php'" class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">PHP overrides</label>
+                <div class="grid grid-cols-2 gap-2">
+                  <input v-model="newSite.php_settings.memory_limit" placeholder="memory_limit (256M)" class="np-input" />
+                  <input v-model="newSite.php_settings.max_execution_time" placeholder="max_execution_time (300)" class="np-input" />
+                  <input v-model="newSite.php_settings.upload_max_filesize" placeholder="upload_max_filesize (64M)" class="np-input" />
+                  <input v-model="newSite.php_settings.post_max_size" placeholder="post_max_size (64M)" class="np-input" />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center justify-between">
+                  <label class="block text-[11px] font-medium text-slate-600">Environment variables</label>
+                  <button type="button" @click="addEnvRow" class="np-btn-secondary">+ Add variable</button>
+                </div>
+                <div v-for="(row, index) in newSite.envRows" :key="index" class="flex items-center gap-2">
+                  <input v-model="row.key" placeholder="SECRET_KEY" class="np-input w-48" />
+                  <input v-model="row.value" placeholder="value" class="np-input flex-1" />
+                  <button type="button" @click="newSite.envRows.splice(index, 1)" class="text-rose-600 hover:underline">✕</button>
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-600">Custom nginx directives</label>
+                <textarea v-model="newSite.custom_directives" rows="2" class="np-input font-mono"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex justify-end gap-2 pt-2 border-t border-slate-200">
+            <button @click="closeSiteModal" class="np-btn-secondary">Cancel</button>
+            <button @click="goToConfirm" :disabled="busy" class="np-btn-primary">Confirm</button>
           </div>
         </div>
 
-        <div v-if="newSite.runtime_type === 'python'" class="grid grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <label class="block text-[11px] font-medium text-slate-600">Server mode</label>
-            <select v-model="newSite.python_server_mode" class="np-input">
-              <option value="gunicorn_wsgi">Gunicorn (WSGI)</option>
-              <option value="gunicorn_asgi">Gunicorn (ASGI)</option>
-              <option value="uvicorn_asgi">Uvicorn (ASGI)</option>
-            </select>
+        <!-- Step 2: the confirmation -->
+        <div v-else class="space-y-3">
+          <div class="np-card p-3">
+            <h4 class="text-xs font-bold text-slate-800 mb-2">
+              {{ createMode === 'one_click' ? 'Confirm Template Deploy' : 'Confirm the creation' }}
+            </h4>
+            <table class="np-table">
+              <tbody>
+                <tr v-for="entry in confirmEntries" :key="entry.label">
+                  <td class="w-44 text-slate-500">{{ entry.label }}</td>
+                  <td class="font-mono text-slate-700">{{ entry.value }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div class="space-y-1">
-            <label class="block text-[11px] font-medium text-slate-600">Entry point</label>
-            <input v-model="newSite.entry_point" placeholder="app:application" class="np-input" />
+          <p v-if="createMode === 'one_click'" class="text-[11px] text-slate-500">
+            The release of {{ currentTemplate?.name }} {{ newSite.template_version }} is downloaded from the
+            upstream project, its checksum is verified and its files are published into the root of the
+            website. The application is then installed through its own web installer.
+          </p>
+          <div class="flex justify-between gap-2 pt-2 border-t border-slate-200">
+            <button @click="createStep = 'form'" class="np-btn-secondary">Back</button>
+            <button @click="createSite" :disabled="busy" class="np-btn-primary">
+              {{ busy ? 'Creating…' : (createMode === 'one_click' ? 'Deploy' : 'Create') }}
+            </button>
           </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <label class="block text-[11px] font-medium text-slate-600">Mount path</label>
-            <input v-model="newSite.mount_path" placeholder="/" class="np-input" />
-          </div>
-          <div class="space-y-1">
-            <label class="block text-[11px] font-medium text-slate-600">SSL mode</label>
-            <select v-model="newSite.ssl_mode" class="np-input">
-              <option value="none">None</option>
-              <option value="http01">HTTP-01 (Let's Encrypt)</option>
-              <option value="dns01">DNS-01 (wildcard)</option>
-              <option value="custom">Custom certificate</option>
-            </select>
-          </div>
-        </div>
-
-        <label class="flex items-center gap-2">
-          <input type="checkbox" v-model="newSite.force_https" />
-          <span>Redirect HTTP to HTTPS (301)</span>
-        </label>
-        <label class="flex items-center gap-2">
-          <input type="checkbox" v-model="newSite.is_catchall_fallback" />
-          <span>Use this site as the default server (catch-all) - only one site can be the catch-all</span>
-        </label>
-
-        <div v-if="newSite.runtime_type === 'php'" class="space-y-1">
-          <label class="block text-[11px] font-medium text-slate-600">PHP overrides</label>
-          <div class="grid grid-cols-2 gap-2">
-            <input v-model="newSite.php_settings.memory_limit" placeholder="memory_limit (256M)" class="np-input" />
-            <input v-model="newSite.php_settings.max_execution_time" placeholder="max_execution_time (300)" class="np-input" />
-            <input v-model="newSite.php_settings.upload_max_filesize" placeholder="upload_max_filesize (64M)" class="np-input" />
-            <input v-model="newSite.php_settings.post_max_size" placeholder="post_max_size (64M)" class="np-input" />
-          </div>
-        </div>
-
-        <div class="space-y-1">
-          <div class="flex items-center justify-between">
-            <label class="block text-[11px] font-medium text-slate-600">Environment variables</label>
-            <button type="button" @click="addEnvRow" class="np-btn-secondary">+ Add variable</button>
-          </div>
-          <div v-for="(row, index) in newSite.envRows" :key="index" class="flex items-center gap-2">
-            <input v-model="row.key" placeholder="SECRET_KEY" class="np-input w-48" />
-            <input v-model="row.value" placeholder="value" class="np-input flex-1" />
-            <button type="button" @click="newSite.envRows.splice(index, 1)" class="text-rose-600 hover:underline">✕</button>
-          </div>
-        </div>
-
-        <div class="flex justify-end gap-2 pt-2 border-t border-slate-200">
-          <button @click="showSiteModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="createSite" :disabled="busy" class="np-btn-primary">
-            {{ busy ? 'Applying…' : 'Create site' }}
-          </button>
         </div>
       </div>
     </div>
@@ -494,6 +720,8 @@ import { useAuthStore } from '~/stores/auth'
 interface AliasRow { domain: string; type: 'alias' | 'redirect_301' | 'redirect_302' }
 interface EnvRow { key: string; value: string }
 interface HealthCheck { name: string; ok: boolean; detail: string; severity?: string }
+interface BackupFile { manifest_id: number | null; name: string; path: string; size_bytes: number; target_identifier: string }
+type CreateMode = 'one_click' | 'git' | 'batch' | 'backup'
 
 const auth = useAuthStore()
 const { apiFetch } = useApi()
@@ -529,19 +757,126 @@ const databaseSite = ref<any>(null)
 const databaseInstances = ref<any[]>([])
 const databaseForm = reactive({ instance_key: '', db_name: '', db_user: '' })
 
+// The creation wizard -------------------------------------------------------
+const createMode = ref<CreateMode>('one_click')
+const createStep = ref<'form' | 'confirm'>('form')
+const showOtherConfig = ref(false)
+const templates = ref<any[]>([])
+const gitAccount = ref('')
+const gitRepositories = ref<any[]>([])
+const gitRepository = ref('')
+const gitRef = ref('')
+const backupFiles = ref<BackupFile[]>([])
+const selectedBackup = ref<BackupFile | null>(null)
+const backupFileInput = ref<HTMLInputElement | null>(null)
+
+const createModes: { id: CreateMode; label: string; icon: string; hint: string }[] = [
+  {
+    id: 'one_click',
+    label: 'One-click Deploy',
+    icon: '⚡',
+    hint: 'Install a released version of an application with one click. The release is downloaded from the upstream project, its checksum is verified and its files are published into the root of the website.',
+  },
+  {
+    id: 'git',
+    label: 'Create for Git',
+    icon: '⑂',
+    hint: 'Create the website from the files of a public Git repository. The repository is cloned on the host and published into the root of the website.',
+  },
+  {
+    id: 'batch',
+    label: 'Batch create',
+    icon: '☰',
+    hint: 'Create several websites at once: every line of the domain list becomes a website of its own with the same configuration.',
+  },
+  {
+    id: 'backup',
+    label: 'Create from backup',
+    icon: '⭳',
+    hint: 'Restore a website from a backup archive of the host, or upload an archive of your own.',
+  },
+]
+
 const newSite = reactive({
-  domain: '',
-  aliases: [] as AliasRow[],
+  domains: '',
+  description: '',
+  website_path: '',
+  template: '',
+  template_version: '',
+  database_create: false,
+  database_instance: '',
+  database_charset: 'utf8mb4',
+  database_name: '',
+  database_user: '',
+  php_version: '8.4',
+  category: 'default',
+  create_html_file: true,
   runtime_type: 'php',
-  runtime_version: '8.2',
+  runtime_version: '3.12',
   mount_path: '/',
   entry_point: 'app:application',
   python_server_mode: 'gunicorn_wsgi',
   ssl_mode: 'none',
   force_https: false,
+  hsts: false,
   is_catchall_fallback: false,
+  custom_directives: '',
   php_settings: {} as Record<string, string>,
   envRows: [] as EnvRow[],
+})
+
+const currentTemplate = computed(() => templates.value.find((item) => item.slug === newSite.template) || null)
+const createModeHint = computed(() => createModes.find((mode) => mode.id === createMode.value)?.hint || '')
+
+const categories = computed(() => {
+  const names = new Set<string>(['default'])
+  for (const site of sites.value) {
+    if (site.category) names.add(site.category)
+  }
+  return Array.from(names).sort()
+})
+
+const domainLines = computed(() =>
+  newSite.domains.split('\n').map((line) => line.trim()).filter(Boolean),
+)
+
+const suggestedPath = computed(() => {
+  const first = domainLines.value[0] || ''
+  return sitePathOf(first)
+})
+
+const confirmEntries = computed(() => {
+  const entries: { label: string; value: string }[] = []
+  const domains = domainLines.value
+  entries.push({ label: 'Domain(s)', value: domains.join(', ') || '—' })
+  if (createMode.value === 'one_click') {
+    entries.push({ label: 'Application', value: currentTemplate.value?.name || '—' })
+    entries.push({ label: 'Version', value: newSite.template_version || '—' })
+    const digest = currentTemplate.value?.versions?.find(
+      (version: any) => version.version === newSite.template_version,
+    )?.sha256
+    entries.push({ label: 'Checksum', value: digest ? `${digest.slice(0, 16)}…` : '—' })
+  }
+  if (createMode.value === 'git') {
+    entries.push({ label: 'Repository', value: gitRepository.value || '—' })
+    entries.push({ label: 'Branch or tag', value: gitRef.value || 'the default branch' })
+  }
+  if (createMode.value === 'backup') {
+    entries.push({ label: 'Backup file', value: selectedBackup.value?.name || '—' })
+  }
+  entries.push({ label: 'Website path', value: newSite.website_path || suggestedPath.value || '—' })
+  entries.push({ label: 'PHP version', value: `PHP-${newSite.php_version.replace('.', '')}` })
+  entries.push({ label: 'Category', value: newSite.category })
+  entries.push({
+    label: 'Database',
+    value: newSite.database_create
+      ? `${newSite.database_charset} on ${newSite.database_instance || 'the first server of the host'}`
+      : 'none',
+  })
+  entries.push({ label: 'FTP', value: 'not created' })
+  entries.push({ label: 'SSL', value: newSite.ssl_mode })
+  if (newSite.description) entries.push({ label: 'Description', value: newSite.description })
+  return entries
 })
 
 const projectTabs = [
@@ -616,26 +951,166 @@ async function load() {
     // The DNS providers are only needed for a wildcard certificate.
     dnsProviders.value = []
   }
+  try {
+    templates.value = await apiFetch<any[]>('/websites/templates')
+  } catch {
+    // The catalogue is only needed for a one-click deployment.
+    templates.value = []
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The creation wizard
+// ---------------------------------------------------------------------------
+function sitePathOf(domain: string): string {
+  // The root the panel uses for a website - the suggestion of the path field.
+  const raw = (domain || '').trim().toLowerCase().replace(/^\*\./, '')
+  if (!raw || !/^[a-z0-9.-]+$/.test(raw)) return ''
+  let base = raw.replace(/\./g, '-').replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-')
+  base = base.replace(/^-+/, '').replace(/-+$/, '').slice(0, 63).replace(/-+$/, '')
+  if (!base) return ''
+  if (!/^[a-z]/.test(base)) base = `app-${base}`
+  return `/srv/apps/${base}`
+}
+
+function formatBytes(size: number | undefined | null): string {
+  const value = Number(size || 0)
+  if (!value) return '—'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MiB`
+  return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GiB`
 }
 
 function openAddModal() {
-  newSite.domain = ''
-  newSite.aliases = []
+  newSite.domains = ''
+  newSite.description = ''
+  newSite.website_path = ''
+  newSite.template = ''
+  newSite.template_version = ''
+  newSite.database_create = false
+  newSite.database_instance = ''
+  newSite.database_charset = 'utf8mb4'
+  newSite.database_name = ''
+  newSite.database_user = ''
+  newSite.php_version = phpVersions.value.includes('8.4') ? '8.4' : (phpVersions.value[0] || '8.2')
+  newSite.category = 'default'
+  newSite.create_html_file = true
   newSite.runtime_type = 'php'
-  newSite.runtime_version = phpVersions.value[0] || '8.2'
+  newSite.runtime_version = pythonVersions.value[0] || '3.12'
   newSite.mount_path = '/'
   newSite.entry_point = 'app:application'
   newSite.python_server_mode = 'gunicorn_wsgi'
   newSite.ssl_mode = 'none'
   newSite.force_https = false
+  newSite.hsts = false
   newSite.is_catchall_fallback = false
+  newSite.custom_directives = ''
   newSite.php_settings = {}
   newSite.envRows = []
+  createMode.value = 'one_click'
+  createStep.value = 'form'
+  showOtherConfig.value = false
+  gitAccount.value = ''
+  gitRepositories.value = []
+  gitRepository.value = ''
+  gitRef.value = ''
+  selectedBackup.value = null
   showSiteModal.value = true
 }
 
-function addAliasRow() {
-  newSite.aliases.push({ domain: '', type: 'alias' })
+function closeSiteModal() {
+  showSiteModal.value = false
+}
+
+async function selectCreateMode(mode: CreateMode) {
+  createMode.value = mode
+  createStep.value = 'form'
+  if (mode === 'backup' && !backupFiles.value.length) {
+    await loadBackupFiles()
+  }
+}
+
+function onTemplateChange() {
+  const template = currentTemplate.value
+  newSite.template_version = template?.default_version || ''
+  if (template?.runtime === 'php') newSite.runtime_type = 'php'
+}
+
+async function loadBackupFiles() {
+  try {
+    backupFiles.value = await apiFetch<BackupFile[]>('/websites/backups/files')
+  } catch (error) {
+    globalError.value = errorText(error)
+    backupFiles.value = []
+  }
+}
+
+async function connectGitHub() {
+  if (!gitAccount.value.trim()) {
+    globalError.value = 'The GitHub account or organisation is required.'
+    return
+  }
+  busy.value = true
+  globalError.value = ''
+  try {
+    const result = await apiFetch<any>('/websites/git/connect', {
+      method: 'POST',
+      body: { provider: 'github', account: gitAccount.value.trim() },
+    })
+    gitRepositories.value = result?.repositories || []
+    if (!gitRepositories.value.length) {
+      notice.value = 'The account does not have a public repository.'
+    }
+  } catch (error) {
+    globalError.value = errorText(error)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function uploadBackup(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  busy.value = true
+  globalError.value = ''
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    await apiFetch('/websites/backups/upload', { method: 'POST', body: form })
+    await loadBackupFiles()
+    const uploaded = backupFiles.value.find((item) => item.name.includes(file.name))
+    if (uploaded) selectedBackup.value = uploaded
+    notice.value = 'The backup file was uploaded.'
+  } catch (error) {
+    globalError.value = errorText(error)
+  } finally {
+    busy.value = false
+    input.value = ''
+  }
+}
+
+function goToConfirm() {
+  const lines = domainLines.value
+  if (!lines.length) {
+    globalError.value = 'At least one domain is required.'
+    return
+  }
+  if (createMode.value === 'one_click' && !newSite.template) {
+    globalError.value = 'Please choose an application.'
+    return
+  }
+  if (createMode.value === 'git' && !gitRepository.value.trim()) {
+    globalError.value = 'The repository of the website is required.'
+    return
+  }
+  if (createMode.value === 'backup' && !selectedBackup.value) {
+    globalError.value = 'Please choose a backup file.'
+    return
+  }
+  globalError.value = ''
+  createStep.value = 'confirm'
 }
 
 function addEnvRow() {
@@ -654,28 +1129,72 @@ async function createSite() {
     for (const [key, value] of Object.entries(newSite.php_settings || {})) {
       if (value && String(value).trim()) php_settings[key] = String(value).trim()
     }
+    const source: Record<string, any> = { mode: 'manual' }
+    if (createMode.value === 'one_click') {
+      source.mode = 'one_click'
+      source.template = newSite.template
+      source.template_version = newSite.template_version
+    } else if (createMode.value === 'git') {
+      source.mode = 'git'
+      source.repository_url = gitRepository.value.trim()
+      source.git_ref = gitRef.value.trim()
+    } else if (createMode.value === 'backup') {
+      source.mode = 'backup'
+      if (selectedBackup.value?.manifest_id) {
+        source.backup_manifest_id = selectedBackup.value.manifest_id
+      } else {
+        source.backup_path = selectedBackup.value?.path || ''
+      }
+    }
     const body: Record<string, any> = {
-      domain: newSite.domain,
-      aliases: newSite.aliases.filter((alias) => alias.domain.trim()),
+      domains: domainLines.value,
+      description: newSite.description.trim(),
+      category: newSite.category,
       runtime_type: newSite.runtime_type,
-      runtime_version: newSite.runtime_version,
+      php_version: newSite.php_version,
       mount_path: newSite.mount_path || '/',
       ssl_mode: newSite.ssl_mode,
       force_https: newSite.force_https,
+      hsts: newSite.hsts,
       is_catchall_fallback: newSite.is_catchall_fallback,
+      custom_directives: newSite.custom_directives,
+      create_html_file: newSite.create_html_file,
       php_settings,
       env_vars,
+      source,
+      database: {
+        create: newSite.database_create,
+        instance_key: newSite.database_instance,
+        charset: newSite.database_charset,
+        db_name: newSite.database_name.trim(),
+        db_user: newSite.database_user.trim(),
+      },
+      ftp: { create: false },
     }
+    if (newSite.website_path.trim()) body.website_path = newSite.website_path.trim()
     if (newSite.runtime_type === 'python') {
+      body.runtime_version = newSite.runtime_version
       body.entry_point = newSite.entry_point
       body.python_server_mode = newSite.python_server_mode
     }
-    await apiFetch('/websites', { method: 'POST', body })
-    showSiteModal.value = false
-    notice.value = 'The website was created and applied to the host.'
+    if (createMode.value === 'batch') {
+      const result = await apiFetch<any>('/websites/batch', { method: 'POST', body })
+      const failed = result?.failed || []
+      showSiteModal.value = false
+      notice.value = failed.length
+        ? `${result.created.length} websites were created, ${failed.length} failed: ${failed.map((item: any) => item.domain).join(', ')}`
+        : `${result.created.length} websites were created.`
+    } else {
+      await apiFetch('/websites', { method: 'POST', body })
+      showSiteModal.value = false
+      notice.value = createMode.value === 'one_click'
+        ? 'The application was deployed and the website was created.'
+        : 'The website was created and applied to the host.'
+    }
     await load()
   } catch (error) {
     globalError.value = errorText(error)
+    createStep.value = 'form'
   } finally {
     busy.value = false
   }

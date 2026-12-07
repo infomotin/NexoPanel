@@ -100,11 +100,13 @@ async def test_app(tmp_path: Path):
     settings.BACKUP_DIR = tmp_path / "backups"
     settings.DEPLOYMENT_WORKSPACE_DIR = tmp_path / "deployments"
     settings.DEPLOYMENT_LOG_DIR = tmp_path / "deployment-logs"
+    settings.HOSTING_SITE_STAGING_DIR = tmp_path / "site-staging"
     settings.ALLOWED_FILE_ROOTS = [str(tmp_path / "www"), str(tmp_path / "backups")]
     settings.WEB_ROOT_BASE.mkdir(parents=True, exist_ok=True)
     settings.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     settings.DEPLOYMENT_WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     settings.DEPLOYMENT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    settings.HOSTING_SITE_STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
     engine, session_factory = create_engine_and_session("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:

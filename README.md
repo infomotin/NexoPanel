@@ -105,6 +105,35 @@ runtime, its certificate, its database and its Linux account.
   (`panel-<slug>`) in its own root, keeps its logs in `/var/log/panel/<slug>/`
   and is never writable by the web server account.
 
+#### Creating a website
+
+The **Create site** dialog of the Websites page (`/websites`) creates a website
+in four ways:
+
+| Mode | What it does |
+| --- | --- |
+| **One-click Deploy** | Installs a pinned release of Drupal, Joomla, Laravel, OpenCart or PrestaShop. The release is downloaded from the upstream project, its SHA-256 digest is verified against the catalogue and only then published into the root of the site. A release that ships its source code (Laravel) gets its dependencies installed with Composer as the account of the application. |
+| **Create for Git** | Clones a public Git repository (GitHub) and publishes it into the root of the site. A private repository is not read by the panel. |
+| **Batch create** | Creates one website per line of the domain list, each with the same configuration. |
+| **Create from backup** | Restores a website from a backup archive of the host, or from an archive that the operator uploads. |
+
+The dialog takes the domains one per line (`example.com`, `*.example.com` or
+`www.example.com:88` — a port above 80/443 becomes an additional `listen`
+directive of the server block), a description, the path of the website inside
+the root of its application, the FTP and the database (the panel never creates
+an FTP account; a database is created with `utf8mb4` and a generated
+least-privilege account), the PHP version, the category of the site and whether
+an `index.html` is written when the site has no index file. The
+**Other Config / Edit Config** panel carries the mount path, the runtime, the
+redirect to HTTPS, HSTS, the catch-all role, the PHP overrides, the environment
+variables and the own nginx directives. The last step confirms the deployment
+before anything is written to the host.
+
+The sources are prepared unprivileged in the private staging directory
+`/var/lib/nexopanel/site-staging` and published by the privileged daemon
+(`install_app_tree`), which only accepts a tree that lies inside a staging
+root and a destination inside `/srv/apps/`.
+
 The UI of the plane is the **Websites** page (`/websites`), the API lives under
 `/api/v1/websites`. The detailed documentation is in
 [`docs/hosting-plane.md`](docs/hosting-plane.md) and

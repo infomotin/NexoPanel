@@ -110,6 +110,13 @@ async def init_db_schema() -> None:
             "ALTER TABLE websites ADD COLUMN php_settings JSON NOT NULL DEFAULT '{}'",
             "ALTER TABLE websites ADD COLUMN app_slug VARCHAR(64)",
             "ALTER TABLE websites ADD COLUMN app_user VARCHAR(64)",
+            # The creation wizard of the site list: a site knows how it was
+            # created, what it was created from and where it is published.
+            "ALTER TABLE websites ADD COLUMN description VARCHAR(255) NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN category VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE websites ADD COLUMN source_type VARCHAR(32) NOT NULL DEFAULT 'manual'",
+            "ALTER TABLE websites ADD COLUMN source_reference VARCHAR(512) NOT NULL DEFAULT ''",
+            "ALTER TABLE websites ADD COLUMN bind_ports JSON NOT NULL DEFAULT '[]'",
         ):
             try:
                 await conn.execute(text(col_sql))

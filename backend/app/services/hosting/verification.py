@@ -241,14 +241,18 @@ async def check_routing(
     domain: str,
     *,
     scheme: str = "http",
+    port: int | None = None,
     expect: tuple[int, ...] = (200, 301, 302, 403, 404),
 ) -> CheckResult:
     """The domain has to be answered by the local nginx.
 
     The request is pinned to the loopback interface, so the check verifies the
-    ``Host``/SNI routing of the host and never leaves the machine.
+    ``Host``/SNI routing of the host and never leaves the machine.  A site may
+    be published on an additional port; the check then asks that port.
     """
-    port = 443 if scheme == "https" else 80
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    name = f"routing_{scheme}" if port in (80, 443) else f"routing_port_{port}"
     command = [
         "/usr/bin/curl",
         "--silent",
@@ -264,23 +268,26 @@ async def check_routing(
     ]
     if scheme == "https":
         command.append("--insecure")
-    command.append(f"{scheme}://{domain}/")
+    # The port has to be part of the URL as well: the resolve entry of curl
+    # only matches the authority of the request.
+    authority = domain if port in (80, 443) else f"{domain}:{port}"
+    command.append(f"{scheme}://{authority}/")
     result = await executor.run_command(command, timeout=30)
     if not result.ok:
         return CheckResult(
-            name=f"routing_{scheme}",
+            name=name,
             ok=False,
             detail=(result.stderr or "The domain did not answer").strip(),
         )
     status = result.stdout.strip()
     if not status.isdigit() or int(status) not in expect:
         return CheckResult(
-            name=f"routing_{scheme}",
+            name=name,
             ok=False,
             detail=f"The domain {domain} answered with the status {status or 'none'}",
         )
     return CheckResult(
-        name=f"routing_{scheme}",
+        name=name,
         ok=True,
         detail=f"The domain {domain} answered with the status {status}",
     )

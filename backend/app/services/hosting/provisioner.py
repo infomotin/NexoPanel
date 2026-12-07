@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import posixpath
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Sequence
 
 from app.core.config import settings
@@ -129,6 +130,8 @@ class SitePlan:
     requirements: str | None = None
     pyproject: bool = False
     install_dependencies: bool = False
+    #: The additional ports the site is published on (besides 80 and 443).
+    extra_ports: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -368,6 +371,7 @@ def build_spec(plan: SitePlan) -> SiteSpec:
         "error_log": f"/var/log/panel/{slug}/error.log",
         "acme_webroot": str(settings.HOSTING_ACME_WEBROOT),
         "is_catchall_fallback": bool(plan.is_catchall_fallback),
+        "extra_ports": list(plan.extra_ports or []),
     }
 
     if plan.runtime_type == "php":
@@ -1104,6 +1108,17 @@ async def remove_site(executor: NodeExecutor, plan: SitePlan) -> ApplyResult:
             socket_activated=plan.server_mode == "uvicorn_asgi",
         )
         result.add_step("python:stopped")
+
+    # The files of the site and its log directory are removed as well: a
+    # website that is gone from the panel must not leave its data behind,
+    # and the root of the application has to be free for the next site.
+    for path in (
+        str(python_app.app_root(slug)),
+        str(Path(settings.HOSTING_LOG_ROOT) / slug),
+    ):
+        removal = await executor.remove_app_tree(path)
+        if removal.ok:
+            result.add_step(f"removed:{path}")
 
     result.message = f"The configuration of {slug} was removed"
     return result

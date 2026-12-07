@@ -200,6 +200,11 @@ class Settings(BaseSettings):
     HOSTING_RUNNER_PATH: str = "/usr/lib/nexopanel/panel-py-runner"
     HOSTING_ACME_HOOK_PATH: str = "/usr/lib/nexopanel/panel-acme-dns-hook"
     HOSTING_ACME_CREDENTIALS_FILE: str = "/etc/nexopanel/acme/dns-credentials.json"
+    # The private directory the unprivileged worker prepares the sources of the
+    # sites in (a template release, a Git clone or a backup archive).  Only the
+    # privileged daemon may publish a tree from this directory into the root
+    # of a site.
+    HOSTING_SITE_STAGING_DIR: Path = Path("/var/lib/nexopanel/site-staging")
 
     # The PHP versions the panel may provision.  A version is only offered
     # when the matching ``php<version>-fpm`` package is installed on the host.

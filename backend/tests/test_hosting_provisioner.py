@@ -68,6 +68,10 @@ class FakeExecutor:
         self.files.pop(path, None)
         return ExecutionResult(returncode=0, stdout="removed", stderr="")
 
+    async def remove_app_tree(self, path: str) -> ExecutionResult:
+        self.removed.append(path)
+        return ExecutionResult(returncode=0, stdout="removed", stderr="")
+
     async def create_symlink(self, target: str, link_path: str) -> ExecutionResult:
         self.links.append((target, link_path))
         return ExecutionResult(returncode=0, stdout="linked", stderr="")

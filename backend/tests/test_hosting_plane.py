@@ -137,6 +137,11 @@ class FakeExecutor(LocalNodeExecutor):
         self.links.pop(path, None)
         return ExecutionResult(returncode=0, stdout="", stderr="")
 
+    async def remove_app_tree(self, path: str) -> ExecutionResult:
+        self.files.pop(path, None)
+        self.directories.discard(path)
+        return ExecutionResult(returncode=0, stdout="", stderr="")
+
     async def ensure_directory(
         self,
         path: str,

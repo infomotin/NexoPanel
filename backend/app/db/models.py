@@ -136,6 +136,18 @@ class Website(Base):
     # The slug and the Linux account of the application on the host.
     app_slug: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     app_user: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The description the operator gave the site.
+    description: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    # The category of the site in the panel (the default category of the
+    # aaPanel style site list).
+    category: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    # How the site was created: manual, one_click, git or backup.
+    source_type: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
+    # The source of the site: the template and its version, the repository or
+    # the backup archive the files came from.
+    source_reference: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    # The additional ports the site is published on (besides 80 and 443).
+    bind_ports: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
 
     subdomains: Mapped[list[Subdomain]] = relationship(
         "Subdomain", back_populates="parent_website", cascade="all, delete-orphan"

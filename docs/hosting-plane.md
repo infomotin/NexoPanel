@@ -273,6 +273,12 @@ the state before and after the change.
 | List / detail | `GET /websites`, `GET /websites/{id}` |
 | Runtimes of the host | `GET /websites/runtimes` |
 | Create / update / delete | `POST /websites`, `PUT /websites/{id}`, `DELETE /websites/{id}` |
+| Create several websites at once | `POST /websites/batch` |
+| The catalogue of the one-click templates | `GET /websites/templates` |
+| The Git providers of the panel | `GET /websites/git/providers`, `GET /websites/git/connection` |
+| Connect a Git provider | `POST /websites/git/connect` |
+| The backup archives of the host | `GET /websites/backups/files` |
+| Upload a backup archive | `POST /websites/backups/upload` |
 | Add a domain | `POST /websites/{id}/domains` |
 | Change the type of a domain | `PATCH /websites/{id}/domains/{domain}` |
 | Remove a domain | `DELETE /websites/{id}/domains/{domain}` |
@@ -283,6 +289,37 @@ the state before and after the change.
 | Catch-all server | `POST /websites/{id}/catchall` |
 | Health check | `GET /websites/{id}/health` |
 | Apply the configuration again | `POST /websites/{id}/apply` |
+
+### 9.1 The creation of a website
+
+`POST /websites` creates one website. The request carries the discriminator
+`source.mode`:
+
+| Mode | The source of the files |
+| --- | --- |
+| `manual` | no files at all — an empty website with its own PHP pool |
+| `one_click` | a pinned release of the catalogue (`source.template`, `source.template_version`) |
+| `git` | a public repository (`source.repository_url`, `source.git_ref`) |
+| `backup` | a backup archive (`source.backup_manifest_id` or `source.backup_path`) |
+
+The domains are entered one per line (`domains`) or as a single domain
+(`domain`). A domain may carry the port the site is published on
+(`www.example.com:88`); a port other than 80 and 443 becomes an additional
+`listen` directive of the HTTP server block. The first domain is the primary
+domain of the site, every further one becomes an additional domain.
+
+`POST /websites/batch` creates one website per line of the domain list. A
+website that could not be created does not stop the others: the answer names
+the website that failed and why.
+
+The files of a source are prepared unprivileged in the private staging
+directory `/var/lib/nexopanel/site-staging` and published by the privileged
+daemon with the operation `install_app_tree`. The daemon only accepts a tree
+that lies inside a staging root and a destination inside `/srv/apps/`, and it
+refuses a tree that contains a symbolic link. A release that ships its source
+code gets its dependencies installed with Composer as the account of the
+application (`run_as_app_user`); the scripts and the plugins of the packages
+stay disabled.
 
 The environment of an application is encrypted at rest (Fernet, master key
 file) and is never returned by the API - only the names of the variables are
@@ -336,8 +373,15 @@ may change the host. It enforces:
 * a per-binary allowlist with a strict argument grammar (`php-fpm<VER> -t`,
   `nginx -t`, `certbot certonly …`, `mariadb …` with a loopback target),
 * the account operations (`ensure_app_user`, `run_as_app_user`), which may
-  only create a virtual environment and install the requirements of the
-  application inside `/srv/apps/`,
+  only create a virtual environment, install the requirements of the
+  application inside `/srv/apps/` and install the packages of a PHP
+  application with Composer (without the scripts and the plugins of the
+  packages),
+* the publication of a prepared source (`install_app_tree`), which only
+  accepts a tree inside a staging root and a destination inside `/srv/apps/`
+  and refuses a tree that contains a symbolic link,
+* the removal of an application (`remove_app_tree`), which only accepts a path
+  inside `/srv/apps/` or inside the log directory of the applications,
 * the reachability check of a socket (`check_socket_access`), which answers
   for the account of the web server whether it may connect to the socket of
   an application.
@@ -360,3 +404,4 @@ plane.
 | `HOSTING_PHP_VERSIONS` | 7.0 … 8.5 | the PHP versions the panel may use |
 | `HOSTING_PYTHON_VERSIONS` | 3.9 … 3.14 | the Python versions the panel may use |
 | `HOSTING_CERTBOT_EMAIL` | – | the contact address of the certificates |
+| `HOSTING_SITE_STAGING_DIR` | `/var/lib/nexopanel/site-staging` | the private staging directory of the site sources |

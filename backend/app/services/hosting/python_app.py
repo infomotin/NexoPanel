@@ -164,14 +164,22 @@ def quote_env_value(value: str) -> str:
     return f'"{escaped}"'
 
 
-def validate_env_vars(env_vars: dict[str, Any] | None) -> dict[str, str]:
-    """Validate the environment variables of an application."""
+def validate_env_vars(
+    env_vars: dict[str, Any] | None = None, *, allow_reserved: bool = False
+) -> dict[str, str]:
+    """Validate the environment variables of an application.
+
+    The prefix ``APP_`` is reserved for the parameters of the Python runtime
+    of the panel.  A PHP application may use it, because the framework of the
+    application - Laravel, for example - expects its own variables with that
+    name.
+    """
     validated: dict[str, str] = {}
     for key, value in (env_vars or {}).items():
         name = str(key).strip()
         if not ENV_KEY_RE.match(name):
             raise HostingError(f"'{key}' is not a valid environment variable name")
-        if name.startswith(RESERVED_ENV_PREFIX):
+        if not allow_reserved and name.startswith(RESERVED_ENV_PREFIX):
             raise HostingError(
                 f"'{name}' may not be used, the prefix '{RESERVED_ENV_PREFIX}' is reserved"
             )
@@ -372,7 +380,7 @@ async def write_application_environment(
     account of the application and by its group only.  It is the place where
     a PHP application finds the connection parameters of its database.
     """
-    values = validate_env_vars(env_vars)
+    values = validate_env_vars(env_vars, allow_reserved=True)
     lines = ["# Managed by NexoPanel - application " + validate_slug(slug)]
     for key in sorted(values):
         lines.append(f"{key}={quote_env_value(values[key])}")

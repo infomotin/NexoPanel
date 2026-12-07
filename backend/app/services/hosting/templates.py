@@ -129,6 +129,32 @@ def validate_mount_path(value: str | None) -> str:
         raise HostingError(str(exc)) from exc
 
 
+def validate_extra_ports(values: Iterable[int] | None) -> list[int]:
+    """Validate the additional ports a site is published on.
+
+    The web server owns the ports 80 and 443, so they are never part of the
+    list.  Every other port of the host may be used - the operator asks for
+    it explicitly when the domain of the site carries a port.  A port that is
+    already taken by another service is detected by the health check of the
+    site, because the web server then does not answer on it.
+    """
+    ports: list[int] = []
+    for value in values or []:
+        try:
+            port = int(value)
+        except (TypeError, ValueError) as exc:
+            raise HostingError(f"The port {value!r} is not a number") from exc
+        if port in (80, 443):
+            continue
+        if not 1 <= port <= 65535:
+            raise HostingError(
+                f"The port {port} is outside of the range of the ports a site may use"
+            )
+        if port not in ports:
+            ports.append(port)
+    return sorted(ports)
+
+
 def validate_host_path(value: str, *, roots: Iterable[str], label: str) -> str:
     """Validate an absolute path that is written into a configuration file."""
     raw = (value or "").strip()
@@ -287,6 +313,7 @@ def _site_context(spec: SiteSpec) -> dict[str, Any]:
         "proxy_timeout": 300,
         "fastcgi_timeout": 300,
         "php_entry_point": "",
+        "extra_ports": validate_extra_ports(spec.extra_ports),
     }
 
     if spec.is_php:

@@ -130,6 +130,22 @@ def validate_db_user(value: str) -> str:
     return name
 
 
+#: The character set and the collation of a new database.  ``utf8mb4`` is
+#: the default, because it stores every character of every language.
+DB_CHARSETS: dict[str, tuple[str, str]] = {
+    "utf8mb4": ("utf8mb4", "utf8mb4_unicode_ci"),
+    "utf8": ("utf8", "utf8_unicode_ci"),
+}
+
+
+def validate_db_charset(value: str) -> tuple[str, str]:
+    """Validate the character set of a new database."""
+    name = (value or "utf8mb4").strip().lower()
+    if name not in DB_CHARSETS:
+        raise HostingError(f"'{value}' is not a supported character set")
+    return DB_CHARSETS[name]
+
+
 def _parse_process(line: str) -> tuple[str, str]:
     """Extract the process name and the pid of an ``ss`` line."""
     name = ""
@@ -253,6 +269,7 @@ async def provision_database(
     db_name: str,
     db_user: str,
     db_password: str,
+    charset: str = "utf8mb4",
 ) -> tuple[bool, str]:
     """Create the database and the least-privilege account of an application."""
     database = validate_db_name(db_name)
@@ -261,11 +278,12 @@ async def provision_database(
         raise HostingError("The database password is invalid")
     if any(char in db_password for char in ("\x00", "\r", "\n")):
         raise HostingError("The database password is invalid")
+    collation = validate_db_charset(charset)
 
     password = escape_sql_string_literal(db_password)
     statements = [
         _sql(
-            f"CREATE DATABASE IF NOT EXISTS `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            f"CREATE DATABASE IF NOT EXISTS `{database}` CHARACTER SET {collation[0]} COLLATE {collation[1]}"
         )
     ]
     grants = ", ".join(APPLICATION_PRIVILEGES)

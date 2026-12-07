@@ -602,6 +602,32 @@ FILE_MANAGER_PREFIXES: tuple[str, ...] = (
 # live inside this directory may be installed into the panel-owned roots.
 TEMP_BASE = Path(os.environ.get("NEXOPANEL_DAEMON_TEMP_DIR", "/run/nexopanel/tmp"))
 
+# The second staging root holds the prepared sources of the hosted sites (a
+# template release, a Git clone or a backup archive).  It lives on the disk
+# of the host because a release may be larger than the memory of a tmpfs.
+STAGING_ROOTS: tuple[Path, ...] = (
+    TEMP_BASE,
+    Path(
+        os.environ.get(
+            "NEXOPANEL_DAEMON_SITE_STAGING_DIR", "/var/lib/nexopanel/site-staging"
+        )
+    ),
+)
+
+# The roots of the hosted applications.  Only the publish operation of a
+# site may write into them, and only with a tree the worker prepared in one
+# of the staging roots above.
+APP_ROOT_PREFIXES: tuple[str, ...] = (
+    "/srv/apps/",
+)
+
+# The roots the removal of an application may clean up: the root of the
+# application itself and the directory with its log files.
+APP_REMOVAL_PREFIXES: tuple[str, ...] = (
+    "/srv/apps/",
+    "/var/log/panel/",
+)
+
 # A source build is compiled and installed *unprivileged* into a staging
 # directory. Only this daemon may publish the result, and only below the
 # prefixes listed here: a build can never overwrite the panel, the operating
@@ -854,17 +880,23 @@ def _is_file_manager_path(path_str: str) -> bool:
 
 
 def _is_staging_path(path_str: str) -> bool:
-    """True when the path lives inside the daemon's private staging directory.
+    """True when the path lives inside one of the private staging directories.
 
-    Only content prepared by the unprivileged worker inside this directory may
-    be installed into the panel-owned roots, so the daemon can never be used to
-    copy an arbitrary root-only file (e.g. /etc/shadow) somewhere readable.
+    Only content prepared by the unprivileged worker inside one of these
+    directories may be installed into the panel-owned roots, so the daemon can
+    never be used to copy an arbitrary root-only file (e.g. /etc/shadow)
+    somewhere readable.
     """
     if not path_str or "\x00" in path_str:
         return False
     resolved = Path(os.path.realpath(path_str))
-    base = Path(os.path.realpath(TEMP_BASE))
-    if resolved == base or base not in resolved.parents:
+    inside = False
+    for root in STAGING_ROOTS:
+        base = Path(os.path.realpath(root))
+        if resolved == base or base in resolved.parents:
+            inside = True
+            break
+    if not inside:
         return False
     parent = resolved.parent
     try:
@@ -2433,6 +2465,10 @@ APP_PYTHON_BINARIES = ("/usr/bin/python3",) + tuple(
     f"/usr/bin/python3.{minor}" for minor in range(8, 16)
 )
 
+# The dependency manager of a PHP application.  It is only used to install the
+# dependencies of a release that ships its source code.
+APP_COMPOSER_BINARIES = ("/usr/local/bin/composer", "/usr/bin/composer")
+
 # The requirement files of an application have to live in its own root.
 APP_REQUIREMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.txt$")
 
@@ -2444,12 +2480,15 @@ class _AccountError(RuntimeError):
 def _validate_app_user_command(args: list[str]) -> str | None:
     """Validate a command that runs as the account of an application.
 
-    Only the creation of a virtual environment and the installation of the
-    dependencies of the application are permitted.  Every path has to live
-    inside the root of the application.
+    Only the creation of a virtual environment, the installation of the
+    dependencies of the application and the installation of the packages of a
+    PHP application are permitted.  Every path has to live inside the root of
+    the application.
     """
+    if args[0] in APP_COMPOSER_BINARIES:
+        return _validate_composer_command(args)
     if args[0] not in APP_PYTHON_BINARIES:
-        return "Only the Python interpreter may be used"
+        return "Only the Python interpreter or Composer may be used"
     if len(args) < 3 or args[1] != "-m":
         return "Only a Python module may be executed"
     module = args[2]
@@ -2502,6 +2541,41 @@ def _validate_app_user_command(args: list[str]) -> str | None:
             return "The requirement file has to live in the application root"
         return None
     return f"Unsupported Python module: {module}"
+
+
+def _validate_composer_command(args: list[str]) -> str | None:
+    """Validate a Composer command that runs as the account of an application.
+
+    Only the installation of the packages of the application is permitted.
+    The scripts and the plugins of the packages stay disabled, so a package
+    cannot execute code while it is installed.  No path may leave the root of
+    the application.
+    """
+    if len(args) < 2:
+        return "Composer needs a command"
+    command = args[1]
+    if command not in ("install", "dump-autoload"):
+        return f"Unsupported Composer command: {command}"
+    allowed_flags = {
+        "--no-dev",
+        "--no-interaction",
+        "--no-progress",
+        "--no-scripts",
+        "--no-plugins",
+        "--optimize-autoloader",
+        "--classmap-authoritative",
+        "--no-autoloader",
+    }
+    for argument in args[2:]:
+        if argument.startswith("-"):
+            name = argument.split("=", 1)[0]
+            if name not in allowed_flags:
+                return f"Unsupported Composer option: {argument}"
+            continue
+        # A path of the application, never a remote location.
+        if not argument.startswith("/srv/apps/") or ".." in argument.split("/"):
+            return f"Unsupported Composer argument: {argument}"
+    return None
 
 
 async def _run_account_tool(argv: list[str]) -> tuple[int, str, str]:
@@ -3857,6 +3931,25 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
             "PIP_NO_CACHE_DIR": "1",
         }
+        if args[0] in APP_COMPOSER_BINARIES:
+            # Composer needs a writable home for its cache and its
+            # configuration; the home of the application is writable by the
+            # account of the application.
+            environment["HOME"] = cwd or account.pw_dir or "/tmp"
+            environment["COMPOSER_HOME"] = environment["HOME"]
+            environment["COMPOSER_NO_INTERACTION"] = "1"
+            environment["COMPOSER_ALLOW_SUPERUSER"] = "0"
+        # The worker may add environment variables of its own, but only the
+        # ones that are safe for an unprivileged command.
+        extra_env = payload.get("env")
+        if isinstance(extra_env, dict):
+            for key, value in extra_env.items():
+                name = str(key)
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name):
+                    continue
+                if name in ("PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "IFS"):
+                    continue
+                environment[name] = str(value)[:4096]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -4085,6 +4178,33 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         p = Path(path_str)
         if p.exists() or p.is_symlink():
             p.unlink()
+        return {"returncode": 0, "stdout": "removed", "stderr": ""}
+
+    if op == "remove_app_tree":
+        # Remove the root of an application and its log directory.  The paths
+        # have to live inside the roots of the hosting plane, and the root of
+        # the application itself is never removed by mistake.
+        path_str = str(payload.get("path", ""))
+        if not _is_allowed_path(path_str, APP_REMOVAL_PREFIXES):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        target = Path(path_str)
+        roots = tuple(Path(prefix) for prefix in APP_REMOVAL_PREFIXES)
+        if not any(
+            target.parent == root or str(target).startswith(str(root) + "/")
+            for root in roots
+        ):
+            return {"returncode": 1, "stdout": "", "stderr": f"Path not permitted: {path_str}"}
+        if any(target == root for root in roots):
+            return {"returncode": 1, "stdout": "", "stderr": "The root may not be removed"}
+        if not target.exists() and not target.is_symlink():
+            return {"returncode": 0, "stdout": "removed", "stderr": ""}
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Remove failed: {exc}"}
         return {"returncode": 0, "stdout": "removed", "stderr": ""}
 
     if op == "ensure_dir":
@@ -4319,6 +4439,55 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             _copy_tree_contents(src, dst)
         except OSError as exc:
             return {"returncode": 1, "stdout": "", "stderr": f"Install failed: {exc.strerror or exc}"}
+        _ensure_owner_accessible(dst, owner, group)
+        return {"returncode": 0, "stdout": "installed", "stderr": ""}
+
+    if op == "install_app_tree":
+        # Publish the prepared source of a hosted application into the root of
+        # the application.  The tree was built by the unprivileged worker in a
+        # staging directory; this step only copies regular files into the one
+        # prefix that belongs to the hosting plane.
+        source = str(payload.get("source", ""))
+        destination = str(payload.get("destination", ""))
+        owner = payload.get("owner")
+        group = payload.get("group")
+        if not _is_allowed_path(destination, APP_ROOT_PREFIXES):
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Path not permitted: {destination}",
+            }
+        if not _is_staging_path(source):
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Staging path not permitted: {source}",
+            }
+        src = Path(source)
+        if src.is_symlink() or not src.is_dir():
+            return {"returncode": 1, "stdout": "", "stderr": "Source is not a directory"}
+        # A symbolic link inside the tree would let the application write
+        # outside of its own root, so the tree is refused as a whole.
+        for root, dirs, files in os.walk(src):
+            for name in list(dirs) + list(files):
+                if (Path(root) / name).is_symlink():
+                    return {
+                        "returncode": 1,
+                        "stdout": "",
+                        "stderr": "Refusing to install a tree containing symlinks",
+                    }
+        dst = Path(destination)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not _is_allowed_path(str(dst.parent), APP_ROOT_PREFIXES):
+                return {
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": f"Path not permitted: {destination}",
+                }
+            _copy_tree_contents(src, dst)
+        except OSError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": f"Install failed: {exc}"}
         _ensure_owner_accessible(dst, owner, group)
         return {"returncode": 0, "stdout": "installed", "stderr": ""}
 

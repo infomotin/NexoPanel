@@ -163,6 +163,9 @@ class NodeExecutor(ABC):
     async def remove_file(self, path: str) -> ExecutionResult: ...
 
     @abstractmethod
+    async def remove_app_tree(self, path: str) -> ExecutionResult: ...
+
+    @abstractmethod
     async def ensure_directory(self, path: str, owner: str = "www-data", group: str = "www-data", mode: int = 0o755) -> ExecutionResult: ...
 
     # --- File manager helpers (the API worker is unprivileged) -------------
@@ -200,6 +203,21 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def install_tree(self, source: str, destination: str, *, owner: str | None = None, group: str | None = None) -> ExecutionResult: ...
+
+    async def install_app_tree(
+        self, source: str, destination: str, *, owner: str | None = None, group: str | None = None
+    ) -> ExecutionResult:
+        """Publish the prepared source of a hosted application.
+
+        The tree was prepared by the unprivileged worker in a staging
+        directory; only the privileged daemon may copy it into the root of an
+        application.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Publishing an application source requires the privileged daemon",
+        )
 
     async def grant_agent_source_access(self, path: str) -> ExecutionResult:
         """Grant the coding agent access to one managed application source.
@@ -610,6 +628,19 @@ class LocalNodeExecutor(NodeExecutor):
     async def remove_file(self, path: str) -> ExecutionResult:
         return await self._send_daemon_request({"op": "remove_file", "path": path})
 
+    async def remove_app_tree(self, path: str) -> ExecutionResult:
+        """Remove the root of an application and everything in it."""
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="", stderr="")
+        if not self.socket_path.exists():
+            target = Path(path)
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists() or target.is_symlink():
+                target.unlink(missing_ok=True)
+            return ExecutionResult(returncode=0, stdout="", stderr="")
+        return await self._send_daemon_request({"op": "remove_app_tree", "path": path})
+
     async def ensure_directory(
         self,
         path: str,
@@ -754,6 +785,32 @@ class LocalNodeExecutor(NodeExecutor):
             return ExecutionResult(returncode=0, stdout="installed", stderr="")
         return await self._send_daemon_request(
             {"op": "install_tree", "source": source, "destination": destination, "owner": owner, "group": group}
+        )
+
+    async def install_app_tree(
+        self, source: str, destination: str, *, owner: str | None = None, group: str | None = None
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="installed", stderr="")
+        if not self.socket_path.exists():
+            # Development fallback: the panel process runs with its own
+            # privileges, so the staged tree is copied directly. Only regular
+            # files are copied - a symlink is never followed.
+            copied = _copy_regular_files(Path(source), Path(destination))
+            return ExecutionResult(
+                returncode=0,
+                stdout=f"installed {copied} files into {destination}",
+                stderr="",
+            )
+        return await self._send_daemon_request(
+            {
+                "op": "install_app_tree",
+                "source": source,
+                "destination": destination,
+                "owner": owner,
+                "group": group,
+            },
+            timeout=600,
         )
 
     async def install_source_tree(self, source: str, destination: str) -> ExecutionResult:

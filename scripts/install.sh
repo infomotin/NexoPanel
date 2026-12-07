@@ -167,6 +167,14 @@ mkdir -p /srv/apps /var/log/panel /usr/lib/nexopanel /run/php
 chown root:root /srv/apps /var/log/panel /usr/lib/nexopanel
 chmod 0755 /srv/apps /var/log/panel /usr/lib/nexopanel /run/php
 
+# The staging directory of the site sources.  A release of an application, a
+# clone of a repository and a backup archive are prepared here before they
+# are published into the root of their site.  The directory lives on the disk
+# of the host, because a release may be larger than the memory of a tmpfs.
+mkdir -p /var/lib/nexopanel/site-staging
+chown nexopanel:nexopanel /var/lib/nexopanel/site-staging
+chmod 0700 /var/lib/nexopanel/site-staging
+
 # The web root of the ACME HTTP-01 challenge.  Every vhost of the hosting
 # plane publishes this directory, so a single site answers the validation
 # request of every domain of the host.

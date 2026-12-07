@@ -187,6 +187,10 @@
 server {
     listen 80;
     listen [::]:80;
+{% for port in extra_ports %}
+    # The site is published on this port as well.
+    listen {{ port }};
+{% endfor %}
     server_name {{ server_names }};
 
     root {{ document_root }};
