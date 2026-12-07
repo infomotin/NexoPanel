@@ -647,8 +647,12 @@ async def _create_site(
     entries: list[site_source.DomainEntry],
     actor: User,
     request: Request,
-) -> Website:
-    """Create one site and apply its configuration to the host."""
+) -> tuple[Website, WebsiteDatabase | None, DatabaseInstanceRow | None]:
+    """Create one site and apply its configuration to the host.
+
+    The answer carries the site, the database that belongs to it and the
+    instance the database lives on.
+    """
     primary = entries[0]
     aliases = _normalize_aliases(
         [
@@ -857,7 +861,7 @@ async def _create_site(
         },
     )
     await db.commit()
-    return site
+    return site, binding, instance
 
 
 async def _provision_site_database(
@@ -1710,19 +1714,16 @@ async def create_website(
     a public Git repository or from a backup archive.
     """
     entries = _resolve_domain_entries(body)
-    if len(entries) > 1 and entries[0].is_wildcard:
-        raise HTTPException(
-            status_code=422,
-            detail="A wildcard domain can only be the primary domain of a website",
-        )
+    # A wildcard may only be the primary domain of a website; an additional
+    # domain never covers a whole branch of the domain tree.
     for entry in entries[1:]:
         if entry.is_wildcard:
             raise HTTPException(
                 status_code=422,
                 detail="A wildcard domain can only be the primary domain of a website",
             )
-    site = await _create_site(db, body, entries, actor, request)
-    return _site_payload(site)
+    site, binding, instance = await _create_site(db, body, entries, actor, request)
+    return _site_payload(site, database=binding, instance=instance)
 
 
 @router.post("/batch", status_code=status.HTTP_201_CREATED)
@@ -1753,8 +1754,10 @@ async def batch_create_websites(
         request_body.domains = []
         request_body.aliases = []
         try:
-            site = await _create_site(db, request_body, [entry], actor, request)
-            created.append(_site_payload(site))
+            site, binding, instance = await _create_site(
+                db, request_body, [entry], actor, request
+            )
+            created.append(_site_payload(site, database=binding, instance=instance))
         except HTTPException as exc:
             detail = exc.detail
             message = (

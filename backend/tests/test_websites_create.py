@@ -299,15 +299,37 @@ async def test_a_site_is_created_on_an_extra_port(
 async def test_a_wildcard_may_only_be_the_primary_domain(
     client: AsyncClient, admin_headers: dict[str, str]
 ):
+    """A wildcard never becomes an additional domain of a website."""
     response = await client.post(
         "/api/v1/websites",
         headers=admin_headers,
         json={
-            "domains": ["*.wild.example.com", "other.wild.example.com"],
+            "domains": ["other.wild.example.com", "*.wild.example.com"],
             "runtime_type": "php",
         },
     )
     assert response.status_code == 422
+    assert "wildcard" in str(response.json()["detail"])
+
+
+async def test_a_wildcard_may_be_the_primary_domain(
+    client: AsyncClient, admin_headers: dict[str, str]
+):
+    """A website may cover a whole branch of the domain tree."""
+    response = await client.post(
+        "/api/v1/websites",
+        headers=admin_headers,
+        json={
+            "domains": ["*.wild.example.com", "www.wild.example.com"],
+            "runtime_type": "php",
+        },
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["primary_domain"] == "*.wild.example.com"
+    assert payload["domain_aliases"] == [
+        {"domain": "www.wild.example.com", "type": "alias"}
+    ]
 
 
 async def test_an_ftp_account_is_refused(
@@ -340,6 +362,60 @@ async def test_an_unknown_template_is_refused(
     )
     assert response.status_code == 422
     assert "does not exist" in str(response.json()["detail"])
+
+
+async def _seed_database_instance(test_app, key: str = "mariadb-3306") -> None:
+    """Remember a database instance of the host in the panel."""
+    from app.db.models import DatabaseInstance
+    from app.db.session import get_db
+
+    generator = test_app.dependency_overrides[get_db]()
+    session = await generator.__anext__()
+    try:
+        session.add(
+            DatabaseInstance(
+                key=key,
+                engine="mariadb",
+                version="11.8.6",
+                host="127.0.0.1",
+                port=3306,
+                status="active",
+            )
+        )
+        await session.commit()
+    finally:
+        await generator.aclose()
+
+
+async def test_a_site_is_created_with_its_database(
+    client: AsyncClient, admin_headers: dict[str, str], test_app
+):
+    """The database of a new site belongs to it and is reported."""
+    await _seed_database_instance(test_app)
+    response = await client.post(
+        "/api/v1/websites",
+        headers=admin_headers,
+        json={
+            "domain": "with-db.example.com",
+            "runtime_type": "php",
+            "database": {
+                "create": True,
+                "instance_key": "mariadb-3306",
+                "charset": "utf8mb4",
+                "db_name": "with_db",
+                "db_user": "with_db",
+            },
+        },
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    database = payload["database"]
+    assert database is not None
+    assert database["db_name"] == "with_db"
+    assert database["db_user"] == "with_db"
+    assert database["instance_key"] == "mariadb-3306"
+    # The password never leaves the host.
+    assert "db_password" not in database
 
 
 async def test_a_website_path_outside_of_the_root_is_refused(
