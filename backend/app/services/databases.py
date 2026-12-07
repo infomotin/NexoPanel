@@ -29,6 +29,26 @@ MARIADB_SESSION_PREFIX = "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO
 POSTGRES_SESSION_PREFIX = "SET standard_conforming_strings = on;"
 
 
+def _postgres_client_command(binary: str, *args: str) -> list[str]:
+    """Run a PostgreSQL client as the ``postgres`` operating-system account.
+
+    The local PostgreSQL server authenticates the superuser over its Unix
+    socket with peer authentication, so the client has to run as the same
+    operating-system account as the server.  The privileged daemon drops to
+    that account with ``setpriv`` before it starts the client; the account
+    of the daemon itself never reaches the database.
+    """
+    return [
+        "/usr/bin/setpriv",
+        "--reuid=postgres",
+        "--regid=postgres",
+        "--init-groups",
+        "--",
+        binary,
+        *args,
+    ]
+
+
 def mariadb_sql(statement: str) -> str:
     return f"{MARIADB_SESSION_PREFIX} {statement}"
 
@@ -77,24 +97,33 @@ async def provision_database(
         f"EXCEPTION WHEN duplicate_object THEN ALTER USER {db_user} WITH PASSWORD '{safe_pw}'; END $$;"
     )
     # The role statement contains the generated password. Keep it out of argv.
-    res = await executor.run_command(["/usr/bin/psql", "-U", "postgres"], stdin=role_sql)
+    res = await executor.run_command(
+        _postgres_client_command("/usr/bin/psql", "-U", "postgres"),
+        stdin=role_sql,
+    )
     if not res.ok:
         return res
 
     res = await executor.run_command(
-        ["/usr/bin/psql", "-U", "postgres", "-c", f"CREATE DATABASE {db_name} OWNER {db_user};"]
+        _postgres_client_command(
+            "/usr/bin/psql",
+            "-U",
+            "postgres",
+            "-c",
+            f"CREATE DATABASE {db_name} OWNER {db_user};",
+        )
     )
     if not res.ok and "already exists" not in (res.stderr or "").lower():
         return res
 
     return await executor.run_command(
-        [
+        _postgres_client_command(
             "/usr/bin/psql",
             "-U",
             "postgres",
             "-c",
             f"GRANT ALL PRIVILEGES ON DATABASE {db_name} TO {db_user};",
-        ]
+        )
     )
 
 
@@ -115,18 +144,24 @@ async def drop_database(
         return await executor.run_command(["/usr/bin/mariadb", "-e", sql])
 
     res = await executor.run_command(
-        ["/usr/bin/psql", "-U", "postgres", "-c", f"DROP DATABASE IF EXISTS {db_name};"]
+        _postgres_client_command(
+            "/usr/bin/psql",
+            "-U",
+            "postgres",
+            "-c",
+            f"DROP DATABASE IF EXISTS {db_name};",
+        )
     )
     if res.ok and db_user:
         # Best-effort: the role may still own objects in other databases.
         await executor.run_command(
-            [
+            _postgres_client_command(
                 "/usr/bin/psql",
                 "-U",
                 "postgres",
                 "-c",
                 f"DROP USER IF EXISTS {validate_db_identifier(db_user)};",
-            ]
+            )
         )
     return res
 
@@ -142,7 +177,9 @@ async def import_sql(
     if engine == "mariadb":
         return await executor.run_command(["/usr/bin/mariadb", db_name], timeout=600, stdin=sql_content)
     return await executor.run_command(
-        ["/usr/bin/psql", "-U", "postgres", "-d", db_name], timeout=600, stdin=sql_content
+        _postgres_client_command("/usr/bin/psql", "-U", "postgres", "-d", db_name),
+        timeout=600,
+        stdin=sql_content,
     )
 
 
@@ -151,7 +188,10 @@ async def dump_database(
 ) -> ExecutionResult:
     if engine == "mariadb":
         return await executor.run_command(["/usr/bin/mariadb-dump", db_name], timeout=600)
-    return await executor.run_command(["/usr/bin/pg_dump", "-U", "postgres", db_name], timeout=600)
+    return await executor.run_command(
+        _postgres_client_command("/usr/bin/pg_dump", "-U", "postgres", db_name),
+        timeout=600,
+    )
 
 
 async def record_database_password(

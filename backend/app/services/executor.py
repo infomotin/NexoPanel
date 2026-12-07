@@ -213,6 +213,19 @@ class NodeExecutor(ABC):
             stderr="Granting coding-agent source access requires the privileged daemon",
         )
 
+    async def ensure_rootless_docker(self) -> ExecutionResult:
+        """Start the rootless Docker engine of the panel account.
+
+        The deployments of the panel run on a rootless engine that belongs to
+        the panel account.  The engine is a user service, so only the
+        privileged daemon may start it.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Starting the rootless engine requires the privileged daemon",
+        )
+
     async def write_agent_env(
         self, values: dict[str, str], remove: list[str] | None = None
     ) -> ExecutionResult:
@@ -766,6 +779,14 @@ class LocalNodeExecutor(NodeExecutor):
         return await self._send_daemon_request(
             {"op": "grant_agent_source_access", "path": path},
             timeout=120,
+        )
+
+    async def ensure_rootless_docker(self) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="started", stderr="")
+        return await self._send_daemon_request(
+            {"op": "ensure_rootless_docker"},
+            timeout=180,
         )
 
     async def write_agent_env(

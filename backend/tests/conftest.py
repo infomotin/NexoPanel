@@ -48,6 +48,7 @@ from app.core.config import settings
 from app.db.bootstrap import seed_defaults
 from app.db.session import Base, create_engine_and_session, get_db
 from app.main import app
+from app.services import ai_opencode
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -55,6 +56,42 @@ def _cleanup_test_state_dir():
     """Remove the throwaway state directory once the session is over."""
     yield
     shutil.rmtree(_TEST_STATE_DIR, ignore_errors=True)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_agent_files(tmp_path_factory):
+    """Keep the test suite away from the live OpenCode configuration.
+
+    The agent configuration and the environment file of the agent live in the
+    state directory of the panel.  A test that writes them would change the
+    configuration of the running agent - the model of the agent would be
+    replaced by a model of the test, for example.  The paths are therefore
+    pointed at a throwaway directory for the whole session; the tests that
+    need their own files replace them again with their own fixture.
+    """
+    directory = tmp_path_factory.mktemp("agent")
+    config_file = directory / "opencode.json"
+    env_file = directory / "agent.env"
+    previous_config = ai_opencode.AGENT_CONFIG_FILE
+    previous_env = ai_opencode.AGENT_ENV_FILE
+    ai_opencode.AGENT_CONFIG_FILE = config_file
+    ai_opencode.AGENT_ENV_FILE = env_file
+    try:
+        from daemon import nexopanel_daemon
+
+        previous_daemon_env = nexopanel_daemon.AGENT_ENV_FILE
+        nexopanel_daemon.AGENT_ENV_FILE = env_file
+    except Exception:  # noqa: BLE001 - the daemon is optional in a test run
+        previous_daemon_env = None
+    try:
+        yield
+    finally:
+        ai_opencode.AGENT_CONFIG_FILE = previous_config
+        ai_opencode.AGENT_ENV_FILE = previous_env
+        if previous_daemon_env is not None:
+            from daemon import nexopanel_daemon
+
+            nexopanel_daemon.AGENT_ENV_FILE = previous_daemon_env
 
 
 @pytest_asyncio.fixture

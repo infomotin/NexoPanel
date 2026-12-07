@@ -173,6 +173,9 @@ def _rust_dockerfile(plan: DeploymentPlan) -> str:
         frontend_stage = f"""FROM {frontend_image} AS frontend
 WORKDIR /app
 COPY --chown=node:node . .
+# The work directory itself belongs to root, so the build user could not
+# create the node_modules directory of the project.
+RUN chown node:node /app
 USER node
 {frontend_build}
 
@@ -183,6 +186,12 @@ USER node
     cargo_exec = json.dumps(
         cargo_argv, ensure_ascii=False, separators=(",", ":")
     )
+    # Cargo compiles a crate per CPU by default. Every compiler process of a
+    # large crate needs a lot of memory, so the unbounded default would let a
+    # single deployment exhaust the memory of the node and kill unrelated
+    # services. The reviewed build command stays the same; only the number of
+    # parallel compiler processes is bounded.
+    build_jobs = max(1, int(settings.DEPLOYMENT_BUILD_JOBS))
     toolchain_install = (
         ""
         if toolchain == "stable"
@@ -192,6 +201,12 @@ USER node
         )
     )
     version_check = ""
+    storage_setup = (
+        "RUN rm -rf /app/.cargo \\\n"
+        "    && mkdir -p /app/data /app/storage \\\n"
+        "    && chown -R app:app /app/data /app/storage \\\n"
+        "    && chown app:app /app\n"
+    )
     if plan.runtime == "laravel-rust":
         # Fail the build (never the host) when the selected toolchain is older
         # than the Laravel Rust minimum, even when the repository relies on
@@ -200,10 +215,30 @@ USER node
             "RUN rustc --version "
             "| grep -Eq 'rustc 1\\.([1-9][0-9]{2}|99)(\\.[0-9]+)?'\n"
         )
+        # The framework has no ``storage:link`` command, so the public
+        # storage directory is linked while the image is built.  The target
+        # is a directory of the storage volume of the release, so the
+        # published files survive a new deployment.
+        storage_link = ""
+        if plan.laravel.storage_link:
+            storage_link = (
+                "    && if [ ! -e /app/public/storage ] && [ ! -L /app/public/storage ]; "
+                "then ln -s /app/storage/app/public /app/public/storage; fi \\\n"
+            )
+        storage_setup = (
+            "RUN rm -rf /app/.cargo \\\n"
+            "    && mkdir -p /app/data /app/public /app/storage/app/public \\\n"
+            "        /app/storage/framework/cache /app/storage/framework/sessions \\\n"
+            "        /app/storage/framework/views \\\n"
+            f"{storage_link}"
+            "    && chown -R app:app /app/data /app/storage \\\n"
+            "    && chown app:app /app\n"
+        )
     return f"""# syntax=docker/dockerfile:1.7
 {frontend_stage}FROM rust:1-bookworm AS builder
 ENV CARGO_HOME=/home/app/.cargo \\
-    CARGO_TARGET_DIR=/build/target
+    CARGO_TARGET_DIR=/build/target \\
+    CARGO_BUILD_JOBS={build_jobs}
 {toolchain_install}{version_check}RUN apt-get update && apt-get install -y --no-install-recommends \\
         build-essential ca-certificates cmake default-libmysqlclient-dev git \\
         libpq-dev libsqlite3-dev libssl-dev pkg-config zlib1g-dev \\
@@ -213,7 +248,8 @@ ENV CARGO_HOME=/home/app/.cargo \\
 WORKDIR /app
 {builder_copy}
 RUN mkdir -p /home/app/.cargo /build/target /app/bin /app/data /app/storage \\
-    && chown -R app:app /home/app/.cargo /build /app/bin /app/data /app/storage
+    && chown -R app:app /home/app/.cargo /build /app/bin /app/data /app/storage \\
+    && chown app:app /app
 USER app
 RUN --mount=type=cache,target=/home/app/.cargo/registry,uid=10001,gid=10001 \\
     --mount=type=cache,target=/home/app/.cargo/git,uid=10001,gid=10001 \\
@@ -232,10 +268,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
 WORKDIR /app
 ENV HOME=/home/app
 COPY --from=builder --chown=app:app /app /app
-RUN rm -rf /app/.cargo \\
-    && mkdir -p /app/data /app/storage \\
-    && chown -R app:app /app/data /app/storage
-USER app
+{storage_setup}USER app
 EXPOSE {plan.container_port}
 CMD ["/app/bin/{plan.binary_name}"]
 """
@@ -255,7 +288,9 @@ ENV NODE_ENV=production \\
     HOME=/tmp \\
     NPM_CONFIG_CACHE=/tmp/.npm
 COPY --chown=node:node . .
-RUN mkdir -p /app/data && chown node:node /app/data
+# The work directory itself belongs to root, so the build user could not
+# create the node_modules directory of the project.
+RUN mkdir -p /app/data && chown node:node /app /app/data
 USER node
 RUN if [ -f package-lock.json ]; then npm ci; \\
     elif [ -f yarn.lock ]; then corepack yarn install --frozen-lockfile; \\
@@ -274,7 +309,9 @@ ENV HOME=/home/app \\
     PYTHONUNBUFFERED=1 \\
     PATH=/home/app/.venv/bin:$PATH
 COPY --chown=app:app . .
-RUN mkdir -p /app/data && chown app:app /app/data
+# The work directory itself belongs to root, so the build user could not
+# write into the project directory.
+RUN mkdir -p /app/data && chown app:app /app /app/data
 USER app
 RUN python -m venv /home/app/.venv && \\
     if [ -f requirements.txt ]; then /home/app/.venv/bin/pip install --no-cache-dir -r requirements.txt; \\
@@ -294,7 +331,9 @@ ENV HOME=/tmp \\
     COMPOSER_HOME=/tmp/composer \\
     COMPOSER_ALLOW_SUPERUSER=0
 COPY --chown=www-data:www-data . .
-RUN mkdir -p /app/data && chown www-data:www-data /app/data
+# The work directory itself belongs to root, so the build user could not
+# create the vendor directory of the project.
+RUN mkdir -p /app/data && chown www-data:www-data /app /app/data
 USER www-data
 RUN if [ -f composer.json ]; then composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader; fi
 {build}EXPOSE {plan.container_port}
@@ -302,7 +341,7 @@ CMD ["php", "-S", "0.0.0.0:{plan.container_port}", "-t", "{document_root}"]
 """
 
 
-def _entrypoint(secret_names: list[str]) -> str:
+def _entrypoint(secret_names: list[str], runtime: str = "") -> str:
     lines = ["#!/bin/sh", "set -eu"]
     for name in secret_names:
         lines.extend(
@@ -311,6 +350,16 @@ def _entrypoint(secret_names: list[str]) -> str:
                 f'  export {name}="$(cat "/run/secrets/{name}")"',
                 "fi",
             ]
+        )
+    if runtime == "laravel-rust":
+        # The storage directory of the release is a volume. Its content comes
+        # from the image of the first deployment, so the writable directories
+        # of the framework are created on every start. A volume that cannot
+        # be written does not stop the application: its log goes to stderr.
+        lines.append(
+            "mkdir -p /app/storage/app/public /app/storage/framework/cache "
+            "/app/storage/framework/sessions /app/storage/framework/views "
+            "2>/dev/null || true"
         )
     lines.append('exec "$@"')
     return "\n".join(lines) + "\n"
@@ -516,7 +565,7 @@ def _validate_compose_policy(document: dict[str, Any]) -> None:
     if app.get("network_mode") == "host":
         raise DeploymentOrchestrationError("The application container may not share the host network namespace")
     extra_hosts = app.get("extra_hosts")
-    if extra_hosts is not None and extra_hosts != ["host.docker.internal:host-gateway"]:
+    if extra_hosts is not None and not _host_mapping_is_managed(extra_hosts):
         raise DeploymentOrchestrationError(
             "The application service may only use the managed host-gateway mapping"
         )
@@ -649,6 +698,68 @@ def _validate_effective_build_context(app: dict[str, Any], release_root: Path) -
         )
 
 
+#: The one host mapping the panel owns.  The managed database and the mail
+#: gateway of the node are reached through the Docker host gateway, so the
+#: mapping is added by the panel and cannot be changed by an operator.
+_MANAGED_HOST_GATEWAY = "host.docker.internal"
+_MANAGED_HOST_GATEWAY_TARGET = "host-gateway"
+
+
+def _host_mapping_is_managed(extra_hosts: object) -> bool:
+    """Is this the managed host-gateway mapping and nothing else?
+
+    Compose rewrites the mapping of the effective model.  Depending on the
+    version of Compose it is written as a map, as a list with a colon or as
+    a list with an equals sign, so every shape of the one managed mapping
+    is accepted and nothing else.
+    """
+    if isinstance(extra_hosts, dict):
+        return extra_hosts == {
+            _MANAGED_HOST_GATEWAY: _MANAGED_HOST_GATEWAY_TARGET
+        }
+    if not isinstance(extra_hosts, list) or len(extra_hosts) != 1:
+        return False
+    entry = extra_hosts[0]
+    if isinstance(entry, str):
+        for separator in (":", "="):
+            host, _, target = entry.partition(separator)
+            if (
+                host.strip() == _MANAGED_HOST_GATEWAY
+                and target.strip() == _MANAGED_HOST_GATEWAY_TARGET
+            ):
+                return True
+        return False
+    if isinstance(entry, dict):
+        return (
+            str(entry.get("host") or "").strip() == _MANAGED_HOST_GATEWAY
+            and str(entry.get("ip") or "").strip() == _MANAGED_HOST_GATEWAY_TARGET
+        )
+    return False
+
+
+def _allowed_volume_sources(document: dict[str, Any]) -> set[str]:
+    """The volume names the effective model may mount.
+
+    Compose reports a named volume in two ways: the logical key of the
+    mount of the service and the resolved name of the volume.  Depending on
+    the version of Compose the mount carries one of them, so both are
+    accepted.  Only the volumes of the panel are allowed in either shape.
+    """
+    allowed: set[str] = set()
+    volumes = document.get("volumes")
+    if not isinstance(volumes, dict):
+        return allowed
+    for key, definition in volumes.items():
+        name = str(key)
+        if isinstance(definition, dict):
+            name = str(definition.get("name") or key)
+        if not name.startswith("np_dep_"):
+            continue
+        allowed.add(name)
+        allowed.add(str(key))
+    return allowed
+
+
 def _validate_effective_compose_policy(
     document: dict[str, Any],
     *,
@@ -707,21 +818,7 @@ def _validate_effective_compose_policy(
 
     extra_hosts = app.get("extra_hosts")
     if extra_hosts is not None:
-        allowed_host_mapping = False
-        if isinstance(extra_hosts, dict):
-            allowed_host_mapping = extra_hosts == {
-                "host.docker.internal": "host-gateway"
-            }
-        elif isinstance(extra_hosts, list):
-            allowed_host_mapping = len(extra_hosts) == 1 and (
-                extra_hosts[0] == "host.docker.internal:host-gateway"
-                or extra_hosts[0]
-                == {
-                    "host": "host.docker.internal",
-                    "ip": "host-gateway",
-                }
-            )
-        if not allowed_host_mapping:
+        if not _host_mapping_is_managed(extra_hosts):
             raise DeploymentOrchestrationError(
                 "The effective Compose service contains an unexpected host mapping"
             )
@@ -769,6 +866,7 @@ def _validate_effective_compose_policy(
             "The effective Compose service must use its named data volume"
         )
     targets: list[str] = []
+    allowed_sources = _allowed_volume_sources(document)
     for mount in mounts:
         if not isinstance(mount, dict):
             raise DeploymentOrchestrationError(
@@ -777,7 +875,9 @@ def _validate_effective_compose_policy(
         mount_type = str(mount.get("type") or "volume")
         source = str(mount.get("source") or "")
         target = str(mount.get("target") or "")
-        if mount_type != "volume" or not source.startswith("np_dep_"):
+        if mount_type != "volume" or not (
+            source.startswith("np_dep_") or source in allowed_sources
+        ):
             raise DeploymentOrchestrationError(
                 "The effective Compose service contains a forbidden host mount"
             )
@@ -985,6 +1085,12 @@ def _laravel_deploy_commands(plan: DeploymentPlan) -> list[str]:
     so the approval covers them.  They run before the operator's own deploy
     commands, because the framework caches have to be built after the
     migrations of the database.
+
+    The Laravel Rust framework compiles its configuration, its routes and
+    its views while it starts, so it has no ``config:cache``,
+    ``route:cache`` or ``view:cache`` command and no ``storage:link``
+    command either.  The release therefore runs the migrations and clears
+    the application cache; the storage link is part of the image.
     """
     if plan.runtime != "laravel-rust":
         return []
@@ -992,13 +1098,27 @@ def _laravel_deploy_commands(plan: DeploymentPlan) -> list[str]:
     commands: list[str] = []
     if plan.laravel.run_migrations and plan.database.enabled:
         commands.append(f"/app/bin/{binary} migrate --force")
-    if plan.laravel.optimize:
-        commands.append(f"/app/bin/{binary} config:cache")
-        commands.append(f"/app/bin/{binary} route:cache")
-        commands.append(f"/app/bin/{binary} view:cache")
-    if plan.laravel.storage_link:
-        commands.append(f"/app/bin/{binary} storage:link")
+    if plan.laravel.optimize and _laravel_cache_can_be_cleared(plan):
+        commands.append(f"/app/bin/{binary} cache:clear")
     return commands
+
+
+def _laravel_cache_can_be_cleared(plan: DeploymentPlan) -> bool:
+    """Whether the cache of the release can be cleared safely.
+
+    The in-process stores are cleared without any further infrastructure.
+    The database store keeps its entries in the ``cache`` table, which only
+    exists after the migrations of the release have run, so the clearing
+    command is skipped when they do not run in the same deployment.  A
+    Redis cache is shared with other applications and is never flushed by
+    a release.
+    """
+    store = plan.laravel.cache_store
+    if store in {"memory", "discard"}:
+        return True
+    if store in {"database", "failover"}:
+        return plan.database.enabled and plan.laravel.run_migrations
+    return False
 
 
 def _compose_document(
@@ -1265,6 +1385,48 @@ async def _upsert_secret(
             )
         )
     await db.flush()
+
+
+async def restore_release_secrets(
+    db: AsyncSession,
+    deployment: Deployment,
+) -> list[str]:
+    """Write the secret files of the active release back to the disk.
+
+    Compose mounts the files of a release into the container, so they have to
+    exist when the container is started again.  The panel removes the
+    plaintext copies after a successful release, therefore the values are
+    read back from the encrypted store of the panel and written again.
+
+    Returns the names of the restored secrets.  A release without secrets
+    returns an empty list.
+    """
+    job_id = deployment.active_job_id
+    if not job_id:
+        return []
+    release_dir = (
+        Path(settings.DEPLOYMENT_WORKSPACE_DIR)
+        / f"deployment-{deployment.id}"
+        / f"release-{job_id}"
+    )
+    compose_file = release_dir / "docker-compose.yml"
+    if not compose_file.is_file():
+        return []
+    try:
+        document = yaml.safe_load(compose_file.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    names = sorted(str(name) for name in (document.get("secrets") or {}).keys())
+    if not names:
+        return []
+    values = await _existing_secrets(db, deployment.id)
+    missing = [name for name in names if name not in values]
+    if missing:
+        raise DeploymentOrchestrationError(
+            "The secrets of the release are not available: " + ", ".join(missing)
+        )
+    _write_secret_files(release_dir, names, values)
+    return names
 
 
 async def _existing_secrets(db: AsyncSession, deployment_id: int) -> dict[str, str]:
@@ -1887,7 +2049,7 @@ async def run_deployment(
         (build_dir / "Dockerfile").write_text(_dockerfile(plan), encoding="utf-8")
         (build_dir / "Dockerfile").chmod(0o644)
         (build_dir / "nexopanel-entrypoint.sh").write_text(
-            _entrypoint(secret_names), encoding="utf-8"
+            _entrypoint(secret_names, plan.runtime), encoding="utf-8"
         )
         (build_dir / "nexopanel-entrypoint.sh").chmod(0o755)
         (build_dir / ".dockerignore").write_text(_dockerignore(), encoding="utf-8")

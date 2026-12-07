@@ -156,8 +156,12 @@ The consequences of the route kind are:
 - A certificate is issued only for a `domain` route on the standard ports, because a certificate belongs to a name that is reachable on the standard HTTP port. A dedicated-port or address-based route receives no certificate, no managed DNS record, and no `Website` row; it is recorded as an `InstalledApp` under its route.
 - The `APP_URL` of the release is the URL of the route.
 
-The route is fixed when the deployment is created: the plan update endpoint
-edits the plan of the release, not the route it is published under.
+The route may be changed after the creation with `PUT /deployments/{id}/route`.
+The endpoint validates the new route with the same rules, releases the route
+the deployment owned (restoring the configuration it found, or removing the
+file it wrote), resets the approval and returns the deployment to the review
+state, because the route is part of the approval envelope. A route that
+cannot receive a certificate switches the TLS options of the plan off.
 
 ## 5. Detection and review plan
 
@@ -249,14 +253,16 @@ A Laravel application carries a `laravel` section in its plan. It is part of the
 | Option | Effect |
 |---|---|
 | `run_migrations` | Runs `/app/bin/<binary> migrate --force` before the release serves traffic. It requires `database.enabled`. |
-| `optimize` | Runs `/app/bin/<binary> config:cache`, `route:cache`, and `view:cache`. |
-| `storage_link` | Runs `/app/bin/<binary> storage:link`. |
+| `optimize` | Runs `/app/bin/<binary> cache:clear`. The Laravel Rust framework compiles its configuration, its routes and its views while it starts, so it has no cache commands. The command is skipped for a Redis cache and for a database cache whose migrations do not run in the same deployment. |
+| `storage_link` | Publishes `/app/public/storage` in the image of the release. The framework has no `storage:link` command, and a container that runs the deploy commands is removed afterwards, so the link is created while the image is built. |
 | `log_level` | The `LOG_LEVEL` of the framework. |
-| `cache_store` | The `CACHE_STORE` of the framework. |
-| `session_driver` | The `SESSION_DRIVER` of the framework. |
-| `queue_connection` | The `QUEUE_CONNECTION` of the framework. |
+| `cache_store` | The `CACHE_STORE` of the framework: `memory`, `database`, `redis`, `discard` or `failover`. |
+| `session_driver` | The `SESSION_DRIVER` of the framework: `file`, `database`, `redis`, `cookie` or `memory`. |
+| `queue_connection` | The `QUEUE_CONNECTION` of the framework: `database`, `redis`, `sqs`, `sync` or `discard`. |
 
-The commands of the framework run before the deploy commands of the operator, because the caches have to be built after the migrations. The options are ignored by the other runtimes.
+The commands of the framework run before the deploy commands of the operator, because the cache is cleared after the migrations. The options are ignored by the other runtimes.
+
+The Laravel Rust framework refuses an unknown driver while it boots, so the plan only accepts the names above. The scanner reads the drivers of the repository's `.env.example` and falls back to the stores that match the release: a release with a database uses the shared stores of that database, a release without one keeps the cache in the process, the session in the cookie and the queue synchronous.
 
 Laravel Rust receives these system-owned variables:
 

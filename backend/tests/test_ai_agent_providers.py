@@ -329,7 +329,7 @@ async def test_create_session_uses_the_provider_of_the_model(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_agent_model_can_be_changed(
-    client: AsyncClient, admin_headers, monkeypatch
+    client: AsyncClient, admin_headers, agent_files, monkeypatch
 ):
     monkeypatch.setattr(
         ai_opencode,
@@ -348,6 +348,10 @@ async def test_the_agent_model_can_be_changed(
     )
     assert resp.status_code == 200
     assert resp.json()["agent_model"] == "openrouter/deepseek/deepseek-chat"
+
+    # The model is written to the configuration of the agent as well.
+    config = json.loads(agent_files["config"].read_text(encoding="utf-8"))
+    assert config["model"] == "openrouter/deepseek/deepseek-chat"
 
     invalid = await client.put(
         "/api/v1/ai/agent", headers=admin_headers, json={"model": "openrouter"}
@@ -495,6 +499,178 @@ async def test_connect_and_disconnect_a_provider(
     assert removals == ["NEXOPANEL_AGENT_PROVIDER_OPENROUTER_API_KEY"]
     config = json.loads(agent_files["config"].read_text(encoding="utf-8"))
     assert "openrouter" not in config["providers"]
+
+
+@pytest.mark.asyncio
+async def test_adding_a_provider_with_an_api_key_connects_it_to_the_agent(
+    client: AsyncClient, admin_headers, agent_files, monkeypatch
+):
+    """A gateway that is added in the Providers tab reaches the agent.
+
+    The operator pastes an API key and expects the coding agent to work
+    like the agent work: the gateway is registered in ``opencode.json`` and
+    its model becomes the model of the agent.
+    """
+    executor = _RecordingExecutor(env_file=agent_files["env"])
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: executor
+    )
+    monkeypatch.setattr("app.api.v1.ai.get_node_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Nvidia",
+            "kind": "openai",
+            "api_key": "nvapi-secret",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "default_model": "qwen/qwen2.5-coder-32b-instruct",
+            "models": ["qwen/qwen2.5-coder-32b-instruct"],
+            "is_default": True,
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["agent"]["agent_provider_id"] == "nvidia"
+    assert body["agent"]["env_name"] == "NEXOPANEL_AGENT_PROVIDER_NVIDIA_API_KEY"
+
+    # The key was handed to the daemon for the agent's environment file.
+    assert executor.writes
+    values, removals = executor.writes[-1]
+    assert values == {"NEXOPANEL_AGENT_PROVIDER_NVIDIA_API_KEY": "nvapi-secret"}
+    assert removals == []
+
+    # The configuration references the variable, never the key.
+    config = json.loads(agent_files["config"].read_text(encoding="utf-8"))
+    entry = config["providers"]["nvidia"]
+    assert entry["settings"]["apiKey"] == (
+        "{env:NEXOPANEL_AGENT_PROVIDER_NVIDIA_API_KEY}"
+    )
+    assert "nvapi-secret" not in json.dumps(config)
+
+    # The agent runs on the model of the gateway now, not on the tiny local
+    # model of the panel host.  The model the operator picked is not offered
+    # by the gateway any more, so the model of the catalogue is used.
+    assert config["model"] == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+    agent = await client.get("/api/v1/ai/agent", headers=admin_headers)
+    assert agent.json()["agent_model"] == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+    references = {item["reference"] for item in agent.json()["available_models"]}
+    assert "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b" in references
+    assert "nexopanel-local/local-model" in references
+
+    # The agent service was restarted so it picks the key up.
+    assert ["/bin/systemctl", "restart", "nexopanel-opencode.service"] in executor.commands
+
+
+@pytest.mark.asyncio
+async def test_the_agent_follows_a_gateway_to_a_model_that_still_works(
+    client: AsyncClient, admin_headers, agent_files, monkeypatch
+):
+    """A model that reached its end of life is replaced by a live one.
+
+    The catalogue of a gateway changes while the panel runs.  The model the
+    agent uses must be one the gateway still answers, otherwise every chat
+    fails with the error of the gateway.
+    """
+    executor = _RecordingExecutor(env_file=agent_files["env"])
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: executor
+    )
+    monkeypatch.setattr("app.api.v1.ai.get_node_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+
+    live_models = [
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+    ]
+
+    class FakeModels:
+        async def list_models(self):
+            return list(live_models)
+
+    def fake_client(provider, api_key):
+        return FakeModels()
+
+    monkeypatch.setattr(
+        "app.services.ai_agent.ProviderClient", fake_client, raising=True
+    )
+
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Nvidia",
+            "kind": "openai",
+            "api_key": "nvapi-secret",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "default_model": "qwen/qwen2.5-coder-32b-instruct",
+            "models": ["qwen/qwen2.5-coder-32b-instruct"],
+            "is_default": True,
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    # The model the operator picked is not offered any more, so the model of
+    # the catalogue that is still live is used.
+    assert body["agent_sync"]["agent_model"] == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+
+    provider = (await client.get("/api/v1/ai/providers", headers=admin_headers)).json()
+    entry = next(item for item in provider if item["id"] == created.json()["id"])
+    assert entry["models"] == live_models
+    assert entry["default_model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+
+@pytest.mark.asyncio
+async def test_a_provider_without_an_api_key_is_not_connected(
+    client: AsyncClient, admin_headers, agent_files, monkeypatch
+):
+    executor = _RecordingExecutor(env_file=agent_files["env"])
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: executor
+    )
+    monkeypatch.setattr("app.api.v1.ai.get_node_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+
+    created = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "No Key",
+            "kind": "openai",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["agent"]["agent_provider_id"] == ""
+    assert not executor.writes
+
+
+@pytest.mark.asyncio
+async def test_a_failed_connection_restores_the_agent_configuration(
+    client: AsyncClient, admin_headers, agent_files, monkeypatch
+):
+    executor = _RecordingExecutor(env_file=agent_files["env"], ok=False)
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: executor
+    )
+    monkeypatch.setattr("app.api.v1.ai.get_node_executor", lambda *args, **kwargs: executor)
+    monkeypatch.setattr(ai_opencode, "agent_available", lambda: True)
+
+    before = agent_files["config"].read_text(encoding="utf-8")
+    resp = await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Broken Gateway",
+            "kind": "openai",
+            "api_key": "secret",
+            "base_url": "https://integrate.api.nvidia.com/v1",
+        },
+    )
+    assert resp.status_code == 422
+    assert agent_files["config"].read_text(encoding="utf-8") == before
 
 
 @pytest.mark.asyncio

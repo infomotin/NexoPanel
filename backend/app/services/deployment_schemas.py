@@ -24,6 +24,15 @@ RUNTIME_VERSIONS = {
     "laravel-rust": re.compile(r"^(?:stable|1\.\d+(?:\.\d+){0,2})$"),
 }
 
+#: The cache stores of the Laravel Rust framework.  The framework has no
+#: ``file`` store; the in-process store of the other Laravel versions is
+#: named ``memory`` here, and ``array`` is not a store of this framework.
+LARAVEL_CACHE_STORES = ("memory", "database", "redis", "discard", "failover")
+#: The session drivers of the Laravel Rust framework.
+LARAVEL_SESSION_DRIVERS = ("file", "database", "redis", "cookie", "memory")
+#: The queue connections of the Laravel Rust framework.
+LARAVEL_QUEUE_CONNECTIONS = ("database", "redis", "sqs", "sync", "discard")
+
 ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 COMMAND_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./ -]+$")
 DOCUMENT_ROOT_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
@@ -99,6 +108,27 @@ def canonical_deployment_secret_names(
     return sorted(names)
 
 
+def _validate_laravel_driver(value: str, allowed: tuple[str, ...], label: str) -> str:
+    """Validate a driver name of the Laravel Rust framework.
+
+    The framework refuses an unknown driver while it boots, so the plan
+    only accepts the names the framework knows.  The error names the valid
+    values so an operator can correct the plan without reading the
+    framework's documentation.
+    """
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64:
+        raise ValueError(f"Invalid Laravel {label} name")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", cleaned):
+        raise ValueError(f"Invalid Laravel {label} name")
+    if cleaned not in allowed:
+        raise ValueError(
+            f"Unsupported Laravel {label} `{cleaned}`; "
+            f"use one of: {', '.join(allowed)}"
+        )
+    return cleaned
+
+
 class DeploymentDatabasePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -151,8 +181,10 @@ class DeploymentLaravelPlan(BaseModel):
     #: Run the database migrations of the framework before the release
     #: serves traffic.
     run_migrations: bool = True
-    #: Build the cached configuration, the cached routes and the cached
-    #: views of the framework.
+    #: Release the application with a fresh cache.  The Laravel Rust
+    #: framework compiles its configuration, its routes and its views while
+    #: it starts, so there is no cache to build; the release clears the
+    #: application cache instead.
     optimize: bool = True
     #: Link the public storage directory of the framework.
     storage_link: bool = True
@@ -161,21 +193,30 @@ class DeploymentLaravelPlan(BaseModel):
         "debug", "info", "notice", "warning", "error", "critical"
     ] = "info"
     #: The cache store of the framework.
-    cache_store: str = "file"
+    cache_store: str = "memory"
     #: The session driver of the framework.
-    session_driver: str = "file"
+    session_driver: str = "cookie"
     #: The queue connection of the framework.
     queue_connection: str = "sync"
 
-    @field_validator("cache_store", "session_driver", "queue_connection")
+    @field_validator("cache_store")
     @classmethod
-    def validate_driver(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or len(cleaned) > 64:
-            raise ValueError("Invalid Laravel driver name")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", cleaned):
-            raise ValueError("Invalid Laravel driver name")
-        return cleaned
+    def validate_cache_store(cls, value: str) -> str:
+        return _validate_laravel_driver(value, LARAVEL_CACHE_STORES, "cache store")
+
+    @field_validator("session_driver")
+    @classmethod
+    def validate_session_driver(cls, value: str) -> str:
+        return _validate_laravel_driver(
+            value, LARAVEL_SESSION_DRIVERS, "session driver"
+        )
+
+    @field_validator("queue_connection")
+    @classmethod
+    def validate_queue_connection(cls, value: str) -> str:
+        return _validate_laravel_driver(
+            value, LARAVEL_QUEUE_CONNECTIONS, "queue connection"
+        )
 
 
 class DeploymentPlan(BaseModel):

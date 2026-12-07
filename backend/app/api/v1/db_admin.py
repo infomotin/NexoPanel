@@ -22,6 +22,7 @@ from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.services.backups import backup_all_databases
 from app.services.databases import (
+    _postgres_client_command,
     drop_database,
     dump_database,
     import_sql as import_sql_stream,
@@ -220,7 +221,11 @@ async def get_engine_status(
         if ver_res.ok and ver_res.stdout.strip() and "[mock" not in ver_res.stdout:
             version = ver_res.stdout.strip().split("-")[0]
     elif engine == "postgresql":
-        ver_res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-t", "-A", "-c", "SHOW server_version;"])
+        ver_res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql", "-U", "postgres", "-t", "-A", "-c", "SHOW server_version;"
+            )
+        )
         if ver_res.ok and ver_res.stdout.strip() and "[mock" not in ver_res.stdout:
             version = ver_res.stdout.strip().split(" ")[0]
 
@@ -305,7 +310,9 @@ async def rotate_database_password(
         res = await executor.run_command(["/usr/bin/mariadb", "-e", sql])
     else:
         sql = _postgres_sql(f"ALTER USER {rec.db_user} WITH PASSWORD '{safe_pw}';")
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-c", sql])
+        res = await executor.run_command(
+            _postgres_client_command("/usr/bin/psql", "-U", "postgres", "-c", sql)
+        )
 
     if not res.ok:
         raise HTTPException(status_code=500, detail=f"Password rotation failed: {res.stderr}")
@@ -427,7 +434,9 @@ async def set_root_password(
         res = await executor.run_command(["/usr/bin/mariadb", "-e", sql])
     else:
         sql = _postgres_sql(f"ALTER USER postgres WITH PASSWORD '{safe_pw}';")
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-c", sql])
+        res = await executor.run_command(
+            _postgres_client_command("/usr/bin/psql", "-U", "postgres", "-c", sql)
+        )
     if not res.ok:
         raise HTTPException(status_code=500, detail=f"Failed to update root password: {res.stderr}")
     await record_audit_event(
@@ -453,7 +462,15 @@ async def sync_databases_from_server(
             discovered = [line.strip() for line in res.stdout.splitlines() if line.strip() and line.strip() not in system_dbs]
     else:
         res = await executor.run_command(
-            ["/usr/bin/psql", "-U", "postgres", "-t", "-A", "-c", "SELECT datname FROM pg_database WHERE datistemplate = false;"]
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-t",
+                "-A",
+                "-c",
+                "SELECT datname FROM pg_database WHERE datistemplate = false;",
+            )
         )
         system_dbs = {"postgres"}
         if res.ok and "[mock" not in res.stdout:
@@ -625,7 +642,21 @@ async def get_database_toolbox(
             "FROM pg_class c LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname;"
         )
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-d", rec.db_name, "-t", "-A", "-F", "\t", "-c", sql])
+        res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-d",
+                rec.db_name,
+                "-t",
+                "-A",
+                "-F",
+                "\t",
+                "-c",
+                sql,
+            )
+        )
         if res.ok and "[mock" not in res.stdout:
             for line in res.stdout.splitlines():
                 parts = line.split("\t")
@@ -672,7 +703,17 @@ async def run_database_tool_action(
             sql = f"ANALYZE TABLE `{rec.db_name}`.`{tbl}`;"
         res = await executor.run_command(["/usr/bin/mariadb", "-e", sql])
     else:
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-d", rec.db_name, "-c", f"VACUUM ANALYZE {tbl};"])
+        res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-d",
+                rec.db_name,
+                "-c",
+                f"VACUUM ANALYZE {tbl};",
+            )
+        )
 
     await record_audit_event(
         db, actor=actor, request=request, permission="databases:write", action=f"db_tool_{body.action}", target_resource=f"{rec.db_name}.{tbl}"
@@ -698,7 +739,20 @@ async def browse_table_rows(
     if rec.engine == "mariadb":
         res = await executor.run_command(["/usr/bin/mariadb", "-B", rec.db_name, "-e", f"SELECT * FROM `{tbl}` LIMIT {limit};"])
     else:
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-d", rec.db_name, "-A", "-F", "\t", "-c", f"SELECT * FROM {tbl} LIMIT {limit};"])
+        res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-d",
+                rec.db_name,
+                "-A",
+                "-F",
+                "\t",
+                "-c",
+                f"SELECT * FROM {tbl} LIMIT {limit};",
+            )
+        )
 
     columns: list[str] = []
     rows: list[list[str]] = []
@@ -730,7 +784,20 @@ async def execute_sql_query(
     if rec.engine == "mariadb":
         res = await executor.run_command(["/usr/bin/mariadb", "-B", rec.db_name, "-e", body.sql])
     else:
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-d", rec.db_name, "-A", "-F", "\t", "-c", body.sql])
+        res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-d",
+                rec.db_name,
+                "-A",
+                "-F",
+                "\t",
+                "-c",
+                body.sql,
+            )
+        )
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
 
     columns: list[str] = []
@@ -832,10 +899,18 @@ async def get_active_queries(
 
     else:
         # PostgreSQL Activity
-        pg_res = await executor.run_command([
-            "/usr/bin/psql", "-U", "postgres", "-A", "-F", "\t", "-c",
-            "SELECT pid, usename, datname, COALESCE(client_addr::text, 'local'), state, COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::int, 0) as duration, query, COALESCE(wait_event, '') FROM pg_stat_activity WHERE state != 'idle' AND pid <> pg_backend_pid();"
-        ])
+        pg_res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-A",
+                "-F",
+                "\t",
+                "-c",
+                "SELECT pid, usename, datname, COALESCE(client_addr::text, 'local'), state, COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::int, 0) as duration, query, COALESCE(wait_event, '') FROM pg_stat_activity WHERE state != 'idle' AND pid <> pg_backend_pid();",
+            )
+        )
         if pg_res.ok and pg_res.stdout.strip():
             lines = [l for l in pg_res.stdout.splitlines() if not (l.startswith("(") and l.endswith(")"))]
             if len(lines) > 1:
@@ -881,7 +956,16 @@ async def kill_active_query(
     if body.engine == "mariadb":
         res = await executor.run_command(["/usr/bin/mariadb", "-B", "-e", f"KILL {body.process_id};"])
     else:
-        res = await executor.run_command(["/usr/bin/psql", "-U", "postgres", "-A", "-c", f"SELECT pg_terminate_backend({body.process_id});"])
+        res = await executor.run_command(
+            _postgres_client_command(
+                "/usr/bin/psql",
+                "-U",
+                "postgres",
+                "-A",
+                "-c",
+                f"SELECT pg_terminate_backend({body.process_id});",
+            )
+        )
 
     if not res.ok:
         raise HTTPException(status_code=500, detail=f"Failed to kill query process: {res.stderr or res.stdout}")

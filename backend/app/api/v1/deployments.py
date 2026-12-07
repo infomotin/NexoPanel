@@ -126,6 +126,24 @@ class DeploymentPlanUpdate(BaseModel):
     expected_plan_hash: str = Field(min_length=64, max_length=64)
 
 
+class DeploymentRouteUpdate(BaseModel):
+    """The new route of a deployment."""
+
+    domain: str
+    binding_type: Literal["domain", "ip_port"]
+    bind_port: int | None = Field(default=None, ge=1, le=65535)
+    expected_plan_hash: str = Field(min_length=64, max_length=64)
+
+    @field_validator("domain")
+    @classmethod
+    def check_domain(cls, value: str) -> str:
+        # The route is validated in full by ``parse_binding``; the field
+        # validator only rejects an empty value.
+        if not (value or "").strip():
+            raise ValueError("A domain name or a server address is required")
+        return value.strip()
+
+
 class DeploymentApproval(BaseModel):
     confirm: bool
     plan_hash: str = Field(min_length=64, max_length=64)
@@ -191,6 +209,8 @@ def _resolve_binding(
 async def _assert_route_is_free(
     db: AsyncSession,
     binding: DeploymentBinding,
+    *,
+    exclude_id: int | None = None,
 ) -> None:
     """Refuse a route that another deployment already owns."""
     existing = (
@@ -201,7 +221,7 @@ async def _assert_route_is_free(
             )
         )
     ).scalars().first()
-    if existing is not None:
+    if existing is not None and existing.id != exclude_id:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -1194,6 +1214,151 @@ async def update_deployment_plan(
         after_state={
             "runtime": deployment.runtime,
             "runtime_version": deployment.runtime_version,
+            "plan_hash": deployment.plan_hash,
+        },
+    )
+    await db.commit()
+    return await _serialize_deployment(db, deployment)
+
+
+async def _release_managed_route(
+    deployment: Deployment,
+    binding: DeploymentBinding,
+) -> None:
+    """Give the route of a deployment back to the host.
+
+    A deployment that took a route over from another site restores the
+    configuration it found; a route that did not exist before is removed.
+    The web server is validated and reloaded afterwards, so the host never
+    keeps a configuration it refuses to load.
+    """
+    provider = NginxProvider(get_distro_driver())
+    executor = get_node_executor(deployment.node_id)
+    enabled = provider.vhost_enabled_path(binding.vhost_key)
+    config = provider.vhost_config_path(binding.vhost_key)
+    original_config = deployment.original_vhost
+    original_enabled = deployment.original_vhost_enabled
+    if not original_config and deployment.previous_vhost:
+        # Deployments that predate the immutable snapshot only have the
+        # route that was captured before their latest release.
+        original_config = deployment.previous_vhost
+        original_enabled = True
+    if original_config:
+        await executor.write_privileged_file(config, original_config, mode=0o644)
+        if original_enabled:
+            await executor.remove_file(enabled)
+            await executor.create_symlink(config, enabled)
+        else:
+            await executor.remove_file(enabled)
+    else:
+        await executor.remove_file(enabled)
+        await executor.remove_file(config)
+    test_result = await executor.run_command(provider.test_config_command())
+    if not test_result.ok:
+        raise RuntimeError(
+            f"Nginx configuration validation failed: {test_result.stderr or test_result.stdout}"
+        )
+    reload_result = await executor.run_command(provider.reload_command())
+    if not reload_result.ok:
+        raise RuntimeError(
+            f"Nginx reload failed: {reload_result.stderr or reload_result.stdout}"
+        )
+
+
+@router.put("/{deployment_id}/route")
+async def update_deployment_route(
+    deployment_id: int,
+    body: DeploymentRouteUpdate,
+    request: Request,
+    actor: User = Depends(require_permission("deployments:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Publish a deployment under another route.
+
+    The route is part of the approval envelope, so a new route returns the
+    deployment to the review state: the operator approves the plan of the
+    new route before the release is published under it.  The route that the
+    deployment owned is released immediately, so the application is no longer
+    reachable under the old address.
+    """
+    deployment = await _get_deployment(db, deployment_id)
+    if deployment.status == "deploying":
+        raise HTTPException(status_code=409, detail="A running deployment cannot be edited")
+    current_hash = await _effective_plan_hash(db, deployment, deployment.plan or {})
+    if body.expected_plan_hash != current_hash:
+        raise HTTPException(status_code=409, detail="The plan changed; reload it before saving")
+    binding = _resolve_binding(body.domain, body.bind_port, body.binding_type)
+    current = binding_of(deployment)
+    if binding.kind == current.kind and binding.route == current.route:
+        return await _serialize_deployment(db, deployment)
+    plan = deployment.plan or {}
+    if plan.get("enable_tls") and not binding.supports_tls:
+        # A certificate is issued for a name that is reachable on the standard
+        # HTTP port.  The new route is published under an address or on a
+        # port of its own, so it cannot receive one and the plan never asks
+        # for it.
+        plan = dict(plan)
+        plan["enable_tls"] = False
+        plan["force_https"] = False
+        plan["create_dns_record"] = False
+        deployment.plan = plan
+    await _assert_route_is_free(db, binding, exclude_id=deployment.id)
+    if deployment.vhost_managed:
+        try:
+            await _release_managed_route(deployment, current)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The previous route could not be released: {exc}",
+            ) from exc
+    deployment.domain = binding.host
+    deployment.binding_type = binding.kind
+    deployment.bind_port = binding.port
+    # The next release captures the route of the new address, so the
+    # bookkeeping of the released route is cleared.
+    deployment.vhost_managed = False
+    deployment.original_vhost = ""
+    deployment.original_vhost_enabled = False
+    deployment.previous_vhost = ""
+    await db.flush()
+    new_hash = await _effective_plan_hash(db, deployment, deployment.plan or {})
+    result = await db.execute(
+        update(Deployment)
+        .where(
+            Deployment.id == deployment.id,
+            Deployment.status != "deploying",
+        )
+        .values(
+            plan_hash=new_hash,
+            status="review",
+            approved_plan=None,
+            approved_plan_hash="",
+            approved_by_id=None,
+            approved_at=None,
+            error=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(result.rowcount or 0) != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="The deployment changed; reload it before saving")
+    await db.refresh(deployment)
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="deployments:write",
+        action="update_deployment_route",
+        target_resource=f"deployment:{deployment.id}",
+        before_state={
+            "domain": current.host,
+            "binding_type": current.kind,
+            "bind_port": current.port,
+        },
+        after_state={
+            "domain": binding.host,
+            "binding_type": binding.kind,
+            "bind_port": binding.port,
             "plan_hash": deployment.plan_hash,
         },
     )

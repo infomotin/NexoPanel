@@ -128,6 +128,7 @@ def build_system_prompt(
     tool_schemas: list[dict[str, Any]],
     chat_type: str = "general",
     compact: bool = False,
+    chatops_enabled: bool = True,
 ) -> str:
     """Build the system prompt for one request.
 
@@ -166,6 +167,18 @@ def build_system_prompt(
                 line += f" Args: {args}"
             rendered.append(line)
         parts.append("# ChatOps tools\n" + "\n".join(rendered))
+    elif not chatops_enabled:
+        # The operator switched the ChatOps tools off.  The base instructions
+        # tell the assistant to gather real facts with them, so the prompt has
+        # to say that they are unavailable - otherwise the model keeps asking
+        # for a tool that is not offered any more.
+        parts.append(
+            "# ChatOps tools\n"
+            "The operator disabled the ChatOps tools for this assistant. You have "
+            "no tool to inspect the host, so answer from the request and the panel "
+            "data you were given, and say plainly that you could not verify the "
+            "live state of the server."
+        )
 
     if matched_skills:
         parts.append(
@@ -557,7 +570,9 @@ async def run_agent_chat(
         result = await ai_opencode.run_agent(
             session_id=agent_session_id,
             title=conversation_title or (user_message.strip().splitlines() or ["New Chat"])[0][:80],
-            message=user_message,
+            message=(
+                f"{ai_opencode.AGENT_REPORT_GUIDANCE}\n\n{user_message.strip()}"
+            ),
             model=model or ai_opencode.configured_model() or "nexopanel-local",
             working_dir=directory,
             agent=agent,
@@ -638,7 +653,11 @@ async def run_chat(
         )
 
     allow_destructive = bool(settings_row.destructive_allowed)
-    schemas = ai_chatops.tool_schemas(allow_destructive)
+    # The "Enable ChatOps tools" switch has to be honoured: with the tools
+    # switched off the assistant gets no tool schema at all and is told that
+    # it cannot inspect the host.
+    chatops_enabled = bool(settings_row.chatops_enabled)
+    schemas = ai_chatops.tool_schemas(allow_destructive) if chatops_enabled else []
 
     is_local = (provider.kind or "").lower() == ai_local.LOCAL_PROVIDER_KIND
     # The local engine runs a small model with a limited context window, so
@@ -656,7 +675,12 @@ async def run_chat(
     ]
 
     system = build_system_prompt(
-        settings_row, matched_skills, schemas, chat_type=chat_type, compact=compact
+        settings_row,
+        matched_skills,
+        schemas,
+        chat_type=chat_type,
+        compact=compact,
+        chatops_enabled=chatops_enabled,
     )
 
     api_key = decrypt_provider_key(provider)

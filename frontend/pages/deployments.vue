@@ -507,6 +507,68 @@
             The runtime was detected automatically. Review every setting before approving the deployment plan.
           </div>
 
+          <section class="rounded-md border border-slate-200 bg-white p-3 space-y-3">
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h3 class="text-xs font-bold text-slate-800">Route</h3>
+                <p class="text-[10px] text-slate-500 mt-0.5">
+                  Where the application is published. A new route returns the deployment to the review state, so the
+                  plan is approved again before the release is published under it.
+                </p>
+              </div>
+              <button
+                v-if="!editingRoute"
+                class="np-btn-secondary"
+                :disabled="!canEditPlan"
+                @click="startRouteEdit"
+              >
+                <Pencil class="w-3.5 h-3.5" />
+                <span>Change route</span>
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+              <Globe class="w-3.5 h-3.5 text-slate-400" />
+              <span class="font-mono text-slate-700">{{ deploymentRoute(reviewDetail) || 'No route' }}</span>
+              <span class="text-slate-400">{{ routeKindLabel(deploymentRouteKind(reviewDetail)) }}</span>
+            </div>
+            <div v-if="editingRoute" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Route type</label>
+                <select v-model="routeForm.route_kind" class="np-input">
+                  <option value="domain">Domain name</option>
+                  <option value="domain_port">Domain name and port</option>
+                  <option value="ip_port">Server address and port</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Domain name or server address</label>
+                <input
+                  v-model.trim="routeForm.domain"
+                  class="np-input font-mono"
+                  :placeholder="routeForm.route_kind === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
+                />
+              </div>
+              <div v-if="routeForm.route_kind !== 'domain'">
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Port</label>
+                <input
+                  v-model.number="routeForm.bind_port"
+                  type="number"
+                  min="1024"
+                  max="65535"
+                  class="np-input font-mono"
+                  placeholder="8080"
+                />
+              </div>
+              <div class="sm:col-span-3 flex items-center justify-end gap-2">
+                <button class="np-btn-secondary" :disabled="savingRoute" @click="editingRoute = false">Cancel</button>
+                <button class="np-btn-primary" :disabled="savingRoute" @click="saveRoute">
+                  <Loader2 v-if="savingRoute" class="w-3.5 h-3.5 animate-spin" />
+                  <span>Save route</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
           <section
             v-if="detectionConfidence !== null || detectionWarnings.length || detectionEvidence.length || detectedFiles.length || detectionAlternatives.length"
             class="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-3"
@@ -713,15 +775,15 @@
               <label class="flex items-start gap-2 rounded border border-slate-200 bg-white p-2.5 cursor-pointer">
                 <input v-model="reviewPlan.laravel.optimize" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" />
                 <span>
-                  <span class="block font-semibold text-slate-700">Build the caches</span>
-                  <span class="block text-[10px] text-slate-500 mt-0.5">Cache the configuration, the routes and the views.</span>
+                  <span class="block font-semibold text-slate-700">Clear the cache</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">Laravel Rust compiles its configuration, routes and views while it starts, so the release clears the application cache instead.</span>
                 </span>
               </label>
               <label class="flex items-start gap-2 rounded border border-slate-200 bg-white p-2.5 cursor-pointer">
                 <input v-model="reviewPlan.laravel.storage_link" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan" />
                 <span>
                   <span class="block font-semibold text-slate-700">Storage link</span>
-                  <span class="block text-[10px] text-slate-500 mt-0.5">Publish the public storage directory.</span>
+                  <span class="block text-[10px] text-slate-500 mt-0.5">Publish the public storage directory of the release.</span>
                 </span>
               </label>
             </div>
@@ -739,15 +801,21 @@
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Cache store</label>
-                <input v-model.trim="reviewPlan.laravel.cache_store" class="np-input font-mono" placeholder="file" :disabled="!canEditPlan" />
+                <select v-model="reviewPlan.laravel.cache_store" class="np-input font-mono" :disabled="!canEditPlan">
+                  <option v-for="store in LARAVEL_CACHE_STORES" :key="store" :value="store">{{ store }}</option>
+                </select>
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Session driver</label>
-                <input v-model.trim="reviewPlan.laravel.session_driver" class="np-input font-mono" placeholder="file" :disabled="!canEditPlan" />
+                <select v-model="reviewPlan.laravel.session_driver" class="np-input font-mono" :disabled="!canEditPlan">
+                  <option v-for="driver in LARAVEL_SESSION_DRIVERS" :key="driver" :value="driver">{{ driver }}</option>
+                </select>
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Queue connection</label>
-                <input v-model.trim="reviewPlan.laravel.queue_connection" class="np-input font-mono" placeholder="sync" :disabled="!canEditPlan" />
+                <select v-model="reviewPlan.laravel.queue_connection" class="np-input font-mono" :disabled="!canEditPlan">
+                  <option v-for="connection in LARAVEL_QUEUE_CONNECTIONS" :key="connection" :value="connection">{{ connection }}</option>
+                </select>
               </div>
             </div>
             <p v-if="!reviewPlan.database.enabled" class="text-[10px] text-amber-700">
@@ -819,12 +887,12 @@
               <h3 class="text-xs font-bold text-slate-800">Network & security</h3>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5" :class="routeSupportsTls ? 'cursor-pointer' : 'opacity-60'">
-                <input v-model="reviewPlan.enable_tls" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || !routeSupportsTls" @change="onTlsChanged" />
+              <label class="flex items-start gap-2 rounded border border-slate-200 p-2.5" :class="routeSupportsTls || reviewPlan.enable_tls ? 'cursor-pointer' : 'opacity-60'">
+                <input v-model="reviewPlan.enable_tls" type="checkbox" class="accent-emerald-600 mt-0.5" :disabled="!canEditPlan || (!routeSupportsTls && !reviewPlan.enable_tls)" @change="onTlsChanged" />
                 <span>
                   <span class="block font-semibold text-slate-700">Enable TLS</span>
                   <span class="block text-[10px] text-slate-500 mt-0.5">
-                    {{ routeSupportsTls ? 'Issue a TLS certificate.' : 'The route of this deployment cannot receive a certificate.' }}
+                    {{ routeSupportsTls ? 'Issue a TLS certificate.' : 'The route of this deployment cannot receive a certificate. Turn it off to publish the release under this route.' }}
                   </span>
                 </span>
               </label>
@@ -1044,9 +1112,11 @@ import {
   Database,
   FileText,
   GitBranch,
+  Globe,
   KeyRound,
   Loader2,
   Mail,
+  Pencil,
   Plus,
   RefreshCw,
   Rocket,
@@ -1081,6 +1151,11 @@ const RUNTIME_VERSION_PATTERNS: Record<Runtime, RegExp> = {
   rust: /^(?:stable|1\.\d+(?:\.\d+){0,2})$/,
   'laravel-rust': /^(?:stable|1\.\d+(?:\.\d+){0,2})$/,
 }
+// The drivers the Laravel Rust framework knows. It refuses an unknown
+// driver while it boots, so the plan only offers these names.
+const LARAVEL_CACHE_STORES = ['memory', 'database', 'redis', 'discard', 'failover']
+const LARAVEL_SESSION_DRIVERS = ['file', 'database', 'redis', 'cookie', 'memory']
+const LARAVEL_QUEUE_CONNECTIONS = ['database', 'redis', 'sqs', 'sync', 'discard']
 
 interface DeploymentPlan {
   runtime: Runtime
@@ -1308,6 +1383,13 @@ const savingPlan = ref(false)
 const approvingPlan = ref(false)
 const approvalConfirmed = ref(false)
 const savedPlanSnapshot = ref('')
+const editingRoute = ref(false)
+const savingRoute = ref(false)
+const routeForm = reactive({
+  route_kind: 'domain' as 'domain' | 'domain_port' | 'ip_port',
+  domain: '',
+  bind_port: 8080,
+})
 let environmentRowId = 0
 
 const reviewPlan = reactive<DeploymentPlan>(defaultPlan())
@@ -1459,8 +1541,8 @@ function defaultPlan(): DeploymentPlan {
       optimize: true,
       storage_link: true,
       log_level: 'info',
-      cache_store: 'file',
-      session_driver: 'file',
+      cache_store: 'memory',
+      session_driver: 'cookie',
       queue_connection: 'sync',
     },
     enable_tls: true,
@@ -1485,6 +1567,11 @@ function normalizeStringList(value: unknown): string[] {
     .filter((item) => item !== null && item !== undefined)
     .map((item) => String(item).trim())
     .filter(Boolean)
+}
+
+function normalizeLaravelDriver(value: unknown, allowed: string[], fallback: string): string {
+  const driver = value == null ? '' : String(value).trim()
+  return allowed.includes(driver) ? driver : fallback
 }
 
 function defaultHealthCheckPath(runtime: Runtime): string {
@@ -1576,15 +1663,21 @@ function normalizePlan(input: unknown): DeploymentPlan {
       log_level: laravel.log_level == null || String(laravel.log_level).trim() === ''
         ? 'info'
         : String(laravel.log_level),
-      cache_store: laravel.cache_store == null || String(laravel.cache_store).trim() === ''
-        ? 'file'
-        : String(laravel.cache_store),
-      session_driver: laravel.session_driver == null || String(laravel.session_driver).trim() === ''
-        ? 'file'
-        : String(laravel.session_driver),
-      queue_connection: laravel.queue_connection == null || String(laravel.queue_connection).trim() === ''
-        ? 'sync'
-        : String(laravel.queue_connection),
+      cache_store: normalizeLaravelDriver(
+        laravel.cache_store,
+        LARAVEL_CACHE_STORES,
+        'memory',
+      ),
+      session_driver: normalizeLaravelDriver(
+        laravel.session_driver,
+        LARAVEL_SESSION_DRIVERS,
+        'cookie',
+      ),
+      queue_connection: normalizeLaravelDriver(
+        laravel.queue_connection,
+        LARAVEL_QUEUE_CONNECTIONS,
+        'sync',
+      ),
     },
     enable_tls: source.enable_tls === undefined ? true : Boolean(source.enable_tls),
     force_https: source.force_https === undefined ? true : Boolean(source.force_https),
@@ -1927,7 +2020,10 @@ function onRuntimeChanged() {
 }
 
 function onTlsChanged() {
-  if (!reviewPlan.enable_tls) reviewPlan.force_https = false
+  if (!reviewPlan.enable_tls) {
+    reviewPlan.force_https = false
+    reviewPlan.create_dns_record = false
+  }
 }
 
 function setCargoFeatures(event: Event) {
@@ -2481,6 +2577,56 @@ function closeReviewModal() {
   if (isDeploying.value) return
   showReviewModal.value = false
   reviewError.value = ''
+}
+
+function routeKindLabel(kind: 'domain' | 'domain_port' | 'ip_port'): string {
+  if (kind === 'ip_port') return 'server address and port'
+  if (kind === 'domain_port') return 'domain name and port'
+  return 'domain name'
+}
+
+function startRouteEdit() {
+  if (!reviewDetail.value) return
+  routeForm.route_kind = deploymentRouteKind(reviewDetail.value)
+  routeForm.domain = String(reviewDetail.value.domain || '')
+  routeForm.bind_port = Number((reviewDetail.value as Record<string, unknown>).bind_port || 8080)
+  editingRoute.value = true
+}
+
+async function saveRoute() {
+  if (!reviewDetail.value || !canWrite.value) return
+  reviewError.value = ''
+  const routeError = routeInputError(routeForm.route_kind, routeForm.domain, routeForm.bind_port)
+  if (routeError) {
+    reviewError.value = routeError
+    return
+  }
+  if (!planHash.value) {
+    reviewError.value = 'Reload the deployment before saving because its plan hash is unavailable.'
+    return
+  }
+  savingRoute.value = true
+  try {
+    const binding = routeBinding(routeForm.route_kind, routeForm.bind_port)
+    const response = await apiFetch(`/deployments/${encodeURIComponent(String(reviewDetail.value.id))}/route`, {
+      method: 'PUT',
+      body: {
+        domain: routeForm.domain.trim(),
+        binding_type: binding.binding_type,
+        ...(binding.bind_port ? { bind_port: binding.bind_port } : {}),
+        expected_plan_hash: planHash.value,
+      } as any,
+    })
+    editingRoute.value = false
+    approvalConfirmed.value = false
+    applyReviewDetail(response)
+    notice.value = 'The route was changed. Approve the plan again to publish the release under it.'
+    await loadDeployments()
+  } catch (error) {
+    reviewError.value = errorText(error)
+  } finally {
+    savingRoute.value = false
+  }
 }
 
 async function savePlan() {

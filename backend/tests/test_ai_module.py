@@ -13,11 +13,116 @@ from app.services import ai_skills
 from app.services.ai_agent import (
     COMPACT_SYSTEM_PROMPT,
     DEFAULT_SYSTEM_PROMPT,
+    ProviderResponse,
     build_system_prompt,
     mask_secret,
     provider_models,
+    run_chat,
 )
 from app.services import ai_agent_providers, ai_local, ai_models, ai_opencode
+
+
+class _RecordingClient:
+    """A provider client that records the tools it was offered."""
+
+    instances: list["_RecordingClient"] = []
+
+    def __init__(self, provider, api_key):  # noqa: ANN001 - the signature is fixed
+        self.tools: list[dict] = []
+        self.systems: list[str] = []
+        _RecordingClient.instances.append(self)
+
+    async def complete(self, *, model, system, messages, tools, temperature):  # noqa: ANN001
+        self.tools = list(tools or [])
+        self.systems.append(system)
+        return ProviderResponse(content="done", model=model)
+
+
+@pytest.mark.asyncio
+async def test_the_chat_offers_no_tool_when_chatops_is_disabled(monkeypatch):
+    """The "Enable ChatOps tools" switch has to remove the tools."""
+    from app.db.models import AIProvider, AISettings
+    from app.services import ai_agent
+
+    _RecordingClient.instances.clear()
+    monkeypatch.setattr(ai_agent, "ProviderClient", _RecordingClient)
+    monkeypatch.setattr(ai_agent, "decrypt_provider_key", lambda provider: "sk-test")
+
+    provider = AIProvider(
+        name="Cloud",
+        kind="openai",
+        base_url="https://api.example.com/v1",
+        api_key_encrypted="encrypted",
+        default_model="model-a",
+    )
+    settings_row = AISettings(
+        id=1,
+        system_prompt="",
+        chatops_enabled=False,
+        destructive_allowed=False,
+        max_iterations=2,
+        temperature=0.2,
+    )
+
+    result = await run_chat(
+        db=None,
+        provider=provider,
+        model="model-a",
+        user_message="How is the server doing?",
+        history=[],
+        settings_row=settings_row,
+        matched_skills=[],
+        chat_type="general",
+    )
+
+    assert result["content"] == "done"
+    client = _RecordingClient.instances[-1]
+    assert client.tools == []
+    assert "disabled the ChatOps tools" in client.systems[-1]
+
+
+@pytest.mark.asyncio
+async def test_the_chat_offers_the_chatops_tools_when_they_are_enabled(monkeypatch):
+    from app.db.models import AIProvider, AISettings
+    from app.services import ai_agent
+
+    _RecordingClient.instances.clear()
+    monkeypatch.setattr(ai_agent, "ProviderClient", _RecordingClient)
+    monkeypatch.setattr(ai_agent, "decrypt_provider_key", lambda provider: "sk-test")
+
+    provider = AIProvider(
+        name="Cloud",
+        kind="openai",
+        base_url="https://api.example.com/v1",
+        api_key_encrypted="encrypted",
+        default_model="model-a",
+    )
+    settings_row = AISettings(
+        id=1,
+        system_prompt="",
+        chatops_enabled=True,
+        destructive_allowed=False,
+        max_iterations=2,
+        temperature=0.2,
+    )
+
+    await run_chat(
+        db=None,
+        provider=provider,
+        model="model-a",
+        user_message="How is the server doing?",
+        history=[],
+        settings_row=settings_row,
+        matched_skills=[],
+        chat_type="general",
+    )
+
+    client = _RecordingClient.instances[-1]
+    names = {tool["name"] for tool in client.tools}
+    assert "server_health_check" in names
+    # The destructive tools stay away while they are not enabled.
+    assert "run_command" not in names
+    assert "service_control" not in names
 
 
 # --------------------------------------------------------------------------
@@ -383,6 +488,32 @@ def test_daemon_allows_controlling_the_local_engine_unit():
     assert _validate_systemctl(["frobnicate", "nexopanel-llm.service"]) is not None
     # Not a valid unit name.
     assert _validate_systemctl(["restart", "nexopanel-llm.service; rm -rf /"]) is not None
+
+
+def test_daemon_allows_reading_the_panel_roots_with_the_inspection_commands():
+    """The inspection commands of the assistant read the panel, nothing else."""
+    from daemon.nexopanel_daemon import _validate_chatops_read
+
+    assert _validate_chatops_read("/usr/bin/ls", ["-la", "/var/www"]) is None
+    assert _validate_chatops_read("/usr/bin/cat", ["/var/www/app/index.php"]) is None
+    assert _validate_chatops_read("/usr/bin/head", ["-n", "5", "/var/log/nginx/access.log"]) is None
+    assert _validate_chatops_read("/usr/bin/grep", ["-rn", "TODO", "/var/lib/nexopanel/deployments"]) is None
+    assert _validate_chatops_read("/usr/bin/find", ["/var/www", "-maxdepth", "2", "-type", "d"]) is None
+    assert _validate_chatops_read("/usr/bin/df", ["-h", "/"]) is None
+    assert _validate_chatops_read("/usr/bin/ps", ["aux"]) is None
+
+    # The secrets of the host stay outside of the roots.
+    assert _validate_chatops_read("/usr/bin/cat", ["/etc/shadow"]) is not None
+    assert _validate_chatops_read("/usr/bin/ls", ["-la", "/etc"]) is not None
+    assert _validate_chatops_read("/usr/bin/grep", ["-rn", "password", "/"]) is not None
+    assert _validate_chatops_read("/usr/bin/cat", ["/"]) is not None
+    # The environment files of an application hold its secrets.
+    assert _validate_chatops_read("/usr/bin/cat", ["/var/www/app/.env"]) is not None
+    # A command may not write, delete or start another program.
+    assert _validate_chatops_read("/usr/bin/find", ["/var/www", "-delete"]) is not None
+    assert _validate_chatops_read("/usr/bin/find", ["/var/www", "-exec", "rm", "{}"]) is not None
+    assert _validate_chatops_read("/usr/bin/tail", ["-f", "/var/log/nginx/access.log"]) is not None
+    assert _validate_chatops_read("/usr/bin/ls", ["--output=/etc/passwd"]) is not None
 
 
 # --------------------------------------------------------------------------
@@ -1238,6 +1369,200 @@ async def test_chatops_tool_cannot_run_a_destructive_action_by_default(
     result = resp.json()["result"]
     assert result["ok"] is False
     assert "disabled" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_a_destructive_chatops_action_runs_when_it_is_enabled(
+    client: AsyncClient, admin_headers, monkeypatch
+):
+    """The service control of the assistant reaches the host."""
+    from app.services.executor import ExecutionResult
+
+    commands: list[list[str]] = []
+
+    class RecordingExecutor:
+        async def run_command(self, argv, timeout=60):
+            commands.append(list(argv))
+            return ExecutionResult(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(
+        "app.api.v1.ai.get_node_executor", lambda *args, **kwargs: RecordingExecutor()
+    )
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: RecordingExecutor()
+    )
+
+    enabled = await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={"destructive_allowed": True},
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["destructive_allowed"] is True
+
+    resp = await client.post(
+        "/api/v1/ai/chatops/service_control/run",
+        headers=admin_headers,
+        json={"service": "nginx", "action": "reload"},
+    )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["ok"] is True
+    assert ["systemctl", "reload", "nginx"] in [
+        command[-3:] for command in commands
+    ] or any("reload" in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_the_shell_command_of_the_assistant_refuses_shell_operators(
+    client: AsyncClient, admin_headers, monkeypatch
+):
+    """A command is a program with arguments, never a shell pipeline."""
+    from app.services.executor import ExecutionResult
+
+    commands: list[list[str]] = []
+
+    class RecordingExecutor:
+        async def run_command(self, argv, timeout=60):
+            commands.append(list(argv))
+            return ExecutionResult(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(
+        "app.api.v1.ai.get_node_executor", lambda *args, **kwargs: RecordingExecutor()
+    )
+    monkeypatch.setattr(
+        "app.services.executor.get_node_executor", lambda *args, **kwargs: RecordingExecutor()
+    )
+
+    await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={"destructive_allowed": True},
+    )
+
+    resp = await client.post(
+        "/api/v1/ai/chatops/run_command/run",
+        headers=admin_headers,
+        json={"command": "ls -la /var/www; rm -rf /"},
+    )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["ok"] is False
+    assert "shell operators" in result["error"]
+    assert commands == []
+
+
+@pytest.mark.asyncio
+async def test_the_container_list_of_the_assistant_uses_the_deployment_engine(
+    client: AsyncClient, admin_headers, monkeypatch
+):
+    """The containers of the deployments live in the rootless engine."""
+    from app.services.deployment_runtime import CommandResult
+
+    calls: list[list[str]] = []
+
+    class RecordingRuntime:
+        async def run(self, args, *, cwd=None, env=None, timeout=300, on_output=None):
+            calls.append(list(args))
+            return CommandResult(
+                returncode=0,
+                stdout='{"ID":"abc123456789","Names":"app-1","Image":"app:1",'
+                '"State":"running","Status":"Up 2 minutes (healthy)","Ports":""}',
+                stderr="",
+            )
+
+    monkeypatch.setattr(
+        "app.services.deployment_runtime.get_deployment_runtime",
+        lambda: RecordingRuntime(),
+    )
+
+    resp = await client.post(
+        "/api/v1/ai/chatops/docker_containers/run",
+        headers=admin_headers,
+        json={},
+    )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["engine"] == "rootless"
+    assert result["total"] == 1
+    assert result["containers"][0]["name"] == "app-1"
+    assert calls and calls[0][:2] == ["ps", "-a"]
+
+
+@pytest.mark.asyncio
+async def test_a_container_of_a_deployment_is_started_with_its_secrets(
+    client: AsyncClient, admin_headers, monkeypatch
+):
+    """The secret files of a release are written back before a start."""
+    from app.services.deployment_runtime import CommandResult
+
+    calls: list[list[str]] = []
+
+    class RecordingRuntime:
+        async def run(self, args, *, cwd=None, env=None, timeout=300, on_output=None):
+            calls.append(list(args))
+            return CommandResult(returncode=0, stdout="app-1", stderr="")
+
+    monkeypatch.setattr(
+        "app.services.deployment_runtime.get_deployment_runtime",
+        lambda: RecordingRuntime(),
+    )
+
+    restored: list[str] = []
+
+    async def fake_restore(db, deployment):
+        restored.append(deployment.name)
+        return ["APP_KEY"]
+
+    monkeypatch.setattr(
+        "app.services.deployment_orchestrator.restore_release_secrets",
+        fake_restore,
+    )
+
+    await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={"destructive_allowed": True},
+    )
+
+    resp = await client.post(
+        "/api/v1/ai/chatops/docker_container_action/run",
+        headers=admin_headers,
+        json={"container_id": "np_dep_1_job_8-app-1", "action": "start"},
+    )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["ok"] is True
+    assert calls and calls[0] == ["start", "np_dep_1_job_8-app-1"]
+    # No deployment with that id exists in the test database, so no secret
+    # file was written.
+    assert restored == []
+
+
+@pytest.mark.asyncio
+async def test_the_two_assistant_modes_exclude_each_other(
+    client: AsyncClient, admin_headers
+):
+    """The coding agent and the local engine answer the same requests."""
+    enabled = await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={"agentic_mode": True, "lightweight_mode": True},
+    )
+    assert enabled.status_code == 200
+    body = enabled.json()
+    assert body["agentic_mode"] is True
+    assert body["lightweight_mode"] is False
+
+    switched = await client.put(
+        "/api/v1/ai/settings",
+        headers=admin_headers,
+        json={"lightweight_mode": True},
+    )
+    assert switched.status_code == 200
+    body = switched.json()
+    assert body["lightweight_mode"] is True
+    assert body["agentic_mode"] is False
 
 
 @pytest.mark.asyncio

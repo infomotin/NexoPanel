@@ -157,6 +157,12 @@ class Settings(BaseSettings):
     DEPLOYMENT_PIDS_LIMIT: int = 256
     DEPLOYMENT_LOG_MAX_BYTES: int = 2 * 1024 * 1024
 
+    # A build of untrusted source runs with a bounded parallelism. Every
+    # compiler process of a large crate needs a lot of memory, so the
+    # unbounded default of Cargo would let a single deployment exhaust the
+    # memory of the node and kill unrelated services.
+    DEPLOYMENT_BUILD_JOBS: int = 2
+
     # Rootless containers reach host-only services through an administrator-
     # managed gateway/forwarder. These defaults deliberately do not fall back
     # to exposing the database or MTA on a public interface.

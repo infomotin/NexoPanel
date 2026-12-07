@@ -80,6 +80,9 @@ class ProviderCreate(BaseModel):
     is_enabled: bool = True
     is_default: bool = False
     note: str = Field(default="", max_length=255)
+    #: The catalogue entry of the gateway. It is used to connect the provider
+    #: to the OpenCode coding agent.
+    preset_id: str = Field(default="", max_length=64)
 
 
 class ProviderUpdate(BaseModel):
@@ -94,6 +97,7 @@ class ProviderUpdate(BaseModel):
     is_enabled: bool | None = None
     is_default: bool | None = None
     note: str | None = Field(default=None, max_length=255)
+    preset_id: str | None = Field(default=None, max_length=64)
 
 
 class ConversationCreate(BaseModel):
@@ -364,6 +368,129 @@ async def _compensate_agent_state(
     return errors
 
 
+async def _default_provider_row(db: AsyncSession) -> AIProvider | None:
+    """The provider the panel uses when the operator did not pick one."""
+    return await ai_agent.get_default_provider(db)
+
+
+async def _preferred_agent_model(
+    db: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    connected_before: int = 0,
+) -> str:
+    """The model the coding agent should use after a gateway was connected.
+
+    The agent follows the gateway when
+
+    * the gateway is the default provider of the panel,
+    * or the agent has no usable model yet, or
+    * it is the first cloud gateway the operator connected.
+
+    An explicit choice of another connected gateway is kept.
+    """
+    reference = ai_agent_providers.agent_model_for(payload)
+    if not reference:
+        return ""
+    provider_id = str(payload.get("agent_provider_id") or "")
+
+    default_provider = await _default_provider_row(db)
+    if default_provider is not None:
+        binding = ai_agent_providers.agent_binding(default_provider)
+        if binding.get("agent_provider_id") == provider_id:
+            return reference
+
+    settings_row = await ai_agent.get_settings_row(db)
+    current = str(settings_row.agent_model or "")
+    if not current or not ai_agent_providers.agent_model_is_available(current):
+        return reference
+    if connected_before <= 0:
+        # The first cloud gateway replaces the tiny local model, otherwise
+        # the coding agent would keep running on the model of the panel
+        # host instead of the one the operator paid for.
+        return reference
+    return current
+
+
+async def _follow_provider_model(db: AsyncSession, provider: AIProvider) -> str:
+    """Move the agent to a model of *provider* when its model is gone.
+
+    The model of the agent is only changed when it belongs to the provider
+    and the gateway no longer offers it.  A model of another provider is
+    never touched.
+    """
+    binding = ai_agent_providers.agent_binding(provider)
+    provider_id = str(binding.get("agent_provider_id") or "")
+    if not provider_id:
+        return ""
+    models = list(provider.models or [])
+    if not models:
+        return ""
+
+    settings_row = await ai_agent.get_settings_row(db)
+    current = str(settings_row.agent_model or "")
+    prefix = f"{provider_id}/"
+    if not current.startswith(prefix):
+        # The agent uses another gateway: its model is never taken away here.
+        return ""
+    if current[len(prefix):] in models:
+        return ""
+
+    reference = ai_agent_providers.agent_model_for(
+        {
+            "agent_provider_id": provider_id,
+            "models": models,
+            "default_model": provider.default_model,
+        }
+    )
+    if not reference:
+        return ""
+    await ai_agent_providers.apply_agent_model(db, reference)
+    return reference
+
+
+async def _connect_provider_with_agent(
+    db: AsyncSession,
+    provider: AIProvider,
+    *,
+    preset_id: str,
+    api_key: str = "",
+    base_url: str = "",
+    models: list[str] | None = None,
+    executor: Any,
+    previous_config: dict[str, Any],
+    previous_env: dict[str, str],
+    connected_before: int = 0,
+) -> dict[str, Any]:
+    """Connect a provider row to the coding agent and select its model.
+
+    The agent files are restored when the connection fails, so a rejected
+    gateway never leaves a half-written configuration behind.
+    """
+    try:
+        payload = await ai_agent_providers.connect_provider_row(
+            provider,
+            preset_id=preset_id,
+            api_key=api_key,
+            base_url=base_url,
+            models=models,
+            executor=executor,
+        )
+        reference = await _preferred_agent_model(
+            db, payload, connected_before=connected_before
+        )
+        if reference:
+            await ai_agent_providers.apply_agent_model(db, reference)
+            payload["agent_model"] = reference
+    except ai_agent_providers.AgentProviderError as exc:
+        errors = await _compensate_agent_state(previous_config, previous_env, executor)
+        detail = str(exc)
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=422, detail=detail) from exc
+    return payload
+
+
 class _LocalProviderProxy:
     """A minimal stand-in for an :class:`AIProvider` row.
 
@@ -454,7 +581,12 @@ async def create_provider(
     actor: User = Depends(require_permission("ai:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Add a provider together with its API key."""
+    """Add a provider together with its API key.
+
+    A provider with an API key is connected to the OpenCode coding agent
+    right away, so the gateway works like the agent work: the coding agent
+    may use it and its model becomes the model of the agent.
+    """
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Provider name must not be empty")
@@ -486,6 +618,29 @@ async def create_provider(
     if body.is_default:
         await _clear_default_flag(db, keep_id=provider.id)
 
+    agent_sync: dict[str, Any] = {}
+    previous_config = ai_opencode.read_agent_config()
+    previous_env = ai_opencode.read_agent_env()
+    if encrypted and body.kind not in {"local", "opencode"} and ai_opencode.agent_available():
+        preset = ai_agent_providers.find_preset_for_provider(provider, body.preset_id)
+        if preset is not None:
+            payload = await _connect_provider_with_agent(
+                db,
+                provider,
+                preset_id=preset.id,
+                api_key=body.api_key.strip(),
+                base_url=body.base_url.strip(),
+                executor=get_node_executor(),
+                previous_config=previous_config,
+                previous_env=previous_env,
+                connected_before=len(ai_opencode.connected_providers()),
+            )
+            agent_sync = {
+                "agent_connected": True,
+                "agent_provider_id": payload.get("agent_provider_id"),
+                "agent_model": payload.get("agent_model", ""),
+            }
+
     await record_audit_event(
         db,
         actor=actor,
@@ -493,11 +648,37 @@ async def create_provider(
         permission="ai:write",
         action="ai.provider.create",
         target_resource=f"ai-provider:{provider.id}",
-        after_state={"name": provider.name, "kind": provider.kind, "has_api_key": bool(encrypted)},
+        after_state={
+            "name": provider.name,
+            "kind": provider.kind,
+            "has_api_key": bool(encrypted),
+            **agent_sync,
+        },
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the agent files are restored
+        await db.rollback()
+        errors = await _compensate_agent_state(
+            previous_config,
+            previous_env,
+            get_node_executor(),
+        )
+        detail = "The provider could not be stored in the panel database."
+        if errors:
+            detail += "; manual reconciliation is required: " + ", ".join(errors)
+        raise HTTPException(status_code=500, detail=detail) from exc
     await db.refresh(provider)
-    return _provider_payload(provider)
+    if agent_sync:
+        # The running agent reads the environment file when it starts, so it
+        # has to be restarted to pick the new key up.
+        restart = await _restart_opencode_agent()
+        agent_sync["agent_restarted"] = bool(restart.get("restarted"))
+        if restart.get("error"):
+            agent_sync["agent_restart_error"] = str(restart.get("error"))
+    result = _provider_payload(provider)
+    result["agent_sync"] = agent_sync
+    return result
 
 
 @router.put("/providers/{provider_id}")
@@ -585,7 +766,13 @@ async def update_provider(
 
     if binding.get("agent_provider_id"):
         try:
-            ai_agent_providers.refresh_connected_provider(provider)
+            await ai_agent_providers.refresh_connected_provider(provider)
+            # The model of the agent may have reached its end of life in the
+            # gateway.  When the agent used a model of this provider that is
+            # gone now, it follows the provider to a model that still works.
+            reference = await _follow_provider_model(db, provider)
+            if reference:
+                agent_sync["agent_model"] = reference
         except ai_agent_providers.AgentProviderError as exc:
             # Keep the agent and the panel on the same provider definition.
             # Check both compensating writes: silently ignoring a failed
@@ -618,11 +805,53 @@ async def update_provider(
                     compensation_errors
                 )
             raise HTTPException(status_code=422, detail=detail) from exc
+    elif provider.kind not in {"local", "opencode"} and ai_opencode.agent_available():
+        # A provider that is not connected to the agent yet becomes connected
+        # as soon as it carries an API key.  This is what the operator expects
+        # when a gateway is added in the Providers tab: the coding agent has
+        # to be able to use it.
+        key = body.api_key.strip() if body.api_key is not None else ""
+        if not key:
+            key = ai_agent.decrypt_provider_key(provider)
+        if key:
+            try:
+                preset = ai_agent_providers.find_preset_for_provider(
+                    provider, body.preset_id or ""
+                )
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if preset is not None:
+                payload = await _connect_provider_with_agent(
+                    db,
+                    provider,
+                    preset_id=preset.id,
+                    api_key=key,
+                    base_url=provider.base_url,
+                    models=list(provider.models or []) or None,
+                    executor=get_node_executor(),
+                    previous_config=previous_config,
+                    previous_env=previous_env,
+                    connected_before=len(ai_opencode.connected_providers()),
+                )
+                agent_sync = {
+                    "agent_connected": True,
+                    "agent_provider_id": payload.get("agent_provider_id"),
+                    "agent_model": payload.get("agent_model", ""),
+                }
 
     if body.api_key is not None and binding.get("env_name"):
         # The running process reads the environment file when it starts. The
         # configuration and the credential are now in sync, so it is safe to
         # ask the service to pick up the new key.
+        restart = await _restart_opencode_agent()
+        agent_sync["agent_restarted"] = restart["restarted"]
+        if restart.get("error"):
+            agent_sync["agent_restart_error"] = restart["error"]
+    elif agent_sync.get("agent_connected") or agent_sync.get("agent_model"):
+        # A newly connected gateway writes its key into the environment file
+        # of the agent, so the service has to be restarted as well.  The same
+        # holds for a model that changed: the running process keeps the old
+        # configuration in memory.
         restart = await _restart_opencode_agent()
         agent_sync["agent_restarted"] = restart["restarted"]
         if restart.get("error"):
@@ -646,7 +875,7 @@ async def update_provider(
     )
     agent_changed = bool(binding.get("agent_provider_id")) or (
         body.api_key is not None and bool(binding.get("env_name"))
-    )
+    ) or bool(agent_sync.get("agent_connected"))
     try:
         await db.commit()
     except Exception as exc:  # noqa: BLE001 - the agent files are restored
@@ -663,7 +892,9 @@ async def update_provider(
             detail += "; manual reconciliation is required: " + ", ".join(errors)
         raise HTTPException(status_code=500, detail=detail) from exc
     await db.refresh(provider)
-    return _provider_payload(provider)
+    result = _provider_payload(provider)
+    result["agent_sync"] = agent_sync
+    return result
 
 
 @router.delete("/providers/{provider_id}")
@@ -1517,6 +1748,7 @@ async def get_agent(
         "agent": settings_row.agent_name or "build",
         "timeout": settings_row.agent_timeout or 900,
         "agent_model": settings_row.agent_model or status.get("agent_model") or "",
+        "available_models": ai_agent_providers.agent_model_choices(),
         "provider": _provider_payload(provider) if provider else None,
     }
 
@@ -1557,6 +1789,13 @@ async def update_agent(
         except ai_agent_providers.AgentProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         settings_row.agent_model = model
+        if model:
+            # The panel and the agent have to use the same model, otherwise the
+            # session the panel opens runs on a different one than the CLI.
+            try:
+                await ai_agent_providers.apply_agent_model(db, model)
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
     if body.agent is not None:
         try:
             settings_row.agent_name = ai_agent_providers.validate_agent_name(body.agent)
@@ -1663,7 +1902,9 @@ async def agent_self_test(
             message=(
                 "Answer with the single word: ready. Do not use any tool."
             ),
-            model=ai_opencode.configured_model() or "nexopanel-local",
+            model=ai_opencode.configured_agent_model()
+            or ai_opencode.configured_model()
+            or "nexopanel-local",
             working_dir=status.get("working_dir") or ai_opencode.DEFAULT_WORKING_DIR,
             agent="build",
             timeout=180,
@@ -2308,6 +2549,13 @@ async def update_ai_settings(
         settings_row.lightweight_mode = body.lightweight_mode
     if body.agentic_mode is not None:
         settings_row.agentic_mode = body.agentic_mode
+    # The two modes answer every request with a different engine, so they
+    # exclude each other.  Keeping both switched on made the panel use the
+    # coding agent while the interface promised the local model.
+    if body.agentic_mode is True:
+        settings_row.lightweight_mode = False
+    elif body.lightweight_mode is True:
+        settings_row.agentic_mode = False
     if body.agent_working_dir is not None:
         directory = body.agent_working_dir.strip()
         if directory:
@@ -2324,11 +2572,17 @@ async def update_ai_settings(
             settings_row.agent_working_dir = str(ai_agent_providers.AGENT_WORKSPACE_DIR)
     if body.agent_model is not None:
         try:
-            settings_row.agent_model = ai_agent_providers.validate_agent_model(
-                body.agent_model
-            )
+            model = ai_agent_providers.validate_agent_model(body.model)
         except ai_agent_providers.AgentProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        settings_row.agent_model = model
+        if model:
+            # The panel and the agent have to use the same model, otherwise the
+            # session the panel opens runs on a different one than the CLI.
+            try:
+                await ai_agent_providers.apply_agent_model(db, model)
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
     if body.agent_name is not None:
         try:
             settings_row.agent_name = ai_agent_providers.validate_agent_name(

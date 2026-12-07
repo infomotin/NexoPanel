@@ -612,6 +612,38 @@ def resolve_preset(preset_id: str) -> ai_providers.ProviderPreset:
     return preset
 
 
+def find_preset_for_provider(
+    provider: AIProvider, preset_id: str = ""
+) -> ai_providers.ProviderPreset | None:
+    """The catalogue entry that belongs to a provider row.
+
+    The preset is looked up by its explicit id first.  A provider that was
+    added without a preset is matched by its endpoint, so a row that points
+    at a known gateway can still be connected to the agent.  The kind is the
+    last resort: it only narrows the search, it never selects an endpoint on
+    its own.
+    """
+    explicit = (preset_id or "").strip()
+    if explicit:
+        preset = ai_providers.find_preset(explicit)
+        if preset is None:
+            raise AgentProviderError(f"Unknown provider preset: {explicit}")
+        return preset
+
+    binding = agent_binding(provider)
+    if binding.get("preset_id"):
+        preset = ai_providers.find_preset(binding["preset_id"])
+        if preset is not None:
+            return preset
+
+    base_url = (provider.base_url or "").strip().rstrip("/")
+    if base_url:
+        for preset in ai_providers.PROVIDER_PRESETS:
+            if preset.base_url.rstrip("/") == base_url:
+                return preset
+    return None
+
+
 def build_agent_entry(
     provider: AIProvider,
     preset: ai_providers.ProviderPreset,
@@ -632,13 +664,33 @@ def build_agent_entry(
         raise AgentProviderError(str(exc)) from exc
 
 
-def refresh_connected_provider(provider: AIProvider) -> bool:
-    """Write the current provider row back to the agent configuration."""
+async def refresh_connected_provider(provider: AIProvider) -> bool:
+    """Write the current provider row back to the agent configuration.
+
+    The catalogue of the gateway is checked first: a model that reached its
+    end of life is dropped, so the agent never keeps a model the gateway
+    refuses.
+    """
     binding = agent_binding(provider)
     provider_id = binding.get("agent_provider_id", "")
     if not provider_id:
         return True
     preset = resolve_preset(binding.get("preset_id", ""))
+
+    key = ""
+    from app.services import ai_agent
+
+    key = ai_agent.decrypt_provider_key(provider)
+    live_models = await live_provider_models(provider, key)
+    if live_models:
+        configured = models_for_provider(provider, preset, None)
+        model_ids = usable_models(configured, live_models, list(preset.models))
+        if model_ids != list(provider.models or []):
+            provider.models = model_ids
+        default_model = str(provider.default_model or "")
+        if default_model not in model_ids:
+            provider.default_model = model_ids[0] if model_ids else ""
+
     entry = build_agent_entry(
         provider,
         preset,
@@ -677,6 +729,49 @@ def models_for_provider(
         return ai_providers.normalise_models(candidates)
     except ai_providers.ProviderPresetError as exc:
         raise AgentProviderError(str(exc)) from exc
+
+
+async def live_provider_models(provider: AIProvider, api_key: str) -> list[str]:
+    """The models a gateway offers right now.
+
+    The catalogue of a gateway changes while the panel runs: a model can
+    reach its end of life and the gateway refuses it with an error.  The
+    live list lets the panel drop a model that is gone instead of handing
+    the agent a model that cannot answer.  A gateway that does not publish
+    its models leaves the configured list untouched.
+    """
+    if not api_key:
+        return []
+    from app.services import ai_agent
+
+    try:
+        client = ai_agent.ProviderClient(provider, api_key)
+        return list(await client.list_models())
+    except Exception:  # noqa: BLE001 - the catalogue is only a refinement
+        return []
+
+
+def usable_models(
+    configured: list[str],
+    live: list[str],
+    catalogue: list[str] | None = None,
+) -> list[str]:
+    """The configured models the gateway still offers.
+
+    The order of the configured list is kept, so the model the operator
+    picked stays the first choice.  A gateway that no longer offers any of
+    them falls back to the models of the catalogue that are still live, and
+    only then to the complete live list.
+    """
+    if not live:
+        return list(configured)
+    available = [model for model in configured if model in live]
+    if available:
+        return available
+    curated = [model for model in (catalogue or []) if model in live]
+    if curated:
+        return curated
+    return list(live)
 
 
 async def _restore_agent_env(
@@ -746,6 +841,14 @@ async def connect_provider(
     if not model_ids:
         raise AgentProviderError("A provider needs at least one model.")
 
+    # A model of the catalogue can reach its end of life while the panel
+    # runs.  The live list of the gateway decides which of the models may
+    # still be used, so the agent never starts with a model the gateway
+    # refuses.
+    live_models = await live_provider_models(provider, key)
+    if live_models:
+        model_ids = usable_models(model_ids, live_models, list(preset.models))
+
     entry = build_agent_entry(
         provider,
         preset,
@@ -800,8 +903,139 @@ async def connect_provider(
     # CLI dropdown can offer a model that the OpenCode configuration does not
     # contain.
     provider.models = model_ids
-    provider.default_model = model_ids[0]
+    # The default model of the provider stays the one the operator picked, as
+    # long as the gateway still offers it.  Otherwise the first model of the
+    # gateway is used.
+    if provider.default_model not in model_ids:
+        provider.default_model = model_ids[0]
     return provider_payload(provider)
+
+
+async def connect_provider_row(
+    provider: AIProvider,
+    *,
+    preset_id: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    models: list[str] | None = None,
+    executor: Any = None,
+) -> dict[str, Any]:
+    """Connect a provider row to the coding agent and pick its model.
+
+    This is the path the Providers tab uses: an operator who pastes an API
+    key expects the provider to work like the agent work - the gateway is
+    registered in ``opencode.json`` and its model becomes the model of the
+    agent, so the coding agent stops running on the tiny local model.
+    """
+    preset = find_preset_for_provider(provider, preset_id)
+    if preset is None:
+        raise AgentProviderError(
+            "The provider does not match a known gateway. Pick a gateway "
+            "preset so the coding agent can use it."
+        )
+    payload = await connect_provider(
+        provider,
+        preset_id=preset.id,
+        api_key=api_key,
+        base_url=base_url,
+        models=models,
+        executor=executor,
+    )
+    return payload
+
+
+def agent_model_for(payload: dict[str, Any]) -> str:
+    """The ``provider/model`` reference the agent should use for a gateway."""
+    provider_id = str(payload.get("agent_provider_id") or "")
+    if not provider_id:
+        return ""
+    models = list(payload.get("models") or [])
+    default_model = str(payload.get("default_model") or "")
+    if default_model and default_model in models:
+        model_id = default_model
+    elif models:
+        model_id = str(models[0])
+    else:
+        return ""
+    try:
+        return ai_providers.agent_model_reference(provider_id, model_id)
+    except ai_providers.ProviderPresetError:
+        return ""
+
+
+def agent_model_is_available(reference: str) -> bool:
+    """Is the ``provider/model`` reference still usable by the agent?"""
+    value = (reference or "").strip()
+    if not value:
+        return False
+    provider_id, _, model_id = value.partition("/")
+    if provider_id == ai_opencode.LOCAL_PROVIDER_ID:
+        return bool(model_id) and model_id == ai_opencode.configured_model()
+    for entry in ai_opencode.connected_providers():
+        if entry.get("provider_id") != provider_id:
+            continue
+        return model_id in (entry.get("models") or [])
+    return False
+
+
+def agent_model_choices() -> list[dict[str, Any]]:
+    """Every model the coding agent can use right now.
+
+    The list is built from the agent configuration, so it is also complete
+    while the agent service is stopped.
+    """
+    choices: list[dict[str, Any]] = []
+    local = ai_opencode.configured_model()
+    if local:
+        choices.append(
+            {
+                "reference": f"{ai_opencode.LOCAL_PROVIDER_ID}/{local}",
+                "provider": ai_opencode.LOCAL_PROVIDER_ID,
+                "provider_name": "NexoPanel Local (llama.cpp)",
+                "model": local,
+                "local": True,
+            }
+        )
+    for entry in ai_opencode.connected_providers():
+        provider_id = str(entry.get("provider_id") or "")
+        provider_name = str(entry.get("name") or provider_id)
+        for model in entry.get("models") or []:
+            choices.append(
+                {
+                    "reference": f"{provider_id}/{model}",
+                    "provider": provider_id,
+                    "provider_name": provider_name,
+                    "model": str(model),
+                    "local": False,
+                }
+            )
+    return choices
+
+
+async def apply_agent_model(db: AsyncSession, reference: str) -> str:
+    """Make *reference* the model of the coding agent.
+
+    The model is stored twice: in ``opencode.json`` (the default of the
+    agent itself) and in the panel settings (the model the panel sends when
+    it opens a session).  Both have to agree, otherwise the panel and the CLI
+    would use different models.
+    """
+    value = (reference or "").strip()
+    if not value:
+        return ""
+    config = ai_opencode.read_agent_config()
+    if str(config.get("model") or "") != value:
+        config["model"] = value
+        if not ai_opencode.write_agent_config(config):
+            raise AgentProviderError(
+                "The model of the OpenCode agent could not be written to its configuration."
+            )
+
+    from app.services import ai_agent
+
+    settings_row = await ai_agent.get_settings_row(db)
+    settings_row.agent_model = value
+    return value
 
 
 async def remove_configured_provider(

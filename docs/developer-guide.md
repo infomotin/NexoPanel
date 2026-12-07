@@ -369,6 +369,12 @@ A certificate belongs to a name that is reachable on the standard HTTP port,
 so an address route and a dedicated port are served over plain HTTP: no
 certificate, no managed DNS record and no row in `Website`.
 
+The route may be changed after the creation with
+`PUT /deployments/{id}/route`. The route is part of the approval envelope, so
+the endpoint releases the route the deployment owned, resets the approval and
+returns the deployment to the review state. A route that cannot receive a
+certificate switches the TLS options of the plan off.
+
 ### The Laravel options
 
 A Laravel application carries a `laravel` section in its plan
@@ -379,17 +385,19 @@ the framework:
 | Option | Effect |
 |---|---|
 | `run_migrations` | `/app/bin/<binary> migrate --force`; requires `database.enabled` |
-| `optimize` | `config:cache`, `route:cache` and `view:cache` |
-| `storage_link` | `storage:link` |
+| `optimize` | `/app/bin/<binary> cache:clear`; skipped for a Redis cache and for a database cache whose migrations do not run |
+| `storage_link` | the link of `/app/public/storage` is part of the image of the release |
 | `log_level` | the `LOG_LEVEL` of the framework |
-| `cache_store` | the `CACHE_STORE` of the framework |
-| `session_driver` | the `SESSION_DRIVER` of the framework |
-| `queue_connection` | the `QUEUE_CONNECTION` of the framework |
+| `cache_store` | the `CACHE_STORE` of the framework: `memory`, `database`, `redis`, `discard` or `failover` |
+| `session_driver` | the `SESSION_DRIVER` of the framework: `file`, `database`, `redis`, `cookie` or `memory` |
+| `queue_connection` | the `QUEUE_CONNECTION` of the framework: `database`, `redis`, `sqs`, `sync` or `discard` |
 
 The commands of the framework run **before** the deploy commands of the
-operator, because the caches have to be built after the migrations. The
-scanner sets the neutral defaults for the plans of the other runtimes, so
-the section is always present and always valid.
+operator, because the cache is cleared after the migrations. The scanner sets
+the neutral defaults for the plans of the other runtimes, so the section is
+always present and always valid. For a Laravel Rust source the scanner reads
+the drivers of the repository's `.env.example` and falls back to the stores
+that match the release.
 
 The details are in
 [`automated-deployment-architecture.md`](./automated-deployment-architecture.md).
@@ -405,6 +413,11 @@ cd backend && ../venv/bin/pytest -q -p no:cacheprovider
 `backend/tests/conftest.py` isolates every test: an in-memory SQLite
 database, a mocked daemon executor and the environment variables of the
 testing mode. The suite never touches the host.
+
+The configuration of the OpenCode agent is part of that isolation: the
+session fixture points `ai_opencode.AGENT_CONFIG_FILE` and
+`ai_opencode.AGENT_ENV_FILE` at a throwaway directory, so a test can never
+replace the model of the running agent with a model of the test.
 
 | File | Covers |
 |---|---|

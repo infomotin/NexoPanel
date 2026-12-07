@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import functools
 import grp
 import ipaddress
 import json
@@ -84,6 +85,46 @@ ALLOWED_BINARIES: set[str] = {
     "/usr/bin/sync",
     "/bin/journalctl",
     "/usr/bin/journalctl",
+    # The read-only inspection commands of the ChatOps assistant.  They are
+    # restricted to the roots of the panel by their argument schema.
+    "/bin/ls",
+    "/usr/bin/ls",
+    "/bin/cat",
+    "/usr/bin/cat",
+    "/bin/head",
+    "/usr/bin/head",
+    "/bin/tail",
+    "/usr/bin/tail",
+    "/bin/grep",
+    "/usr/bin/grep",
+    "/bin/ps",
+    "/usr/bin/ps",
+    "/bin/df",
+    "/usr/bin/df",
+    "/bin/du",
+    "/usr/bin/du",
+    "/bin/free",
+    "/usr/bin/free",
+    "/bin/uptime",
+    "/usr/bin/uptime",
+    "/bin/stat",
+    "/usr/bin/stat",
+    "/bin/wc",
+    "/usr/bin/wc",
+    "/bin/diff",
+    "/usr/bin/diff",
+    "/bin/id",
+    "/usr/bin/id",
+    "/bin/whoami",
+    "/usr/bin/whoami",
+    "/bin/uname",
+    "/usr/bin/uname",
+    "/bin/hostname",
+    "/usr/bin/hostname",
+    "/bin/date",
+    "/usr/bin/date",
+    "/bin/find",
+    "/usr/bin/find",
     # Rust toolchain (system-wide rustup installation under /usr/local).
     "/usr/local/bin/cargo",
     "/usr/bin/cargo",
@@ -273,6 +314,233 @@ ALLOWED_LOG_PREFIXES: tuple[str, ...] = (
     "/var/log/mail/",
     "/var/log/fail2ban/",
 )
+
+# The read-only inspection commands of the ChatOps assistant.  They are used
+# to look at the state of the host and at the source of the hosted
+# applications.  The commands may not write anything, may not start another
+# program and may only read inside the roots below - the secrets of the host
+# (``/etc/shadow``, ``/etc/nexopanel``, the private keys of the SSH daemon)
+# stay outside of them.
+CHATOPS_READ_PREFIXES: tuple[str, ...] = (
+    "/var/www/",
+    "/srv/apps/",
+    "/run/apps/",
+    "/var/lib/nexopanel/deployments/",
+    "/var/lib/nexopanel/workspace/",
+    "/opt/nexopanel/",
+    "/var/log/",
+    "/etc/nginx/sites-available/",
+    "/etc/nginx/sites-enabled/",
+    "/etc/systemd/system/",
+    "/etc/letsencrypt/",
+)
+
+# The inspection commands and the flags of each of them that take a value.
+CHATOPS_READ_BINARIES: dict[str, frozenset[str]] = {
+    "/bin/ls": frozenset(),
+    "/usr/bin/ls": frozenset(),
+    "/bin/cat": frozenset(),
+    "/usr/bin/cat": frozenset(),
+    "/bin/head": frozenset({"-n", "--lines"}),
+    "/usr/bin/head": frozenset({"-n", "--lines"}),
+    "/bin/tail": frozenset({"-n", "--lines"}),
+    "/usr/bin/tail": frozenset({"-n", "--lines"}),
+    "/bin/grep": frozenset(
+        {
+            "-A",
+            "-B",
+            "-C",
+            "-e",
+            "-m",
+            "--after-context",
+            "--before-context",
+            "--context",
+            "--exclude",
+            "--include",
+            "--max-count",
+            "--regexp",
+        }
+    ),
+    "/usr/bin/grep": frozenset(
+        {
+            "-A",
+            "-B",
+            "-C",
+            "-e",
+            "-m",
+            "--after-context",
+            "--before-context",
+            "--context",
+            "--exclude",
+            "--include",
+            "--max-count",
+            "--regexp",
+        }
+    ),
+    "/bin/ps": frozenset({"-o", "-p", "-u", "--pid", "--sort", "--user"}),
+    "/usr/bin/ps": frozenset({"-o", "-p", "-u", "--pid", "--sort", "--user"}),
+    "/bin/df": frozenset(),
+    "/usr/bin/df": frozenset(),
+    "/bin/du": frozenset({"-d", "--max-depth"}),
+    "/usr/bin/du": frozenset({"-d", "--max-depth"}),
+    "/bin/free": frozenset(),
+    "/usr/bin/free": frozenset(),
+    "/bin/uptime": frozenset(),
+    "/usr/bin/uptime": frozenset(),
+    "/bin/stat": frozenset({"-c", "-f", "--format"}),
+    "/usr/bin/stat": frozenset({"-c", "-f", "--format"}),
+    "/bin/wc": frozenset(),
+    "/usr/bin/wc": frozenset(),
+    "/bin/diff": frozenset(),
+    "/usr/bin/diff": frozenset(),
+    "/bin/id": frozenset(),
+    "/usr/bin/id": frozenset(),
+    "/bin/whoami": frozenset(),
+    "/usr/bin/whoami": frozenset(),
+    "/bin/uname": frozenset(),
+    "/usr/bin/uname": frozenset(),
+    "/bin/hostname": frozenset(),
+    "/usr/bin/hostname": frozenset(),
+    "/bin/date": frozenset(),
+    "/usr/bin/date": frozenset(),
+    "/bin/find": frozenset(
+        {
+            "-iname",
+            "-maxdepth",
+            "-mindepth",
+            "-name",
+            "-newer",
+            "-path",
+            "-printf",
+            "-size",
+            "-type",
+        }
+    ),
+    "/usr/bin/find": frozenset(
+        {
+            "-iname",
+            "-maxdepth",
+            "-mindepth",
+            "-name",
+            "-newer",
+            "-path",
+            "-printf",
+            "-size",
+            "-type",
+        }
+    ),
+}
+
+# The flags of the inspection commands that only change the output.
+CHATOPS_READ_FLAGS: frozenset[str] = frozenset(
+    {
+        "-a",
+        "-A",
+        "-b",
+        "-c",
+        "-C",
+        "-d",
+        "-h",
+        "-H",
+        "-i",
+        "-I",
+        "-l",
+        "-L",
+        "-n",
+        "-N",
+        "-p",
+        "-P",
+        "-q",
+        "-r",
+        "-R",
+        "-s",
+        "-S",
+        "-t",
+        "-u",
+        "-U",
+        "-w",
+        "-x",
+        "--all",
+        "--color=never",
+        "--dereference",
+        "--directory",
+        "--file",
+        "--human-readable",
+        "--inode",
+        "--long",
+        "--null",
+        "--reverse",
+        "--summarize",
+        "--time",
+        "--type",
+    }
+)
+
+# The flags of the inspection commands that would change the host or run
+# another program.
+CHATOPS_READ_FORBIDDEN_FLAGS: frozenset[str] = frozenset(
+    {
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-f",
+        "--follow",
+        "--to",
+        "--output",
+    }
+)
+
+# The value of a flag of an inspection command is never a path.
+CHATOPS_READ_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:+*?@,%=-]{1,128}$")
+
+# How the positional arguments of an inspection command are read:
+#   "all"       - every argument names a file or a directory,
+#   "none"      - the command takes no file at all,
+#   "first"     - only the first argument names a file (the pattern of a
+#                 search follows it),
+#   "after"     - the first argument is a pattern, the others name files.
+CHATOPS_READ_POSITIONALS: dict[str, str] = {
+    "/bin/ls": "all",
+    "/usr/bin/ls": "all",
+    "/bin/cat": "all",
+    "/usr/bin/cat": "all",
+    "/bin/head": "all",
+    "/usr/bin/head": "all",
+    "/bin/tail": "all",
+    "/usr/bin/tail": "all",
+    "/bin/grep": "after",
+    "/usr/bin/grep": "after",
+    "/bin/ps": "none",
+    "/usr/bin/ps": "none",
+    "/bin/df": "all",
+    "/usr/bin/df": "all",
+    "/bin/du": "all",
+    "/usr/bin/du": "all",
+    "/bin/free": "none",
+    "/usr/bin/free": "none",
+    "/bin/uptime": "none",
+    "/usr/bin/uptime": "none",
+    "/bin/stat": "all",
+    "/usr/bin/stat": "all",
+    "/bin/wc": "all",
+    "/usr/bin/wc": "all",
+    "/bin/diff": "all",
+    "/usr/bin/diff": "all",
+    "/bin/id": "none",
+    "/usr/bin/id": "none",
+    "/bin/whoami": "none",
+    "/usr/bin/whoami": "none",
+    "/bin/uname": "none",
+    "/usr/bin/uname": "none",
+    "/bin/hostname": "none",
+    "/usr/bin/hostname": "none",
+    "/bin/date": "none",
+    "/usr/bin/date": "none",
+    "/bin/find": "first",
+    "/usr/bin/find": "first",
+}
 
 # Scheduled task scripts. The unprivileged worker writes the task scripts
 # here; the daemon is the only component that may execute them, because only
@@ -1094,6 +1362,156 @@ def _validate_ss(args: list[str]) -> str | None:
     return None
 
 
+# The commands that may name the root directory of the host.  They report
+# the names, the sizes or the metadata of the files - never their content.
+CHATOPS_READ_ROOT_BINARIES: frozenset[str] = frozenset(
+    {
+        "/bin/ls",
+        "/usr/bin/ls",
+        "/bin/df",
+        "/usr/bin/df",
+        "/bin/du",
+        "/usr/bin/du",
+        "/bin/find",
+        "/usr/bin/find",
+        "/bin/stat",
+        "/usr/bin/stat",
+        "/bin/wc",
+        "/usr/bin/wc",
+    }
+)
+
+
+# The selectors of the process list.  They name a set of processes, not a
+# file.
+CHATOPS_READ_SELECTORS: frozenset[str] = frozenset(
+    {
+        "a",
+        "ax",
+        "aux",
+        "auxww",
+        "e",
+        "ef",
+        "f",
+        "u",
+    }
+)
+
+
+def _chatops_read_path_allowed(binary: str, path_str: str) -> bool:
+    """May a read-only inspection command read this path?"""
+    candidate = path_str.strip()
+    if not candidate:
+        return False
+    if candidate == "/":
+        # Only the commands that report names and sizes may look at the root
+        # of the host; a command that reads the content of a file may not.
+        return binary in CHATOPS_READ_ROOT_BINARIES
+    try:
+        resolved = Path(os.path.realpath(candidate))
+    except OSError:
+        return False
+    for prefix in CHATOPS_READ_PREFIXES:
+        root = Path(os.path.realpath(prefix.rstrip("/")))
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _chatops_read_secret(path_str: str) -> bool:
+    """Is this path a file that holds a secret?
+
+    The coding agent may not read the environment files and the credential
+    files of an application, so the inspection commands of the assistant may
+    not read them either.
+    """
+    try:
+        name = Path(os.path.realpath(path_str)).name
+    except OSError:
+        return False
+    if name in AGENT_SOURCE_SECRET_FILES:
+        return True
+    if any(name.endswith(suffix) for suffix in AGENT_SOURCE_SECRET_SUFFIXES):
+        return True
+    return any(name.startswith(prefix) for prefix in AGENT_SOURCE_SECRET_PREFIXES)
+
+
+def _validate_chatops_read(binary: str, args: list[str]) -> str | None:
+    """Validate a read-only inspection command of the ChatOps assistant.
+
+    The command may only read inside the roots of the panel.  A flag that
+    would write a file, start another program or follow a file forever is
+    refused, so the assistant cannot turn the tool into a general root shell.
+    """
+    value_flags = CHATOPS_READ_BINARIES.get(binary, frozenset())
+    positionals = CHATOPS_READ_POSITIONALS.get(binary, "none")
+    expect_value = False
+    positional_index = 0
+    for arg in args:
+        if expect_value:
+            expect_value = False
+            if not CHATOPS_READ_VALUE_RE.match(arg):
+                return f"Unsupported value for the inspection command: {arg}"
+            continue
+        if arg in CHATOPS_READ_FORBIDDEN_FLAGS:
+            return f"Unsupported argument for the inspection command: {arg}"
+        if arg.startswith("-") and arg != "-":
+            name, separator, attached = arg.partition("=")
+            if name in CHATOPS_READ_FORBIDDEN_FLAGS:
+                return f"Unsupported argument for the inspection command: {name}"
+            if name in value_flags:
+                if separator:
+                    if not CHATOPS_READ_VALUE_RE.match(attached):
+                        return f"Unsupported value for the inspection command: {attached}"
+                else:
+                    expect_value = True
+                continue
+            if name in CHATOPS_READ_FLAGS:
+                continue
+            if arg.startswith("--"):
+                return f"Unsupported flag for the inspection command: {name}"
+            # Short flags may be combined (``-la``).  The last one of a group
+            # may carry its value (``-n100``).
+            group = arg[1:]
+            for index, letter in enumerate(group):
+                flag = f"-{letter}"
+                if flag in CHATOPS_READ_FORBIDDEN_FLAGS:
+                    return f"Unsupported argument for the inspection command: {flag}"
+                if flag in value_flags:
+                    value = group[index + 1 :]
+                    if value:
+                        if not CHATOPS_READ_VALUE_RE.match(value):
+                            return f"Unsupported value for the inspection command: {value}"
+                    else:
+                        expect_value = True
+                    break
+                if flag not in CHATOPS_READ_FLAGS:
+                    return f"Unsupported flag for the inspection command: {flag}"
+            continue
+
+        # A positional argument: it names a file, or it is the pattern of a
+        # search - never both.
+        if positionals == "none":
+            if arg in CHATOPS_READ_SELECTORS:
+                continue
+            return f"Unexpected argument for the inspection command: {arg}"
+        if positionals == "first" and positional_index > 0:
+            return f"Unexpected argument for the inspection command: {arg}"
+        if positionals == "after" and positional_index == 0:
+            # The pattern of a search is not a path, but it may not be used
+            # to read a file either.
+            if not CHATOPS_READ_VALUE_RE.match(arg):
+                return f"Unsupported pattern for the inspection command: {arg}"
+            positional_index += 1
+            continue
+        if not _chatops_read_path_allowed(binary, arg):
+            return f"Path not permitted for the inspection command: {arg}"
+        if _chatops_read_secret(arg):
+            return f"Secret files are not readable by the inspection command: {arg}"
+        positional_index += 1
+    return None
+
+
 def _validate_cp(args: list[str]) -> str | None:
     """cp is only used to migrate FTP home directories inside panel-owned roots."""
     paths: list[str] = []
@@ -1271,7 +1689,18 @@ PRIVILEGE_DROP_TARGETS = {
     "/usr/bin/git",
     "/usr/bin/npm",
     "/usr/local/bin/npm",
+    # The local PostgreSQL server authenticates its superuser over the Unix
+    # socket with peer authentication, so the client has to carry the account
+    # of the server.  The client is therefore wrapped in setpriv as well.
+    "/usr/bin/psql",
+    "/usr/bin/pg_dump",
 }
+
+# The operating-system account of the PostgreSQL clients.  Peer authentication
+# only succeeds for the account of the server, so the wrapper may not drop to
+# any other one.
+POSTGRES_CLIENT_ACCOUNT = "postgres"
+POSTGRES_CLIENT_TARGETS = {"/usr/bin/psql", "/usr/bin/pg_dump"}
 
 # npm subcommands the build pipeline is allowed to run. `npm exec` is
 # deliberately absent: it downloads and executes an arbitrary package.
@@ -1504,6 +1933,11 @@ def _validate_setpriv(args: list[str]) -> str | None:
     target = target_args[0]
     if target not in PRIVILEGE_DROP_TARGETS:
         return f"setpriv may not wrap {target}"
+    if target in POSTGRES_CLIENT_TARGETS:
+        # Peer authentication only succeeds for the account of the server, so
+        # the wrapper may not drop to any other one.
+        if uid != POSTGRES_CLIENT_ACCOUNT or group != POSTGRES_CLIENT_ACCOUNT:
+            return f"setpriv may not wrap {target} as another account"
     # A wrapped binary gets the stricter schema: it runs with the site's own
     # account, but it must still not be usable as a generic command runner.
     validator = STRICT_PRIVILEGE_DROP_VALIDATORS.get(target) or _EXEC_VALIDATORS.get(target)
@@ -1606,6 +2040,14 @@ _EXEC_VALIDATORS = {
 }
 _EXEC_VALIDATORS.update(
     {f"/usr/sbin/php-fpm{version}": _validate_php_fpm for version in PHP_FPM_VERSIONS}
+)
+# The inspection commands of the ChatOps assistant need to know which command
+# they validate, because the flags that take a value differ per command.
+_EXEC_VALIDATORS.update(
+    {
+        binary: functools.partial(_validate_chatops_read, binary)
+        for binary in CHATOPS_READ_BINARIES
+    }
 )
 
 # Binaries that are wrapped in `setpriv` get a stricter argument schema than
@@ -2887,6 +3329,82 @@ def _grant_agent_source_access(path_str: str) -> dict[str, Any]:
     }
 
 
+async def _ensure_rootless_docker() -> dict[str, Any]:
+    """Start the rootless Docker engine of the panel account.
+
+    The engine of the panel is a user service.  A deployment needs it, so
+    the daemon starts the service in the session of the panel account and
+    waits until its socket answers.  Only the start of that one service is
+    permitted; the daemon never runs an arbitrary command of the account.
+    """
+    account = "nexopanel"
+    try:
+        entry = pwd.getpwnam(account)
+    except KeyError:
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": f"The panel account {account} does not exist",
+        }
+    runtime_dir = f"/run/user/{entry.pw_uid}"
+    environment = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": entry.pw_dir or "/tmp",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "XDG_RUNTIME_DIR": runtime_dir,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
+    }
+    command = [
+        "/usr/bin/runuser",
+        "-u",
+        account,
+        "--",
+        "/usr/bin/systemctl",
+        "--user",
+        "start",
+        "docker.service",
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=environment,
+            user=entry.pw_uid,
+            group=entry.pw_gid,
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        return {
+            "returncode": 127,
+            "stdout": "",
+            "stderr": f"The rootless engine could not be started: {exc}",
+        }
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=120)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {
+            "returncode": 124,
+            "stdout": "",
+            "stderr": "The rootless engine did not start in time",
+        }
+    stdout = out_b.decode("utf-8", errors="replace").strip()
+    stderr = err_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        return {
+            "returncode": proc.returncode or 1,
+            "stdout": stdout,
+            "stderr": stderr or "The rootless engine could not be started",
+        }
+    return {
+        "returncode": 0,
+        "stdout": stdout or "started",
+        "stderr": stderr,
+    }
+
+
 async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
     op = payload.get("op")
 
@@ -3159,6 +3677,12 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         if not path:
             return {"returncode": 126, "stdout": "", "stderr": "Application source path is required"}
         return _grant_agent_source_access(path)
+
+    if op == "ensure_rootless_docker":
+        # The deployments of the panel run on the rootless engine of the
+        # panel account. The engine is a user service, so the daemon starts
+        # it in the session of that account and waits for its socket.
+        return await _ensure_rootless_docker()
 
     if op == "write_agent_env":
         # Update the environment file of the OpenCode agent. The API key of a

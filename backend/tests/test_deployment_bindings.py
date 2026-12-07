@@ -252,12 +252,30 @@ def test_the_laravel_options_build_the_commands_of_the_framework():
 
     commands = _laravel_deploy_commands(plan)
 
+    # The Laravel Rust framework compiles its configuration, its routes and
+    # its views while it starts, so it has no cache commands and no
+    # storage:link command. A shared Redis cache is never flushed by a
+    # release.
     assert commands == [
         "/app/bin/application migrate --force",
-        "/app/bin/application config:cache",
-        "/app/bin/application route:cache",
-        "/app/bin/application view:cache",
-        "/app/bin/application storage:link",
+    ]
+
+
+def test_the_laravel_options_clear_the_cache_of_the_release():
+    plan = _laravel_plan(
+        laravel={
+            "run_migrations": True,
+            "optimize": True,
+            "storage_link": True,
+            "cache_store": "database",
+            "session_driver": "database",
+            "queue_connection": "database",
+        }
+    )
+
+    assert _laravel_deploy_commands(plan) == [
+        "/app/bin/application migrate --force",
+        "/app/bin/application cache:clear",
     ]
 
 
@@ -276,15 +294,24 @@ def test_the_laravel_options_may_switch_the_commands_off():
 def test_the_migrations_only_run_when_the_release_has_a_database():
     plan = _laravel_plan(
         database={"enabled": False, "engine": "mariadb"},
-        laravel={"run_migrations": True},
+        laravel={"run_migrations": True, "optimize": True, "cache_store": "memory"},
     )
 
     assert _laravel_deploy_commands(plan) == [
-        "/app/bin/application config:cache",
-        "/app/bin/application route:cache",
-        "/app/bin/application view:cache",
-        "/app/bin/application storage:link",
+        "/app/bin/application cache:clear",
     ]
+
+
+def test_the_database_cache_is_only_cleared_when_the_migrations_run():
+    plan = _laravel_plan(
+        laravel={
+            "run_migrations": False,
+            "optimize": True,
+            "cache_store": "database",
+        }
+    )
+
+    assert _laravel_deploy_commands(plan) == []
 
 
 def test_the_laravel_options_are_ignored_by_the_other_runtimes():
@@ -303,6 +330,40 @@ def test_the_laravel_options_are_ignored_by_the_other_runtimes():
 def test_an_invalid_laravel_driver_is_refused():
     with pytest.raises(ValueError):
         _laravel_plan(laravel={"cache_store": "file; rm -rf /"})
+
+
+def test_a_cache_store_the_framework_does_not_know_is_refused():
+    # The Laravel Rust framework has no `file` store and no `array` store;
+    # it refuses an unknown store while the application boots.
+    with pytest.raises(ValueError, match="cache store"):
+        _laravel_plan(laravel={"cache_store": "file"})
+
+    with pytest.raises(ValueError, match="cache store"):
+        _laravel_plan(laravel={"cache_store": "array"})
+
+
+def test_an_unknown_session_driver_is_refused():
+    with pytest.raises(ValueError, match="session driver"):
+        _laravel_plan(laravel={"session_driver": "array"})
+
+
+def test_an_unknown_queue_connection_is_refused():
+    with pytest.raises(ValueError, match="queue connection"):
+        _laravel_plan(laravel={"queue_connection": "beanstalkd"})
+
+
+def test_the_drivers_of_the_framework_are_accepted():
+    plan = _laravel_plan(
+        laravel={
+            "cache_store": "failover",
+            "session_driver": "memory",
+            "queue_connection": "discard",
+        }
+    )
+
+    assert plan.laravel.cache_store == "failover"
+    assert plan.laravel.session_driver == "memory"
+    assert plan.laravel.queue_connection == "discard"
 
 
 # ---------------------------------------------------------------------------
@@ -577,3 +638,166 @@ async def test_the_route_of_a_deployment_is_part_of_its_approval(
     )
     assert update.status_code == 422, update.text
     assert "cannot receive a certificate" in update.json()["detail"]
+
+
+async def test_the_route_of_a_deployment_may_be_changed(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    create = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "Moved Route",
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": "45880",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert create.status_code == 201, create.text
+    deployment = create.json()
+
+    moved = await client.put(
+        f"/api/v1/deployments/{deployment['id']}/route",
+        headers=admin_headers,
+        json={
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": 45881,
+            "expected_plan_hash": deployment["plan_hash"],
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    result = moved.json()
+    assert result["bind_port"] == 45881
+    assert result["route"] == "127.0.0.1:45881"
+    assert result["url"] == "http://127.0.0.1:45881"
+    # The route is part of the approval, so the plan has to be approved
+    # again before the release is published under the new route.
+    assert result["status"] == "review"
+    assert result["approved_plan_hash"] == ""
+    assert result["plan_hash"] != deployment["plan_hash"]
+
+
+async def test_a_stale_plan_digest_does_not_change_the_route(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    create = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "Stale Route",
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": "45882",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert create.status_code == 201, create.text
+    deployment = create.json()
+
+    moved = await client.put(
+        f"/api/v1/deployments/{deployment['id']}/route",
+        headers=admin_headers,
+        json={
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": 45883,
+            "expected_plan_hash": "0" * 64,
+        },
+    )
+    assert moved.status_code == 409, moved.text
+
+    unchanged = await client.get(
+        f"/api/v1/deployments/{deployment['id']}",
+        headers=admin_headers,
+    )
+    assert unchanged.json()["bind_port"] == 45882
+
+
+async def test_a_route_that_another_deployment_owns_is_refused(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    first = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "First",
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": "45884",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert first.status_code == 201, first.text
+    second = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "Second",
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": "45885",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert second.status_code == 201, second.text
+
+    moved = await client.put(
+        f"/api/v1/deployments/{second.json()['id']}/route",
+        headers=admin_headers,
+        json={
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": 45884,
+            "expected_plan_hash": second.json()["plan_hash"],
+        },
+    )
+    assert moved.status_code == 409, moved.text
+
+
+async def test_a_route_that_cannot_receive_a_certificate_switches_the_tls_off(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    create = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={"name": "Named", "domain": "named-move.example.com"},
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert create.status_code == 201, create.text
+    deployment = create.json()
+
+    plan = dict(deployment["plan"])
+    plan["enable_tls"] = True
+    plan["force_https"] = True
+    update = await client.put(
+        f"/api/v1/deployments/{deployment['id']}/plan",
+        headers=admin_headers,
+        json={"plan": plan, "expected_plan_hash": deployment["plan_hash"]},
+    )
+    assert update.status_code == 200, update.text
+    approved = update.json()
+
+    moved = await client.put(
+        f"/api/v1/deployments/{deployment['id']}/route",
+        headers=admin_headers,
+        json={
+            "domain": "127.0.0.1",
+            "binding_type": "ip_port",
+            "bind_port": 45886,
+            "expected_plan_hash": approved["plan_hash"],
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    result = moved.json()
+    assert result["bind_port"] == 45886
+    # A route under an address cannot receive a certificate, so the plan
+    # never asks for one.
+    assert result["plan"]["enable_tls"] is False
+    assert result["plan"]["force_https"] is False
+    assert result["plan"]["create_dns_record"] is False

@@ -40,6 +40,29 @@ class DeploymentRuntimeError(RuntimeError):
     """A safe, user-facing deployment runtime failure."""
 
 
+#: The message the Docker CLI prints when the engine behind the socket does
+#: not answer.  The socket of a stopped engine stays on the disk, so the
+#: panel has to name the service that has to be started.
+_ENGINE_DOWN_MARKERS = (
+    "cannot connect to the docker daemon",
+    "is the docker daemon running",
+    "error during connect",
+)
+
+
+def _describe_engine_failure(detail: str) -> str:
+    """Turn the output of the Docker CLI into an actionable message."""
+    text = (detail or "").strip()
+    lowered = text.lower()
+    if any(marker in lowered for marker in _ENGINE_DOWN_MARKERS):
+        return (
+            "The rootless Docker engine of the panel does not answer. "
+            "Start it for the panel account and run the deployment again: "
+            "systemctl --user start docker.service (as the nexopanel user)"
+        )
+    return text or "Unable to query the Docker engine"
+
+
 @dataclass
 class CommandResult:
     returncode: int
@@ -161,7 +184,18 @@ class RootlessDockerRuntime(DeploymentRuntime):
             timeout=30,
         )
         if not result.ok:
-            raise DeploymentRuntimeError(result.stderr or "Unable to query the Docker engine")
+            # The socket of a stopped engine stays on the disk, so the
+            # deployment starts the engine of the panel account and tries
+            # again before it gives up.
+            await self._recover_engine()
+            result = await self.run(
+                ["info", "--format", "{{json .SecurityOptions}}"],
+                timeout=30,
+            )
+        if not result.ok:
+            raise DeploymentRuntimeError(
+                _describe_engine_failure(result.stderr or result.stdout or "")
+            )
         try:
             options = json.loads(result.stdout.strip() or "[]")
         except json.JSONDecodeError:
@@ -173,6 +207,37 @@ class RootlessDockerRuntime(DeploymentRuntime):
                 "The configured Docker engine is not running in rootless mode"
             )
         return [str(item) for item in options]
+
+    async def _recover_engine(self) -> None:
+        """Start the rootless engine of the panel account.
+
+        The engine is a user service of the panel account.  The privileged
+        daemon starts it, because the worker of the panel cannot reach the
+        session manager of the account in every installation.
+        """
+        from app.services.executor import get_node_executor
+
+        try:
+            result = await get_node_executor().ensure_rootless_docker()
+        except Exception as exc:  # noqa: BLE001 - the preflight reports it
+            raise DeploymentRuntimeError(
+                f"The rootless Docker engine could not be started: {exc}"
+            ) from exc
+        if not result.ok:
+            detail = (result.stderr or result.stdout or "").strip()[:200]
+            raise DeploymentRuntimeError(
+                "The rootless Docker engine could not be started"
+                + (f": {detail}" if detail else "")
+            )
+        # The engine needs a moment before its socket answers.
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            probe = await self.run(
+                ["info", "--format", "{{json .SecurityOptions}}"],
+                timeout=15,
+            )
+            if probe.ok:
+                return
 
     async def run(
         self,

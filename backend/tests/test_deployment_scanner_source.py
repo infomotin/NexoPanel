@@ -36,6 +36,7 @@ from app.services.deployment_schemas import (
     canonical_deployment_secret_names,
 )
 from app.services.deployment_runtime import (
+    _describe_engine_failure,
     DeploymentRuntimeError,
     RootlessDockerRuntime,
 )
@@ -727,8 +728,78 @@ def test_scan_source_reports_the_laravel_options(tmp_path: Path) -> None:
     assert plan["laravel"]["optimize"] is True
     assert plan["laravel"]["storage_link"] is True
     assert plan["laravel"]["log_level"] == "info"
-    assert plan["laravel"]["cache_store"] == "file"
-    assert plan["laravel"]["session_driver"] == "file"
+    # Without an environment template the drivers follow the release: the
+    # database of the release holds the cache, the sessions and the jobs.
+    assert plan["laravel"]["cache_store"] == "database"
+    assert plan["laravel"]["session_driver"] == "database"
+    assert plan["laravel"]["queue_connection"] == "database"
+
+
+def test_scan_source_reads_the_laravel_drivers_of_the_environment(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        _laravel_rust_manifest(),
+        encoding="utf-8",
+    )
+    (tmp_path / "Cargo.lock").write_text("# lockfile\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text(
+        "\n".join(
+            [
+                "APP_ENV=local",
+                "# The drivers of the application.",
+                "CACHE_STORE=database",
+                "SESSION_DRIVER=database",
+                'QUEUE_CONNECTION="sync"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _write_rust_toolchain(tmp_path, "1.99.0")
+
+    result = scan_source(tmp_path)
+    plan = result["plan"]
+
+    assert plan["laravel"]["cache_store"] == "database"
+    assert plan["laravel"]["session_driver"] == "database"
+    assert plan["laravel"]["queue_connection"] == "sync"
+    assert result["detection"]["evidence"]["laravel_env_file"] == ".env.example"
+    assert ".env.example" in result["detection"]["detected_files"]
+
+
+def test_scan_source_ignores_a_driver_the_framework_does_not_know(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        _laravel_rust_manifest(),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env.example").write_text(
+        "CACHE_STORE=file\nSESSION_DRIVER=array\nQUEUE_CONNECTION=beanstalkd\n",
+        encoding="utf-8",
+    )
+    _write_rust_toolchain(tmp_path, "1.99.0")
+
+    plan = scan_source(tmp_path)["plan"]
+
+    assert plan["laravel"]["cache_store"] == "database"
+    assert plan["laravel"]["session_driver"] == "database"
+    assert plan["laravel"]["queue_connection"] == "database"
+
+
+def test_the_laravel_drivers_of_a_release_without_a_database(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        _laravel_rust_manifest(
+            dependency='laravel-rust = { version = "1.0", features = [] }'
+        ),
+        encoding="utf-8",
+    )
+    _write_rust_toolchain(tmp_path, "1.99.0")
+
+    plan = scan_source(tmp_path)["plan"]
+
+    assert plan["database"] == {"enabled": False, "engine": "mariadb"}
+    assert plan["laravel"]["cache_store"] == "memory"
+    assert plan["laravel"]["session_driver"] == "cookie"
     assert plan["laravel"]["queue_connection"] == "sync"
 
 
@@ -1065,6 +1136,76 @@ def test_rust_dockerfile_uses_conditional_frontend_stage() -> None:
     with_frontend = _dockerfile(DeploymentPlan.model_validate(frontend_raw))
     assert " AS frontend" in with_frontend
     assert "COPY --from=frontend --chown=app:app /app /app" in with_frontend
+    # The build user owns the work directory, otherwise it cannot create
+    # the node_modules directory of the project.
+    assert "RUN chown node:node /app\nUSER node" in with_frontend
+
+
+def test_the_rust_build_bounds_the_number_of_compiler_processes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build must not take the memory of the whole node."""
+    raw_plan = _valid_laravel_rust_plan()
+    raw_plan.update(
+        {
+            "runtime": "rust",
+            "runtime_version": "1.85.0",
+            "frontend_build_commands": [],
+            "deploy_commands": [],
+            "start_command": "/app/bin/worker",
+            "binary_name": "worker",
+            "cargo_features": [],
+            "node_version": "",
+            "secret_names": [],
+            "database": {"enabled": False, "engine": "mariadb"},
+            "health_check_path": "/",
+        }
+    )
+    plan = DeploymentPlan.model_validate(raw_plan)
+
+    monkeypatch.setattr(settings, "DEPLOYMENT_BUILD_JOBS", 2)
+    assert "CARGO_BUILD_JOBS=2" in _dockerfile(plan)
+
+    # A setting of zero or a negative number would stop the build, so at
+    # least one compiler process is always allowed.
+    monkeypatch.setattr(settings, "DEPLOYMENT_BUILD_JOBS", 0)
+    assert "CARGO_BUILD_JOBS=1" in _dockerfile(plan)
+
+
+def test_the_generated_images_give_the_work_directory_to_the_build_user() -> None:
+    """A build user that does not own the work directory cannot install."""
+    raw_plan = _valid_laravel_rust_plan()
+    raw_plan.update(
+        {
+            "runtime": "nodejs",
+            "runtime_version": "22.18.0",
+            "frontend_build_commands": [],
+            "deploy_commands": [],
+            "start_command": "npm run start",
+            "binary_name": "",
+            "cargo_features": [],
+            "node_version": "",
+            "secret_names": [],
+            "database": {"enabled": False, "engine": "mariadb"},
+            "health_check_path": "/",
+            "build_command": "npm run build",
+        }
+    )
+    node_image = _dockerfile(DeploymentPlan.model_validate(raw_plan))
+    assert "chown node:node /app /app/data" in node_image
+
+    raw_plan["runtime"] = "python"
+    raw_plan["runtime_version"] = "3.13"
+    raw_plan["build_command"] = "pip install --no-cache-dir gunicorn"
+    python_image = _dockerfile(DeploymentPlan.model_validate(raw_plan))
+    assert "chown app:app /app /app/data" in python_image
+
+    raw_plan["runtime"] = "php"
+    raw_plan["runtime_version"] = "8.3"
+    raw_plan["build_command"] = "php -l index.php"
+    raw_plan["document_root"] = "public"
+    php_image = _dockerfile(DeploymentPlan.model_validate(raw_plan))
+    assert "chown www-data:www-data /app /app/data" in php_image
 
 
 def test_compose_environment_escapes_dollar_interpolation() -> None:
@@ -1173,6 +1314,110 @@ def test_effective_compose_policy_accepts_structured_loopback_port() -> None:
     document["services"]["app"]["read_only"] = False
     with pytest.raises(DeploymentOrchestrationError, match="read-only"):
         _validate_effective_compose_policy(document)
+
+
+def test_effective_compose_policy_accepts_the_managed_host_mapping(
+) -> None:
+    """Compose rewrites the managed mapping, and every shape is the same."""
+    document = {
+        "services": {
+            "app": {
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "user": "app:app",
+                "environment": {"HOST": "::", "PORT": "3000"},
+                "pids_limit": 256,
+                "mem_limit": "536870912",
+                "cpus": 1.0,
+                "ports": ["127.0.0.1:18123:3000"],
+                "volumes": [
+                    {
+                        "type": "volume",
+                        "source": "np_dep_1_data",
+                        "target": "/app/data",
+                    }
+                ],
+            }
+        }
+    }
+
+    # A newer Compose writes the mapping with an equals sign, an older one
+    # with a colon and the map form is written by the configuration of the
+    # operator.
+    for extra_hosts in (
+        ["host.docker.internal=host-gateway"],
+        ["host.docker.internal:host-gateway"],
+        {"host.docker.internal": "host-gateway"},
+        [{"host": "host.docker.internal", "ip": "host-gateway"}],
+    ):
+        document["services"]["app"]["extra_hosts"] = extra_hosts
+        _validate_effective_compose_policy(document)
+
+    # Any other mapping is refused.
+    for extra_hosts in (
+        ["host.docker.internal=127.0.0.1"],
+        ["other.host:host-gateway"],
+        ["host.docker.internal=host-gateway", "other.host:host-gateway"],
+        {"host.docker.internal": "192.0.2.10"},
+    ):
+        document["services"]["app"]["extra_hosts"] = extra_hosts
+        with pytest.raises(DeploymentOrchestrationError, match="host mapping"):
+            _validate_effective_compose_policy(document)
+
+
+def test_effective_compose_policy_accepts_the_named_volume_shapes() -> None:
+    """Compose reports a named volume with its key or with its name."""
+    document = {
+        "services": {
+            "app": {
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "user": "app:app",
+                "environment": {"HOST": "::", "PORT": "3000"},
+                "pids_limit": 256,
+                "mem_limit": "536870912",
+                "cpus": 1.0,
+                "ports": ["127.0.0.1:18123:3000"],
+                "volumes": [
+                    {
+                        "type": "volume",
+                        "source": "app_data",
+                        "target": "/app/data",
+                        "volume": {},
+                    }
+                ],
+            }
+        },
+        "volumes": {"app_data": {"name": "np_dep_1_data"}},
+    }
+
+    # The logical key of the mount and the resolved name of the volume are
+    # both accepted.
+    _validate_effective_compose_policy(document)
+
+    document["services"]["app"]["volumes"][0]["source"] = "np_dep_1_data"
+    _validate_effective_compose_policy(document)
+
+    # A volume of another project is not.
+    document["services"]["app"]["volumes"][0]["source"] = "app_data"
+    document["volumes"] = {"app_data": {"name": "foreign_volume"}}
+    with pytest.raises(DeploymentOrchestrationError, match="host mount"):
+        _validate_effective_compose_policy(document)
+
+
+def test_a_stopped_docker_engine_is_reported_with_the_recovery_step() -> None:
+    message = _describe_engine_failure(
+        "Cannot connect to the Docker daemon at unix:///run/user/999/docker.sock. "
+        "Is the docker daemon running?"
+    )
+    assert "rootless Docker engine" in message
+    assert "systemctl --user start docker.service" in message
+
+    # Every other failure keeps the message of the engine.
+    assert _describe_engine_failure("permission denied") == "permission denied"
+    assert _describe_engine_failure("") == "Unable to query the Docker engine"
 
 
 def test_effective_compose_policy_requires_the_approved_container_port() -> None:

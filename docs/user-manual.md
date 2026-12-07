@@ -222,8 +222,12 @@ lets the operator correct the plan:
   disabled when the route cannot receive a certificate,
 * the **Laravel application** section, when the runtime is Laravel Rust.
 
-The route itself is fixed when the deployment is created; it is not part of
-the editable plan.
+**Change route** moves the deployment to another route. The route is part of
+the approval, so the deployment returns to the review state and the plan has
+to be approved again before the release is published under the new route. The
+route that the deployment owned is released immediately, so the application is
+no longer reachable under the old address. A route that cannot receive a
+certificate switches **Enable TLS** off in the plan.
 
 ### 4.4 The Laravel options
 
@@ -233,16 +237,21 @@ framework does before the release serves traffic:
 | Option | Effect |
 |---|---|
 | **Run migrations** | runs `/app/bin/<binary> migrate --force`. It needs a database and is only offered when the plan has one |
-| **Build the caches** | runs `config:cache`, `route:cache` and `view:cache` |
-| **Storage link** | runs `storage:link`, which publishes the public storage directory |
+| **Clear the cache** | runs `cache:clear`, which empties the application cache. Laravel Rust compiles its configuration, its routes and its views while it starts, so there is no cache to build |
+| **Storage link** | publishes the public storage directory of the release. The link is part of the image, because the framework has no `storage:link` command |
 | **Log level** | `debug`, `info`, `notice`, `warning`, `error` or `critical` — the `LOG_LEVEL` of the framework |
-| **Cache store** | the `CACHE_STORE` of the framework, for example `file` or `redis` |
-| **Session driver** | the `SESSION_DRIVER` of the framework, for example `file` or `database` |
-| **Queue connection** | the `QUEUE_CONNECTION` of the framework, for example `sync` or `database` |
+| **Cache store** | the `CACHE_STORE` of the framework: `memory`, `database`, `redis`, `discard` or `failover` |
+| **Session driver** | the `SESSION_DRIVER` of the framework: `file`, `database`, `redis`, `cookie` or `memory` |
+| **Queue connection** | the `QUEUE_CONNECTION` of the framework: `database`, `redis`, `sqs`, `sync` or `discard` |
 
 The commands of the framework run **before** the deploy commands of the
-operator, because the caches have to be built after the migrations. The
-options are ignored by the other runtimes.
+operator, because the cache is cleared after the migrations. The options are
+ignored by the other runtimes.
+
+The scanner reads the drivers of the repository's `.env.example`, so a
+detected plan uses the stores the application was written for. The framework
+refuses an unknown driver while it boots, so only the names above are
+accepted.
 
 The Laravel application also receives a set of system-owned variables that
 the panel sets: `APP_ENV=production`, `APP_DEBUG=false`, the `APP_URL` of
@@ -465,10 +474,60 @@ The details are in [`package-manager-module.md`](./package-manager-module.md).
   encrypted in the panel database and in the root-owned environment file of
   the agent; it is never returned by the API.
 * **Models & skills** — the local models and the installed skill packs.
+* **ChatOps** — the operational tools of the assistant.
 
 The service of the agent is **stopped while nothing needs it** and started
 again by the request that needs it. The details are in
 [`ai-opencode-cli.md`](./ai-opencode-cli.md).
+
+### 21.1 The gateways and the model of the agent
+
+A gateway that is added in the **Providers** tab with an API key is connected
+to the coding agent right away:
+
+* the key is written into the environment file of the agent, the configuration
+  of the agent only references the variable — the key itself is never part of
+  `opencode.json`;
+* the gateway is registered in the configuration of the agent and its model
+  becomes the model of the agent, so the coding agent stops running on the
+  small local model of the panel host;
+* the panel compares the model with the catalogue of the gateway. A model that
+  reached its end of life is replaced by a model the gateway still offers, so
+  a chat does not fail with the error of the gateway. The comparison also
+  happens when a connected provider is saved.
+
+### 21.2 The ChatOps tools
+
+The **ChatOps** tab lists the tools of the assistant and whether they may be
+used.
+
+| Tool | What it does | Type |
+|---|---|---|
+| `server_health_check` | load, memory, disk, the services and the counts of the panel | read-only |
+| `resource_usage` | CPU, memory, swap, disk, network and the top processes | read-only |
+| `service_status` | the state of the services of the host | read-only |
+| `docker_containers` | the containers of the rootless engine of the panel | read-only |
+| `website_traffic_report` | the traffic of the websites from the nginx log | read-only |
+| `database_status` | the managed databases and the connection of the panel | read-only |
+| `list_sites` | the websites of the panel | read-only |
+| `read_log` | the last lines of a log file | read-only |
+| `service_control` | start, stop, restart or reload a service of the host | destructive |
+| `docker_container_action` | start, stop or restart a container of a deployment | destructive |
+| `run_command` | run one command on the host | destructive |
+
+* **Enable ChatOps tools** switches the whole catalogue off: the assistant
+  receives no tool at all and is told that it cannot inspect the host.
+* **Allow destructive actions** unlocks the three destructive tools. Every
+  action of the assistant is written to the audit log.
+* A command is a program with its arguments, never a shell pipeline. The
+  inspection commands (`ls`, `cat`, `head`, `tail`, `grep`, `find`, `ps`,
+  `df`, `du`, `stat`, `wc`, `diff`) may only read the source of the
+  applications, the workspaces of the panel and the logs. The secrets of the
+  host and the environment files of an application stay outside of that
+  boundary.
+* A container of a deployment needs the secret files of its release. The
+  panel writes them back from its own encrypted store before the container is
+  started again, so a restart does not break the application.
 
 ---
 

@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from app.services.deployment_schemas import (
+    LARAVEL_CACHE_STORES,
+    LARAVEL_QUEUE_CONNECTIONS,
+    LARAVEL_SESSION_DRIVERS,
     canonical_deployment_secret_names,
     validate_deployment_command,
     validate_deployment_document_root,
@@ -50,6 +53,9 @@ _COMMAND_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./ -]+$")
 _LARAVEL_RUST_CRATE = "laravel-rust"
 _RUST_VERSION_RE = re.compile(r"^1\.\d+(?:\.\d+){0,2}$")
 _RUST_BINARY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+#: The environment templates of a repository.  They declare the drivers the
+#: application expects, so the detected plan can use the same ones.
+_LARAVEL_ENV_FILES = (".env.example", ".env.sample", ".env.dist", ".env")
 
 
 def _neutral_laravel_options() -> dict[str, Any]:
@@ -64,10 +70,105 @@ def _neutral_laravel_options() -> dict[str, Any]:
         "optimize": True,
         "storage_link": True,
         "log_level": "info",
-        "cache_store": "file",
-        "session_driver": "file",
+        "cache_store": "memory",
+        "session_driver": "cookie",
         "queue_connection": "sync",
     }
+
+
+def _laravel_environment_file(root: Path) -> Path | None:
+    """Return the environment template of the repository, if it has one."""
+    for name in _LARAVEL_ENV_FILES:
+        candidate = root / name
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _read_env_assignments(path: Path) -> dict[str, str]:
+    """Read the assignments of an environment file.
+
+    Only the plain ``KEY=value`` assignments are read.  A value that refers
+    to another variable, such as ``${APP_KEY}``, is kept as it is written;
+    the scanner never expands a value.
+    """
+    values: dict[str, str] = {}
+    for raw_line in _read_text(path).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, separator, value = line.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _laravel_driver_options(
+    root: Path,
+    *,
+    database_enabled: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The drivers of the framework and the evidence of their detection.
+
+    The Laravel Rust framework refuses an unknown driver while it boots, so
+    the plan only carries the names the framework knows.  The drivers of the
+    repository's environment template are preferred, because they are the
+    ones the application was written for.  Without a template the drivers
+    follow the release: a release with a database uses the shared stores of
+    that database, a release without one keeps everything in the process.
+    """
+    environment_file = _laravel_environment_file(root)
+    declared = (
+        _read_env_assignments(environment_file) if environment_file is not None else {}
+    )
+    evidence: dict[str, str] = {}
+    options: dict[str, str] = {}
+
+    def _select(
+        name: str,
+        variable: str,
+        allowed: tuple[str, ...],
+        fallback: str,
+    ) -> None:
+        value = str(declared.get(variable, "")).strip()
+        if value and value in allowed:
+            options[name] = value
+            evidence[name] = value
+            return
+        options[name] = fallback
+
+    shared = "database" if database_enabled else "memory"
+    _select(
+        "cache_store",
+        "CACHE_STORE",
+        LARAVEL_CACHE_STORES,
+        shared,
+    )
+    _select(
+        "session_driver",
+        "SESSION_DRIVER",
+        LARAVEL_SESSION_DRIVERS,
+        "database" if database_enabled else "cookie",
+    )
+    _select(
+        "queue_connection",
+        "QUEUE_CONNECTION",
+        LARAVEL_QUEUE_CONNECTIONS,
+        "database" if database_enabled else "sync",
+    )
+    if environment_file is not None:
+        evidence["laravel_env_file"] = environment_file.name
+    return options, evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -1106,6 +1207,17 @@ def _detect_rust(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
             # The migrations of the framework only run when the release has
             # a database to migrate.
             laravel_options["run_migrations"] = True
+        # The framework refuses an unknown driver while it boots, so the
+        # drivers of the plan are the ones of the repository's environment
+        # template, or the ones that match the release.
+        driver_options, driver_evidence = _laravel_driver_options(
+            root,
+            database_enabled=bool(database["enabled"]),
+        )
+        laravel_options.update(driver_options)
+        evidence.update(driver_evidence)
+        if "laravel_env_file" in driver_evidence:
+            detected_files.append(driver_evidence["laravel_env_file"])
     else:
         runtime = "rust"
         confidence = 0.93

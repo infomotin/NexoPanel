@@ -607,6 +607,38 @@
             </tbody>
           </table>
         </div>
+
+        <div class="np-card p-3 space-y-2 text-[11px] text-slate-600">
+          <div class="font-bold text-slate-800">How the tools are used</div>
+          <ul class="list-disc pl-4 space-y-1">
+            <li>
+              The read-only tools report the live state of the host: the services, the containers of the
+              deployments, the logs and the databases. The container list comes from the rootless engine of the
+              panel, so the deployments of the panel are listed as well.
+            </li>
+            <li>
+              The destructive tools control a service, start or stop a container of a deployment and run a
+              command on the host. They are refused until <span class="font-semibold">Allow destructive
+              actions</span> is switched on in the settings.
+            </li>
+            <li>
+              A command is a program with its arguments - never a shell pipeline. The inspection commands
+              (<code class="font-mono">ls</code>, <code class="font-mono">cat</code>,
+              <code class="font-mono">head</code>, <code class="font-mono">tail</code>,
+              <code class="font-mono">grep</code>, <code class="font-mono">find</code>,
+              <code class="font-mono">ps</code>, <code class="font-mono">df</code>,
+              <code class="font-mono">du</code>, <code class="font-mono">stat</code>,
+              <code class="font-mono">wc</code>, <code class="font-mono">diff</code>) may only read the source
+              of the applications, the workspaces of the panel and the logs. The secrets of the host and the
+              environment files of an application stay outside of that boundary.
+            </li>
+            <li>
+              A container of a deployment needs the secret files of its release. The panel writes them back
+              from its own store before the container is started again, so a restart does not break the
+              application.
+            </li>
+          </ul>
+        </div>
       </div>
 
       <!-- ======================= OPENCODE CLI ======================= -->
@@ -1010,12 +1042,14 @@
             </div>
 
             <label class="flex items-start gap-2 cursor-pointer">
-              <input v-model="settingsForm.agentic_mode" type="checkbox" class="rounded mt-0.5" />
+              <input v-model="settingsForm.agentic_mode" type="checkbox" class="rounded mt-0.5" @change="onAgenticModeChanged" />
               <span>
                 <span class="text-[11px] font-semibold text-slate-800">Full Agentic Mode</span>
                 <span class="block text-[10px] text-slate-500">
-                  Hand every request to the OpenCode CLI agent running on this server. It can read and write code,
-                  search the file system, run commands and fetch the web - a real agent instead of a chat completion.
+                  Hand every request to the OpenCode CLI agent running on this server. It works directly with the
+                  source code of the hosted applications, reads and writes files, runs commands, searches the file
+                  system and fixes security issues. The model is the one of the agent settings; a gateway that is
+                  added with an API key becomes the model of the agent automatically.
                 </span>
               </span>
             </label>
@@ -1039,7 +1073,7 @@
               </div>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
               <label class="block">
                 <span class="text-[10px] font-semibold text-slate-600">Default work path</span>
                 <select v-model="agentForm.working_dir" class="np-input mt-1 font-mono text-[10px]">
@@ -1063,6 +1097,20 @@
                   <option value="build">build (full coding agent)</option>
                   <option value="plan">plan (investigate only)</option>
                 </select>
+              </label>
+              <label class="block">
+                <span class="text-[10px] font-semibold text-slate-600">Model</span>
+                <select v-model="agentForm.model" class="np-input mt-1 font-mono text-[10px]">
+                  <option value="">Automatic</option>
+                  <option
+                    v-for="choice in agentModelChoices"
+                    :key="choice.reference"
+                    :value="choice.reference"
+                  >{{ choice.provider_name }} · {{ choice.model }}</option>
+                </select>
+                <span class="block text-[10px] text-slate-400 mt-0.5">
+                  The model of the coding agent. A cloud gateway uses the model it offers.
+                </span>
               </label>
               <label class="block">
                 <span class="text-[10px] font-semibold text-slate-600">Timeout (seconds)</span>
@@ -1123,12 +1171,13 @@
 
           <div class="p-4 space-y-3">
             <label class="flex items-start gap-2 cursor-pointer">
-              <input v-model="settingsForm.lightweight_mode" type="checkbox" class="rounded mt-0.5" />
+              <input v-model="settingsForm.lightweight_mode" type="checkbox" class="rounded mt-0.5" @change="onLightweightModeChanged" />
               <span>
                 <span class="text-[11px] font-semibold text-slate-800">Lightweight AI Mode</span>
                 <span class="block text-[10px] text-slate-500">
                   Answer every request with the local model that runs inside this server. It is fast, private and
-                  needs no API key. Turn it off to use the cloud provider selected in the chat header.
+                  needs no API key. Turn it off to use the cloud provider selected in the chat header. The mode
+                  cannot run together with Full Agentic Mode: the agent answers the request instead.
                 </span>
               </span>
             </label>
@@ -1292,13 +1341,20 @@
                 <input v-model="settingsForm.chatops_enabled" type="checkbox" class="rounded" />
                 <span class="text-[11px] text-slate-700">Enable ChatOps tools</span>
               </label>
+              <p class="text-[10px] text-slate-500">
+                While this is off, the chat answers with text only: the agent receives no tools at all.
+              </p>
               <label class="flex items-center gap-2 cursor-pointer">
-                <input v-model="settingsForm.destructive_allowed" type="checkbox" class="rounded" />
-                <span class="text-[11px] text-slate-700">
+                <input v-model="settingsForm.destructive_allowed" type="checkbox" class="rounded" :disabled="!settingsForm.chatops_enabled" />
+                <span class="text-[11px] text-slate-700" :class="!settingsForm.chatops_enabled ? 'text-slate-400' : ''">
                   Allow destructive actions
                   <span class="text-slate-400">(service control, container actions, shell commands)</span>
                 </span>
               </label>
+              <p class="text-[10px] text-slate-500">
+                The read-only tools (status, logs, list) work as soon as ChatOps is enabled. The destructive ones
+                stay blocked until this switch is on. Every action of the assistant is written to the audit log.
+              </p>
             </div>
           </div>
         </div>
@@ -1329,6 +1385,14 @@
             </select>
             <p class="text-[10px] text-slate-400 mt-1">
               The preset fills the endpoint and the model list. The API key is always the one you paste.
+            </p>
+            <p class="text-[10px] text-slate-400 mt-1">
+              A gateway with an API key is connected to the OpenCode agent right away: the agent uses its model and
+              works with the source code of the hosted applications.
+            </p>
+            <p class="text-[10px] text-slate-400 mt-1">
+              The model of the agent is chosen automatically. The panel compares the model with the catalogue of
+              the gateway and uses a model the gateway still offers when the selected one reached its end of life.
             </p>
           </div>
           <div>
@@ -1576,6 +1640,7 @@ const agentForm = reactive({
   working_dir: '/var/lib/nexopanel/workspace',
   agent: 'build',
   timeout: 900,
+  model: '',
 })
 
 // The OpenCode CLI section: the provider connectivity and the direct CLI.
@@ -1742,6 +1807,15 @@ const connectedGatewayCount = computed(
   () => agentProviders.value.filter((entry: any) => !entry.orphan).length
 )
 
+// The models the coding agent can use: the local model of the panel host
+// and every model of a gateway that is connected to the agent.
+const agentModelChoices = computed<any[]>(() => {
+  const choices = Array.isArray(agentStatus.value.available_models)
+    ? agentStatus.value.available_models.slice()
+    : []
+  return choices
+})
+
 function formatNumber(value: number) {
   return Number(value || 0).toLocaleString('en-US')
 }
@@ -1841,6 +1915,7 @@ async function loadAgent() {
   agentForm.working_dir = status.working_dir || agentForm.working_dir
   agentForm.agent = status.agent || agentForm.agent
   agentForm.timeout = status.timeout || agentForm.timeout
+  agentForm.model = status.agent_model || agentStatus.value.agent_model || ''
   savedAgentWorkPath.value = status.working_dir || ''
   agentDefaultsLoaded.value = true
   if (status.agent_model !== undefined) cliForm.model = status.agent_model || ''
@@ -2092,6 +2167,17 @@ async function loadSettings() {
   settingsForm.quota_window_days = s.quota_window_days ?? 30
 }
 
+// The two modes answer the same request in different ways: the agent works
+// with the source code, the local model only writes text. The backend
+// refuses a plan that enables both, so the console keeps them apart.
+function onAgenticModeChanged() {
+  if (settingsForm.agentic_mode) settingsForm.lightweight_mode = false
+}
+
+function onLightweightModeChanged() {
+  if (settingsForm.lightweight_mode) settingsForm.agentic_mode = false
+}
+
 async function loadAll() {
   busy.value = 'load'
   error.value = ''
@@ -2262,21 +2348,44 @@ async function saveProvider() {
       is_default: providerForm.is_default,
     }
     if (providerForm.api_key.trim()) body.api_key = providerForm.api_key.trim()
+    if (providerForm.preset_id) body.preset_id = providerForm.preset_id
 
+    let saved: any
     if (editingProviderId.value) {
-      await apiFetch(`/ai/providers/${editingProviderId.value}`, { method: 'PUT', body })
+      saved = await apiFetch<any>(`/ai/providers/${editingProviderId.value}`, { method: 'PUT', body })
     } else {
-      await apiFetch('/ai/providers', { method: 'POST', body })
+      saved = await apiFetch<any>('/ai/providers', { method: 'POST', body })
     }
     showProviderModal.value = false
     await loadProviders()
     await loadOverview()
-    notify(editingProviderId.value ? 'Provider updated' : 'Provider added')
+    await loadAgent()
+    notify(providerMessage(saved, editingProviderId.value ? 'Provider updated' : 'Provider added'))
   } catch (e: any) {
     fail(e)
   } finally {
     busy.value = ''
   }
+}
+
+// The backend connects a gateway with an API key to the OpenCode agent and
+// reports what it did in `agent_sync`. The operator sees the result, because
+// the agent is what actually works with the hosted source code.
+function providerMessage(saved: any, fallback: string): string {
+  const sync = saved && typeof saved === 'object' ? saved.agent_sync : null
+  if (!sync || typeof sync !== 'object') return fallback
+  if (sync.agent_connected) {
+    const model = String(sync.agent_model || '').trim()
+    const providerId = String(sync.agent_provider_id || '').trim()
+    const target = model || providerId
+    return target
+      ? `${fallback}. The OpenCode agent now works with ${target}.`
+      : `${fallback}. The OpenCode agent now works with this gateway.`
+  }
+  if (sync.agent_key_updated) {
+    return `${fallback}. The API key of the agent was updated.`
+  }
+  return fallback
 }
 
 async function deleteProvider(provider: any) {
@@ -2439,6 +2548,7 @@ async function saveAgent() {
         working_dir: agentForm.working_dir,
         agent: agentForm.agent,
         timeout: agentForm.timeout,
+        model: agentForm.model,
       },
     })
     notify('Agent settings saved')

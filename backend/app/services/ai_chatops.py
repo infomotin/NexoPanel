@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import socket
 import time
 from typing import Any
@@ -22,6 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
+    Deployment,
     ManagedDatabase,
     Website,
 )
@@ -181,7 +183,10 @@ async def docker_containers(executor: Any, db: AsyncSession) -> dict[str, Any]:
     """Docker daemon status and the container list.
 
     The container list is read live from the Docker CLI rather than from a
-    database table, so it reflects the real state of the daemon.
+    database table, so it reflects the real state of the daemon.  The
+    deployments of the panel run on the rootless engine of the panel account,
+    so that engine is the one that is queried - the system-wide daemon of the
+    host does not know the containers of a deployment.
     """
     from app.drivers.distro import get_distro_driver
 
@@ -190,28 +195,42 @@ async def docker_containers(executor: Any, db: AsyncSession) -> dict[str, Any]:
     daemon_status = (svc.stdout or "").strip() or ("active" if svc.ok else "inactive")
 
     containers: list[dict[str, Any]] = []
-    res = await executor.run_command(
-        ["/usr/bin/docker", "ps", "-a", "--format", "{{json .}}"], timeout=60
-    )
-    if res.ok:
-        for line in (res.stdout or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            containers.append(
-                {
-                    "id": entry.get("ID", "")[:12],
-                    "name": entry.get("Names", ""),
-                    "image": entry.get("Image", ""),
-                    "state": entry.get("State", ""),
-                    "status": entry.get("Status", ""),
-                    "ports": entry.get("Ports", ""),
-                }
-            )
+    engine = "rootless"
+    try:
+        from app.services.deployment_runtime import get_deployment_runtime
+
+        runtime = get_deployment_runtime()
+        res = await runtime.run(
+            ["ps", "-a", "--format", "{{json .}}"], timeout=60
+        )
+        stdout = res.stdout
+        stderr = res.stderr
+    except Exception as exc:  # noqa: BLE001 - report the failure, do not raise
+        stdout = ""
+        stderr = f"{type(exc).__name__}: {exc}"
+        engine = "unavailable"
+    else:
+        if res.returncode != 0:
+            engine = "unavailable"
+
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        containers.append(
+            {
+                "id": entry.get("ID", "")[:12],
+                "name": entry.get("Names", ""),
+                "image": entry.get("Image", ""),
+                "state": entry.get("State", ""),
+                "status": entry.get("Status", ""),
+                "ports": entry.get("Ports", ""),
+            }
+        )
 
     unhealthy = [
         c
@@ -221,9 +240,11 @@ async def docker_containers(executor: Any, db: AsyncSession) -> dict[str, Any]:
     ]
     return {
         "daemon_status": daemon_status,
+        "engine": engine,
         "total": len(containers),
         "containers": containers,
         "unhealthy": unhealthy,
+        "error": (stderr or "").strip()[:500],
     }
 
 
@@ -338,43 +359,116 @@ async def service_control(executor: Any, service: str, action: str) -> dict[str,
     }
 
 
-async def docker_container_action(executor: Any, container_id: str, action: str) -> dict[str, Any]:
-    """Start, stop or restart a Docker container."""
+async def docker_container_action(
+    executor: Any,
+    container_id: str,
+    action: str,
+    db: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """Start, stop or restart a Docker container.
+
+    The container is addressed in the rootless engine of the panel, because
+    that is the engine the deployments of the panel run on.  A container of a
+    deployment needs the secret files of its release, so they are written back
+    before the container is started again.
+    """
     if action not in {"start", "stop", "restart"}:
         raise ValueError(f"Unsupported container action: {action}")
-    res = await executor.run_command(
-        ["/usr/bin/docker", action, container_id], timeout=120
-    )
+    identifier = (container_id or "").strip()
+    if not identifier:
+        raise ValueError("A container id or name is required")
+
+    restored: list[str] = []
+    if action in {"start", "restart"} and db is not None:
+        restored = await _restore_deployment_secrets(db, identifier)
+
+    from app.services.deployment_runtime import get_deployment_runtime
+
+    runtime = get_deployment_runtime()
+    res = await runtime.run([action, identifier], timeout=120)
     return {
-        "container": container_id,
+        "container": identifier,
         "action": action,
-        "ok": res.ok,
+        "ok": res.returncode == 0,
+        "secrets_restored": restored,
         "stdout": res.stdout,
         "stderr": res.stderr,
     }
 
 
+# The name of a container of a deployment: ``np_dep_<deployment>_job_<job>-...``
+_DEPLOYMENT_CONTAINER_RE = re.compile(r"^np[-_]dep[-_](\d+)[-_]job[-_](\d+)")
+
+
+async def _restore_deployment_secrets(db: AsyncSession, container_id: str) -> list[str]:
+    """Write the secret files of a deployment release back to the disk.
+
+    Compose mounts the files of a release into the container, so they have to
+    exist when the container is started again.  The panel removes the
+    plaintext copies after a successful release, therefore the values are
+    read back from the encrypted store of the panel.
+    """
+    match = _DEPLOYMENT_CONTAINER_RE.match(container_id.strip())
+    if not match:
+        return []
+    deployment_id = int(match.group(1))
+    job_id = int(match.group(2))
+    deployment = await db.get(Deployment, deployment_id)
+    if deployment is None or deployment.active_job_id != job_id:
+        return []
+    from app.services.deployment_orchestrator import restore_release_secrets
+
+    try:
+        return await restore_release_secrets(db, deployment)
+    except Exception:  # noqa: BLE001 - the action itself reports the failure
+        return []
+
+
 async def run_command(executor: Any, command: str) -> dict[str, Any]:
-    """Run a single shell command on the host.
+    """Run a single command on the host.
 
     The command is executed through the privileged daemon, which enforces its
     own allowlist. This is only reachable when destructive actions are
     explicitly enabled.
     """
     import shlex
+    import shutil
 
     if not command or len(command) > 2000:
         raise ValueError("Command must be a non-empty string of at most 2000 characters")
+    if any(character in command for character in (";", "|", "&", ">", "<", "`", "$(", "\n")):
+        raise ValueError(
+            "The command may not contain shell operators. Run one program at a time."
+        )
     args = shlex.split(command)
     if not args:
         raise ValueError("Command is empty")
+
+    # The daemon only runs a program with its absolute path, so a plain name
+    # is resolved first.  A program that is not installed is refused with a
+    # readable message.
+    binary = args[0]
+    if not binary.startswith("/"):
+        resolved = shutil.which(binary)
+        if not resolved:
+            raise ValueError(f"The program '{binary}' is not installed on this host.")
+        args[0] = resolved
+
     res = await executor.run_command(args, timeout=120)
+    detail = res.stderr.strip() if not res.ok else ""
+    if not res.ok and "not allowlisted" in detail:
+        detail = (
+            f"{detail}. The assistant may run the inspection commands of the "
+            "panel (ls, cat, head, tail, grep, ps, df, du, free, uptime, "
+            "stat, wc, diff, find, id, uname, hostname, date), systemctl, "
+            "journalctl, docker, ss, git and the build tools."
+        )
     return {
         "command": command,
         "ok": res.ok,
         "returncode": res.returncode,
         "stdout": res.stdout[:20000],
-        "stderr": res.stderr[:20000],
+        "stderr": detail[:20000],
     }
 
 
@@ -521,6 +615,7 @@ async def execute_tool(
                 executor,
                 str(arguments.get("container_id") or ""),
                 str(arguments.get("action") or ""),
+                db=db,
             )
         if name == "run_command":
             return await run_command(executor, str(arguments.get("command") or ""))

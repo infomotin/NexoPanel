@@ -90,6 +90,17 @@ LOCAL_MODEL_TASK_GUIDANCE = (
     "requested change is clear, complete it and briefly report what changed."
 )
 
+# The guidance of every coding turn.  The agent owns its own tools and its
+# own context, so the panel tells it how its answer reaches the operator:
+# in the final message of the turn, not only in a file it wrote.
+AGENT_REPORT_GUIDANCE = (
+    "Work directly in the project directory of this session. Inspect the "
+    "relevant files with the file tools before you change anything, and run "
+    "the commands you need. Report the result in your final message: name "
+    "the files you changed and the problems you found. Do not only write the "
+    "result into a file - the operator reads your answer in the chat."
+)
+
 # The maximum runtime of a CLI invocation.
 CLI_TIMEOUT_SECONDS = 600
 
@@ -442,6 +453,23 @@ def configured_agent_model() -> str:
     """The ``provider/model`` reference the agent uses by default."""
     config = read_agent_config()
     return str(config.get("model") or "")
+
+
+def set_agent_model(reference: str) -> bool:
+    """Set the default model of the agent configuration.
+
+    The reference is the ``provider/model`` pair the agent should use.  An
+    empty reference is ignored: the agent always needs a model, and an
+    invalid one would make every run fail.
+    """
+    value = (reference or "").strip()
+    if not value:
+        return False
+    config = read_agent_config()
+    if str(config.get("model") or "") == value:
+        return True
+    config["model"] = value
+    return write_agent_config(config)
 
 
 def local_agent_model() -> str:
