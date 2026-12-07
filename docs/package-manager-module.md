@@ -1,5 +1,10 @@
 # NexoPanel Package Manager Module
 
+> **Scope.** This document describes the **behaviour** of the package manager
+> module. The code layout lives in
+> [`developer-guide.md`](./developer-guide.md) and the operator view in
+> [`user-manual.md`](./user-manual.md).
+
 ## 1. Scope and status
 
 This document describes the `/packages` page and the `/system/packages` API that

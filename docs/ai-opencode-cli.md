@@ -1,5 +1,9 @@
 # NexoPanel AI: Provider Connectivity and the OpenCode CLI
 
+> **Scope.** This document describes the **behaviour** of the AI section. The
+> code layout lives in [`developer-guide.md`](./developer-guide.md) and the
+> operator view in [`user-manual.md`](./user-manual.md).
+
 ## 1. Scope
 
 This document describes the `/ai` → **OpenCode CLI** section and the API that

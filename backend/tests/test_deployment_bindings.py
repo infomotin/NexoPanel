@@ -349,6 +349,90 @@ async def test_a_deployment_may_be_published_under_a_domain_name(
     assert deployment["route"] == "named.example.com"
 
 
+async def test_a_deployment_may_be_published_under_a_domain_name_and_a_port(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    # The route of the form "domain name and port" is a name based route
+    # with a port of its own.
+    create = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "Named On A Port",
+            "domain": "named-port.example.com",
+            "binding_type": "domain",
+            "bind_port": "45873",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert create.status_code == 201, create.text
+    deployment = create.json()
+    assert deployment["binding_type"] == "domain"
+    assert deployment["bind_port"] == 45873
+    assert deployment["route"] == "named-port.example.com:45873"
+    assert deployment["url"] == "http://named-port.example.com:45873"
+
+
+async def test_a_domain_name_and_a_port_may_not_be_taken_twice(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    data = {
+        "name": "Named On A Port",
+        "domain": "named-port.example.com",
+        "binding_type": "domain",
+        "bind_port": "45874",
+    }
+    first = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data=data,
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert first.status_code == 201, first.text
+
+    second = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={**data, "name": "Second"},
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert second.status_code == 409, second.text
+
+
+async def test_a_domain_name_on_a_port_cannot_receive_a_certificate(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    create = await client.post(
+        "/api/v1/deployments/archive",
+        headers=admin_headers,
+        data={
+            "name": "Named On A Port",
+            "domain": "named-tls.example.com",
+            "binding_type": "domain",
+            "bind_port": "45875",
+        },
+        files={"file": ("sample.zip", _application_archive(), "application/zip")},
+    )
+    assert create.status_code == 201, create.text
+    deployment = create.json()
+
+    plan = dict(deployment["plan"])
+    plan["enable_tls"] = True
+    update = await client.put(
+        f"/api/v1/deployments/{deployment['id']}/plan",
+        headers=admin_headers,
+        json={
+            "plan": plan,
+            "expected_plan_hash": deployment["plan_hash"],
+        },
+    )
+    assert update.status_code == 422, update.text
+    assert "certificate" in update.json()["detail"].lower()
+
+
 async def test_an_address_without_a_port_is_refused(
     client: AsyncClient,
     admin_headers: dict[str, str],

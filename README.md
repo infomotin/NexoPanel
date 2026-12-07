@@ -7,6 +7,21 @@
 
 ---
 
+## Documentation
+
+| Document | Answers |
+|---|---|
+| [`docs/user-manual.md`](docs/user-manual.md) | **the user manual** — what every page of the panel does, which permission it needs and which effect an action has on the host |
+| [`docs/developer-guide.md`](docs/developer-guide.md) | **the developer documentation** — the full structure of the repository, the request path, the trust boundaries, the data model and the workflows |
+| [`docs/hosting-plane.md`](docs/hosting-plane.md) | how a hosted application is provisioned, validated and rolled back |
+| [`docs/hosting-plane-upgrade.md`](docs/hosting-plane-upgrade.md) | the control document of the hosting plane (the design it was built from) |
+| [`docs/automated-deployment-architecture.md`](docs/automated-deployment-architecture.md) | how an application deployment is detected, approved and released |
+| [`docs/ai-opencode-cli.md`](docs/ai-opencode-cli.md) | how the assistant and the coding agent are wired |
+| [`docs/package-manager-module.md`](docs/package-manager-module.md) | how the APT manager decides and executes |
+| [`architecture_spec.md`](architecture_spec.md) | the UI/feature blueprint the clean-room implementation follows |
+
+---
+
 ## Architectural Boundaries
 
 ### 1. Single-Node Target with Multi-Node Readiness
@@ -110,12 +125,62 @@ behind `GET /api/v1/websites/{id}/health`.
 
 ---
 
+## Automated Application Deployment
+
+The **Deployments** page (`/deployments`) builds an application from an archive
+or from a Git repository, runs it in a rootless container and publishes it
+under a route of the host. The workflow is **create → review → approve →
+deploy**; the approval is bound to the exact plan, the source digest and the
+route by a hash.
+
+* **Routes.** An application is published under a *domain name* on the
+  standard web ports, under a *domain name* on a **dedicated port**
+  (`app.example.com:8080`), or under a **server address and port**
+  (`203.0.113.10:8080`). The address has to be assigned to the node itself,
+  the port has to be in `1024`–`65535` (the ports `80` and `443` belong to the
+  web server of the host), and the pair `(host, port)` is unique.
+* **Certificates.** Only a name on the standard web ports can receive a
+  certificate: an address route and a dedicated port are served over plain
+  HTTP, with no managed DNS record and no row in the **Websites** page.
+* **Laravel options.** A Laravel application carries its own section in the
+  plan — migrations, the framework caches, the storage link, the log level,
+  the cache store, the session driver and the queue connection. The commands
+  of the framework run before the deploy commands of the operator.
+* **Isolation.** Every release runs as a non-root user with a read-only root
+  filesystem, no capabilities, a CPU/memory/PID ceiling, file-backed secrets
+  and a project-scoped network. The source of the application never executes
+  on the host.
+
+The details are in
+[`docs/automated-deployment-architecture.md`](docs/automated-deployment-architecture.md).
+
+---
+
 ## Security & Defensive Engineering
 * **Zero Shell Interpolation:** All system binaries are executed via `asyncio.create_subprocess_exec` with explicit argument arrays and strict Pydantic/allowlist validation.
 * **Privilege Separation:** The FastAPI worker runs as unprivileged `nexopanel`, delegating privileged file writes and service reloads to `nexopanel_daemon.py` over a `0600` Unix domain socket.
 * **Secrets at Rest:** Third-party credentials (DKIM private keys, SMTP relay passwords, DNS-01 API tokens, TOTP secrets) are encrypted with **Fernet** (`AES-128-CBC + HMAC-SHA256`) using `/etc/nexopanel/master.key` (`0600`) and masked (`********`) in API responses and audit logs.
 * **Authentication & RBAC:** Argon2id password hashing, optional RFC 6238 TOTP 2FA with single-use recovery codes, sliding-window rate limiting, Double-Submit CSRF protection, immutable append-only Audit Logs, and endpoint-level `Depends(require_permission("..."))`.
 * **Cross-Linked Observability:** The dashboard (`GET /api/v1/system/dashboard`) aggregates resource counts, service health, telemetry and process hotspots in one payload, while the Task & Process Manager (`/api/v1/processes`) exposes per-process detail, filtering, sorting and a socket→owner map. The dashboard and the process manager cross-link each other (service cards and PIDs deep-link into pre-filtered process views).
+
+---
+
+## Repository Structure
+
+```
+nexopanel/
+├── backend/          the FastAPI control plane (app/, daemon/, tests/, alembic/)
+├── frontend/         the Nuxt 3 application (pages/, layouts/, composables/, .output/)
+├── scripts/          install, update, build-package, verify-hosting, agent/llm installers
+├── docs/             the documentation (user manual, developer guide, module docs)
+├── dist/             the release tarball of build-package.sh
+├── client/, server/  the historical React/Express prototype — not shipped
+└── README.md, architecture_spec.md, LICENSE
+```
+
+The full structure — every module, every API prefix, every template, every
+test file and every path on the host — is documented in
+[`docs/developer-guide.md`](docs/developer-guide.md).
 
 ---
 

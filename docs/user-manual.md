@@ -1,0 +1,565 @@
+# NexoPanel User Manual
+
+> **Audience.** Operators of a NexoPanel installation. This manual describes
+> what every page of the panel does, which permission it needs and which
+> effect an action has on the host.
+>
+> **Companion documents.** The architecture of the modules behind the pages
+> lives in [`hosting-plane.md`](./hosting-plane.md),
+> [`automated-deployment-architecture.md`](./automated-deployment-architecture.md),
+> [`ai-opencode-cli.md`](./ai-opencode-cli.md) and
+> [`package-manager-module.md`](./package-manager-module.md). The code layout,
+> the request path and the extension points live in
+> [`developer-guide.md`](./developer-guide.md).
+
+---
+
+## 1. Conventions
+
+| Term | Meaning |
+|---|---|
+| **Site** | an application of the *hosting plane* — a PHP or Python application with its own account, root, runtime and database (`/websites`) |
+| **Deployment** | an application of the *automated deployment module* — a container built from an archive or a Git repository (`/deployments`) |
+| **Route** | the host and the port under which a deployment is published (`example.com`, `example.com:8080`, `203.0.113.10:8080`) |
+| **Node** | the host the panel manages. This release manages exactly one node (`local-node-01`) |
+| **Permission** | a verb of the role catalogue, for example `websites:write`. A page or an action is only visible when the role of the signed-in user owns it |
+
+**Default deny.** The sidebar of the panel only shows the entries the role of
+the signed-in user may open. An entry that is missing is not a bug: the role
+does not own the matching permission.
+
+**Every action is audited.** Every mutation writes an immutable record with
+the state before and the state after the change. The records are readable in
+**Security & Audit** (`/security`).
+
+---
+
+## 2. Signing in and the interface
+
+### 2.1 The sign-in page (`/login`)
+
+The form asks for the user name and the password. A wrong password is
+rate-limited: after `10` attempts in `5` minutes the account is locked for
+`15` minutes. The lock is reported in the banner of the form.
+
+A user with two-factor authentication enabled receives a one-time code after
+the password. The recovery codes are single-use.
+
+The session is a signed token. It is delivered as an `HttpOnly` cookie, so a
+script of the browser cannot read it, and every mutating request that uses
+the cookie must carry the matching CSRF header.
+
+### 2.2 The shell
+
+* **Left sidebar** — the navigation. It collapses to icons with the button at
+  the top; the entry order is fixed and every entry is filtered by the
+  permission of the role.
+* **Top bar** — the host name, the operating system, the load average, the
+  uptime, the CPU, the memory and the disk usage of the host, a shortcut to
+  the **Task & Process Manager**, the signed-in user with its role, and the
+  **Logout** button.
+* **Main area** — the page.
+
+### 2.3 The dashboard (`/`)
+
+* **Managed resources** — the number of sites, deployments, databases, mail
+  domains, DNS zones, certificates, FTP accounts, cron jobs, containers and
+  firewall rules of the host.
+* **Network I/O (Live)** — the traffic of the host, refreshed while the page
+  is open.
+* **Top processes (CPU)** — the processes with the highest CPU time.
+* **System services (Delegated)** — the state of the services the panel
+  delegates to the operating system (nginx, MariaDB, PostgreSQL, Postfix,
+  Dovecot, the Docker daemon).
+* **Recent audit events** — the last changes of the host.
+
+---
+
+## 3. Websites — the application hosting plane (`/websites`)
+
+This page manages real applications: each of them owns its domains, its
+runtime, its certificate, its database and its Linux account.
+
+### 3.1 The list
+
+The table is filtered by four views: **All sites**, **PHP projects**,
+**Python applications** and **Catch-all**. Every row shows the primary
+domain, the aliases, the runtime with its version, the document root, the
+certificate, the state of the health check and the actions of the row.
+
+### 3.2 Adding a site
+
+**Add site** opens a form with:
+
+| Field | Meaning |
+|---|---|
+| Site name | the label of the site in the panel |
+| Primary domain | the name the application answers on. Every TLD is accepted, internationalised names are converted to punycode, and a wildcard is only allowed as the leftmost label |
+| Runtime | `php` (with the installed PHP version) or `python` (with the WSGI/ASGI server mode) |
+| Mount path | `/` by default; a bounded subpath is allowed, `..` is refused |
+| Additional domains | aliases (`301`/`302` redirects) of the site |
+| Database | bind the site to a database of an instance of the host |
+| Environment | the variables of the application. They are encrypted at rest and never returned by the API |
+| Catch-all | make this site the default server of the host |
+
+The **Add site** action is atomic: the account, the directories, the runtime,
+the configuration files and the certificate are staged, validated
+(`php-fpm<VER> -t`, `nginx -t`) and only then committed. If a step fails, the
+previous configuration is restored and the site keeps serving requests.
+
+### 3.3 The actions of a site
+
+| Action | Effect |
+|---|---|
+| **Domains** | add an alias, change its type (`alias`, `redirect_301`, `redirect_302`) or remove it |
+| **SSL** | issue, renew or revoke a certificate (`http01`, `dns01` for wildcards, or a certificate the operator manages) |
+| **PHP version** | switch the site to another installed PHP version without an interruption |
+| **Database** | provision the database of the site, or drop it |
+| **Restart** | restart the Python unit of the site |
+| **Health** | run the check suite of the site and show the result of every check |
+| **Apply** | render and publish the configuration of the site again |
+| **Delete** | remove the site, its configuration, its database and its account |
+
+### 3.4 The catch-all
+
+Exactly one site of the host may be the **default server**: it answers every
+request for a host name that no other site owns. The default server lives in
+its own configuration (`/etc/nginx/sites-available/00-panel-catchall.conf`),
+so the server block of a site never claims the role and two sites can never
+fight for it. The default server forwards the requests to the runtime of the
+owning site, so it behaves exactly like the site itself.
+
+When the catch-all is given up — the site is deleted or the role is
+released — the default server stays in place and answers with a *not found*
+instead of disappearing with the site.
+
+### 3.5 The redirect aliases
+
+A `301` or `302` alias gets its own server block in
+`/etc/nginx/sites-available/<slug>.redirects.conf`, with its own symlink in
+`sites-enabled`. Enabling or removing an alias therefore never rewrites the
+server block of the site itself.
+
+---
+
+## 4. Deployments — automated application deployment (`/deployments`)
+
+This module builds an application from an archive or from a Git repository,
+runs it in a rootless container and publishes it under a route of the host.
+
+The workflow has four steps: **create** → **review** → **approve** → **deploy**.
+
+### 4.1 The new deployment form
+
+The form has two tabs.
+
+**Archive** — the name of the application, the route and the archive itself
+(ZIP, TAR or TGZ). The archive is inspected before it is extracted: absolute
+paths, parent traversal, symlinks, special files, unsafe permission bits,
+duplicate members and zip bombs are refused.
+
+**Git** — the name of the application, the route, the repository URL, the
+branch and an optional credential. Only HTTPS and scp-style SSH are accepted,
+the host of the repository is resolved and pinned, and the clone runs without
+any credential helper, agent, proxy or hook of the host.
+
+### 4.2 The route of a deployment
+
+The **Published under** selector of the form offers three routes. The port
+field appears for the two routes that have one.
+
+| **Published under** | **Host field** | **Port** | **Reached at** |
+|---|---|---|---|
+| Domain name | `app.example.com` | the standard web ports | `http://app.example.com` / `https://app.example.com` |
+| Domain name and port | `app.example.com` | a port of its own | `http://app.example.com:8080` |
+| Server address and port | `203.0.113.10` | a port of its own | `http://203.0.113.10:8080` |
+
+The rules of the port:
+
+* the port has to be an integer between `1024` and `65535`;
+* the ports `80` and `443` belong to the web server of the host and are
+  refused;
+* the port may also be written into the address field
+  (`203.0.113.10:8080`); the port of the field and the port of the field
+  above it may not disagree;
+* the address has to be assigned to the node itself. An address of another
+  machine is refused;
+* the route is unique. Two applications may share an address, but not the
+  same address *and* the same port. The same is true for a name on a port
+  of its own.
+
+**What a route changes.**
+
+* A **name on the standard web ports** is the only route that can receive a
+  certificate: the web server matches the `Host` header, the managed DNS
+  record may be created and the site appears in the **Websites** page.
+* A **name on a dedicated port** and an **address with a port** are served
+  over plain HTTP. They receive no certificate, no managed DNS record and no
+  row in the **Websites** page — the application is only recorded as an
+  installed application under its route.
+* The configuration file of a route with a port of its own carries the port
+  (`/etc/nginx/sites-available/203-0-113-10-8080.conf`), so two
+  applications on the same address never overwrite each other.
+* An address route binds the socket `<address>:<port>` of the node and
+  answers every request that reaches it, whatever the `Host` header says.
+  A name on a port of its own answers on the port under its name.
+
+The **Published under** column of the table shows the route of every
+deployment. A route with a port of its own is marked *domain name and port*
+or *server address and port*.
+
+### 4.3 The review of a deployment
+
+The review modal shows the route of the deployment and the detected plan, and
+lets the operator correct the plan:
+
+* the runtime and its version (Node.js, Python, PHP, Rust or Laravel Rust),
+* the build commands, the frontend build commands and the deploy commands,
+* the start command, the container port and the health path,
+* the database (MariaDB or PostgreSQL) and the mail plan,
+* the environment variables, with the secrets masked,
+* **Enable TLS**, **Force HTTPS** and **Create DNS record** — these are
+  disabled when the route cannot receive a certificate,
+* the **Laravel application** section, when the runtime is Laravel Rust.
+
+The route itself is fixed when the deployment is created; it is not part of
+the editable plan.
+
+### 4.4 The Laravel options
+
+The Laravel section is part of the approved plan and decides what the
+framework does before the release serves traffic:
+
+| Option | Effect |
+|---|---|
+| **Run migrations** | runs `/app/bin/<binary> migrate --force`. It needs a database and is only offered when the plan has one |
+| **Build the caches** | runs `config:cache`, `route:cache` and `view:cache` |
+| **Storage link** | runs `storage:link`, which publishes the public storage directory |
+| **Log level** | `debug`, `info`, `notice`, `warning`, `error` or `critical` — the `LOG_LEVEL` of the framework |
+| **Cache store** | the `CACHE_STORE` of the framework, for example `file` or `redis` |
+| **Session driver** | the `SESSION_DRIVER` of the framework, for example `file` or `database` |
+| **Queue connection** | the `QUEUE_CONNECTION` of the framework, for example `sync` or `database` |
+
+The commands of the framework run **before** the deploy commands of the
+operator, because the caches have to be built after the migrations. The
+options are ignored by the other runtimes.
+
+The Laravel application also receives a set of system-owned variables that
+the panel sets: `APP_ENV=production`, `APP_DEBUG=false`, the `APP_URL` of
+the route, the `PORT` of the release, `SERVER_HOST`, `SERVER_PORT` and the
+chosen log level, cache store, session driver and queue connection. The
+database credentials arrive as secret files, never as plain values.
+
+### 4.5 Approving and deploying
+
+1. **Approve** stores a copy of the plan and its hash. The approval is bound
+   to the identity of the deployment, its route, the digest of the source and
+   the whole public plan. The values of the secrets are never part of the
+   approval — only their names are.
+2. **Deploy** runs the release: preflight of the container runtime, the copy
+   of the source, the secrets, the build, the database, the deploy commands,
+   the start, the health probe, and finally the route of the host (with the
+   certificate when the route allows one).
+
+The console of the deployment streams the log of the release live. The log is
+also kept in the database and is readable afterwards.
+
+### 4.6 Repository credentials
+
+The tab **Repository Credentials** stores the personal access tokens and the
+SSH keys of the repositories. A secret is encrypted with the master key of
+the panel and is never returned by the API — only its fingerprint is. The
+scope of a credential has to name the exact repository; a wildcard or a
+host-only scope is refused.
+
+### 4.7 Deleting a deployment
+
+The deletion tears down the container project, removes the volumes and the
+built image, restores the configuration of the host that existed before the
+deployment took the route over and removes the records of the application. If
+a step fails, the row is kept with the error *Cleanup pending* and the
+deletion can be retried.
+
+---
+
+## 5. Databases (`/databases`)
+
+The page lists the instances of MariaDB/MySQL and PostgreSQL that the panel
+discovered on the host and the databases of each instance.
+
+* **Create** — a database with a least-privilege account. The account only
+  receives the privileges of that one database; `GRANT OPTION`, `FILE` and
+  `SUPER` are never granted.
+* The connection parameters of an application are written into the
+  environment file of the application (`/srv/apps/<slug>/.env`, mode `0640`),
+  so every application finds its database in the same place.
+* The password is handed to the client through `MYSQL_PWD`, so it never
+  appears in the process list.
+
+---
+
+## 6. Mail (`/mail`)
+
+The mail page manages the mail server of the host: the domains, the accounts,
+the inbox and the routing of the outgoing mail.
+
+* **Domains** — every domain of the host and its aliases.
+* **Accounts** — the local accounts of a domain.
+* **Inbox** — the messages of the inbox of an account.
+* **Routing** — the outgoing delivery is either direct or through an
+  authenticated SMTP relay. The password of the relay is encrypted at rest
+  and is never returned by the API.
+
+---
+
+## 7. DNS (`/dns`)
+
+* **Zones** — the DNS zones of the host. A zone is rendered into its own
+  file, validated with `named-checkzone` and published by reloading BIND.
+* **Records** — the records of a zone (`A`, `AAAA`, `CNAME`, `MX`, `TXT`,
+  `NS`, `SRV`, `CAA`). The serial of the zone is bumped when a record
+  changes, so a secondary server accepts the update.
+* **Resolver** — the nameservers of the host and the live check of a name.
+* **Pull data** — renders every managed zone and reloads the name server.
+
+---
+
+## 8. SSL / ACME (`/ssl`)
+
+The certificates of the host, with their subject, their SAN list, their
+issuer and their expiry.
+
+| Mode | Use |
+|---|---|
+| `http01` | the usual case; the challenge is answered from the shared web root `/var/www/_letsencrypt` |
+| `dns01` | wildcards; the panel installs a hook at `/usr/lib/nexopanel/panel-acme-dns-hook` and publishes the TXT record through Cloudflare or DigitalOcean |
+| `custom` | a certificate the operator manages; the panel only references its paths |
+
+A certificate only becomes *active* after it was read back from
+`/etc/letsencrypt/live/<name>/fullchain.pem`. The renewal is performed by
+the timer of the host; the page also offers an explicit renewal.
+
+---
+
+## 9. Files (`/files`)
+
+The file manager is rooted in the allowed roots of the panel (`/var/www`,
+`/var/backups/nexopanel`, `/etc/nginx/sites-available`). It can browse,
+upload, download, create, rename, copy, compress, extract, change the
+permissions and delete. Every path is canonicalised and refused when it
+leaves its root.
+
+---
+
+## 10. FTP (`/ftp`)
+
+The FTP accounts of the host: the user name, the password (masked, changeable
+and rotatable), the status, the document root, the quota and the note. The
+address of the service is shown in the banner of the page.
+
+---
+
+## 11. Terminal (`/terminal`)
+
+An authenticated web terminal (xterm.js over a WebSocket). The session is
+bound to the signed-in user and is closed after `15` minutes of inactivity.
+
+---
+
+## 12. Backups (`/backups`)
+
+The backup and the restore of the panel: the sites, the databases and the
+configuration. The retention and the off-site target (an S3-compatible
+service) are configured in **Settings → Backups & S3 Cloud**.
+
+---
+
+## 13. App Store (`/apps`)
+
+The one-click applications: the catalogue, the installation of an
+application and the list of the installed ones.
+
+---
+
+## 14. Docker (`/docker`)
+
+* **Containers** — the containers of the host: the state, the ports and the
+  actions (start, stop, restart, logs, remove).
+* **Images** — the local image registry.
+* **Volumes** — the persistent storage.
+* **Networks** — the virtual networks.
+* **Templates** — the one-click stacks.
+* **Compose** — the Compose stacks of the host.
+
+---
+
+## 15. Cron jobs (`/cron`)
+
+* **Task scheduling** — the scheduled tasks: the type (a shell script, a site
+  backup, a database backup, an HTTP request, a free-memory task), the
+  schedule, the account and the script.
+* **Script library** — the scripts that the tasks reuse.
+
+---
+
+## 16. Task & Process Manager (`/processes`)
+
+The processes of the host with their owner, their CPU and memory usage and
+their state, and the listening network ports with the process that owns
+them. The entries cross-link with the dashboard.
+
+---
+
+## 17. Logs (`/logs`)
+
+The log files of the panel and of the delegated services, with a live tail
+and a search.
+
+---
+
+## 18. Firewall (`/firewall`)
+
+The firewall of the host: the port rules, the IP rules, the port forwards,
+the geographic restrictions and the intrusion prevention. The rules are
+applied through the privileged daemon, never through a shell.
+
+---
+
+## 19. Software & Package Manager (`/packages`)
+
+The APT catalogue, the curated stacks, the bulk operations, the update
+centre and the builds from a source.
+
+* The **dry run** (`Simulate`) shows what a bulk action would change — the
+  new, the upgraded and the removed packages and the disk footprint — before
+  anything is touched.
+* The **critical packages** (`apt`, `nginx`, `mariadb-server`, `docker.io`,
+  `openssh-server`, `systemd`, …) are protected: a removal that touches one
+  of them is refused with `409` unless the request carries `"force": true`.
+* The **source builds** never run as root: the build happens unprivileged in
+  a private directory and only the staged result is published.
+
+The details are in [`package-manager-module.md`](./package-manager-module.md).
+
+---
+
+## 20. Security & Audit (`/security`)
+
+* **SSH** — the basic settings of the SSH service of the host.
+* **Two-factor authentication** — the TOTP secret of the signed-in user and
+  its recovery codes.
+* **Audit log** — the immutable record of every change of the host, with the
+  actor, the permission, the target and the state before and after.
+
+---
+
+## 21. AI (`/ai`)
+
+* **AI Assistant** — a chat with the local inference engine (llama.cpp) or
+  with a connected cloud provider.
+* **OpenCode CLI** — the console of the coding agent. The agent runs on the
+  host, owns its own sessions, tools and skills, and edits the code of the
+  applications of the panel — in the workspace of the agent, in the source
+  tree of a deployment or in the root of a hosted application.
+* **Providers** — the catalogue of the gateways. The API key is stored
+  encrypted in the panel database and in the root-owned environment file of
+  the agent; it is never returned by the API.
+* **Models & skills** — the local models and the installed skill packs.
+
+The service of the agent is **stopped while nothing needs it** and started
+again by the request that needs it. The details are in
+[`ai-opencode-cli.md`](./ai-opencode-cli.md).
+
+---
+
+## 22. RBAC & Users (`/rbac`)
+
+The users of the panel, their roles and the permissions of every role. The
+permissions are the verbs of the catalogue:
+
+```
+dashboard:read        sites:read|write|delete          subdomains:read|write|delete
+websites:read|write|delete                            apps:read|deploy|delete
+files:read|write|delete                               packages:read|write
+dns:read|write|delete                                 mail:read|write|delete
+ssl:read|issue|revoke                                 databases:read|write|delete
+terminal:execute       telemetry:read                  logs:read
+security:read|write    rbac:read|write                 backups:read|write|restore
+settings:read|write    firewall:read|write             cron:read|write|delete
+processes:read|write   rust:read|write|delete          docker:read|write
+deployments:read|write|delete                         ftp:read|write|delete
+ai:read|write
+```
+
+---
+
+## 23. Settings (`/settings`)
+
+| Section | Content |
+|---|---|
+| **General & Branding** | the name of the panel, the public address, the address of the administrator and the time zone |
+| **Security & Access** | the lifetime of the session, the rate limit of the sign-in and the restriction of the access |
+| **Port & SSL Binding** | the port of the panel and the certificate of the administration interface |
+| **Email & SMTP** | the outgoing delivery of the alerts, the backups and the notifications |
+| **Web & PHP Defaults** | the defaults of a new site: the web server, the PHP version and the database |
+| **Backups & S3 Cloud** | the retention and the off-site target |
+| **Maintenance & Tools** | the purge of the cache, the restart of the services, the export and the import of the settings |
+
+---
+
+## 24. Checking the state of the host
+
+```bash
+sudo bash scripts/verify-hosting.sh
+```
+
+The script only reports. It verifies that nginx accepts the configuration,
+that every site is enabled, that every PHP pool validates and that every
+socket is isolated, that the Python applications are active, that the
+accounts, the directories and the log directories exist, and that no document
+root is writable by the web server account. It is the same check suite that
+runs behind `GET /api/v1/websites/{id}/health`.
+
+The health endpoint of the panel reports the state of the control plane
+itself:
+
+```bash
+curl -s http://127.0.0.1:8443/health
+```
+
+```json
+{ "status": "ok", "app": "NexoPanel", "version": "1.0.0", "frontend": "ok" }
+```
+
+---
+
+## 25. Troubleshooting
+
+| Symptom | Cause and remedy |
+|---|---|
+| A page answers `404 {"detail":"Frontend not built"}` | the static bundle is missing. Run `npm run generate` in `frontend/` and restart `nexopanel.service` |
+| A deployment answers *cannot connect to the Docker daemon* | the rootless Docker daemon of the `nexopanel` user is not running. Start it; the panel never talks to a rootful socket |
+| The route of a deployment is refused with *not assigned to this node* | the address belongs to another machine. Use the address of the node itself, or publish the application under a name |
+| The route of a deployment is refused with *the port … is owned by the web server* | the port `80` or `443` was chosen. Pick a port between `1024` and `65535` |
+| The route of a deployment is refused with *the port … is already in use* | another service of the host already owns that port. Pick another one |
+| The route of a deployment is refused with *already publishes …* | the host and the port are already taken by another deployment. Edit that deployment or choose another route |
+| A certificate is not issued for a deployment | the route cannot receive one: an address route and a dedicated port are served over plain HTTP |
+| The **Enable TLS** checkbox of a deployment is greyed out | the route is published under an address or on a port of its own, so it cannot receive a certificate |
+| A deployment is not listed in **Websites** | only a name on the standard web ports becomes a site of the hosting plane. The other routes are recorded as installed applications |
+| A site answers `502` | the runtime of the site is not running. The **Health** action of the site names the failing check |
+| The deployment is stuck in *deploying* | the release was interrupted. The job may be reset through the database; the deletion of the deployment then performs the cleanup |
+| The default server of the host answers *not found* | no site owns the catch-all role. Assign it in **Websites → Catch-all** |
+
+---
+
+## 26. Where to read more
+
+| Document | Answers |
+|---|---|
+| [`developer-guide.md`](./developer-guide.md) | the full structure of the repository, the request path, the trust boundaries, the data model and the workflows |
+| [`hosting-plane.md`](./hosting-plane.md) | how a hosted application is provisioned, validated and rolled back |
+| [`hosting-plane-upgrade.md`](./hosting-plane-upgrade.md) | the control document of the hosting plane |
+| [`automated-deployment-architecture.md`](./automated-deployment-architecture.md) | how a deployment is detected, approved and released |
+| [`ai-opencode-cli.md`](./ai-opencode-cli.md) | how the assistant and the coding agent are wired |
+| [`package-manager-module.md`](./package-manager-module.md) | how the APT manager decides and executes |
+| [`../README.md`](../README.md) | what the panel is, how it is installed and how it is updated |

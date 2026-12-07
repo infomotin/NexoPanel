@@ -1,5 +1,12 @@
 # The Application Hosting Plane
 
+> **Scope.** This document describes the **behaviour** of the hosting plane:
+> the modules, the endpoints, the file layout and the verification suite.
+> The code layout and the extension points live in
+> [`developer-guide.md`](./developer-guide.md); the operator view lives in
+> [`user-manual.md`](./user-manual.md); the design the implementation was
+> built from lives in [`hosting-plane-upgrade.md`](./hosting-plane-upgrade.md).
+
 This document describes the hosting plane of NexoPanel: the part of the panel
 that turns a *website record* into an isolated, multi-tenant application on a
 Linux host.
@@ -74,6 +81,11 @@ The configuration files are named after the *slug* of the application
 (`/etc/nginx/sites-available/<slug>.conf`), never after the domain: an
 exotic hostname can therefore never influence a file name.
 
+The redirect aliases of a site live in their own configuration
+(`/etc/nginx/sites-available/<slug>.redirects.conf`, with its own symlink in
+`sites-enabled`), so enabling or removing an alias never rewrites the server
+block of the site itself.
+
 ## 3. nginx and SNI
 
 Every site gets one server block per scheme. Both blocks use exactly the same
@@ -86,6 +98,11 @@ site only:
 * `force_https` turns the HTTP block into a `301` to the HTTPS URL.
 * `hsts` adds the `Strict-Transport-Security` header.
 
+Every server block of the plane adds the marker header `X-NexoPanel-Site`
+with the slug of the application. The header answers the question *which
+configuration of the host served this request*, which is what the readiness
+probe of a site checks.
+
 PHP sites are passed to their own socket
 (`/run/php/php<VER>-fpm-<slug>.sock`); Python sites are proxied to their own
 Unix socket (`/run/apps/<slug>/app.sock`) with HTTP/1.1, the WebSocket
@@ -96,6 +113,31 @@ Free-form nginx directives are restricted to a small allowlist
 (`add_header`, `client_max_body_size`, `expires`, `proxy_read_timeout`, …).
 A directive that could open a new block (`location`, `server`, `if`) or read
 a file (`include`) is refused.
+
+### 3.1 The default server of the host
+
+Exactly one site of the host may own the role of the **default server**: it
+answers every request for a host name that no other site owns.
+
+The role is **not** carried by the server block of the site. It lives in its
+own configuration:
+
+```
+/etc/nginx/sites-available/00-panel-catchall.conf
+/etc/nginx/sites-enabled/00-panel-catchall.conf   -> the file above
+```
+
+The default server forwards the requests to the runtime of the owning site
+(the PHP socket, the Python socket or the static root), so it behaves
+exactly like the site itself. Because the role has its own file, the server
+block of a site never claims `default_server` and two sites can never fight
+for it.
+
+While the role is owned, the stock `default` of the distribution is
+disabled, so the host has exactly one `default_server`. When the role is
+given up — the site is deleted or the operator releases it — the default
+server stays in place and answers with a *not found* instead of
+disappearing with the site.
 
 ## 4. The atomic change of the host
 
@@ -263,6 +305,25 @@ reported.
 
 The routing check is pinned to the loopback interface, so it verifies the
 `Host`/SNI routing of the host and never leaves the machine.
+
+### 10.1 The readiness probe
+
+The provisioner does not declare a site ready because the configuration was
+written — it asks the host. The probe requests the site through the local
+nginx and reads the marker header `X-NexoPanel-Site` of the answer:
+
+```
+curl -sS -o /dev/null -w '%{http_code} %header{x-nexopanel-site}' http://127.0.0.1/<host>
+```
+
+The header names the configuration that served the request, so a site that
+is answered by the default server of the host — or by another site — is not
+mistaken for the site that was just published.
+
+The probe fails **only** when the answer carries a parsed status with a
+wrong marker. An answer that cannot be parsed is treated as a success: a
+syntax difference of the `curl` of the host must never report a healthy
+site as broken.
 
 ## 11. The privileged boundary
 

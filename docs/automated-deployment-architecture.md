@@ -1,5 +1,11 @@
 # NexoPanel Automated Application Deployment Architecture
 
+> **Scope.** This document describes the **behaviour** of the automated
+> deployment module. The code layout and the extension points live in
+> [`developer-guide.md`](./developer-guide.md); the operator view — the route
+> selector, the port rules and the Laravel options — lives in
+> [`user-manual.md`](./user-manual.md).
+
 ## 1. Scope and status
 
 This document describes the integrated automated-deployment module in this tree. The module ingests an application archive or Git repository, statically detects its runtime, produces an editable deployment plan, requires explicit hash-bound approval, and executes the approved plan in a per-job Docker Compose project on the configured rootless-oriented engine behind NexoPanel's managed Nginx route.
@@ -128,6 +134,12 @@ Two route kinds exist:
 | `domain` | a domain name | a dedicated port | the dedicated port, matched by the `Host` header |
 | `ip_port` | a server address of the node | a dedicated port | the dedicated socket of that address |
 
+The operator chooses the route in the **Published under** selector of the
+creation form. The selector offers *Domain name*, *Domain name and port* and
+*Server address and port*. The two routes with a port of their own map onto
+the two kinds above: a name with a port is a `domain` route with a
+`bind_port`, and an address with a port is an `ip_port` route.
+
 The rules of the route are:
 
 1. The host of a `domain` route is a validated RFC 1123 name. The host of an `ip_port` route is an IP address that must be assigned to the node itself; the unspecified and the multicast addresses are refused.
@@ -143,6 +155,9 @@ The consequences of the route kind are:
 - The file name of the Nginx configuration carries the port for a dedicated route (`203-0-113-10-8080.conf`), so two applications may share an address without overwriting each other.
 - A certificate is issued only for a `domain` route on the standard ports, because a certificate belongs to a name that is reachable on the standard HTTP port. A dedicated-port or address-based route receives no certificate, no managed DNS record, and no `Website` row; it is recorded as an `InstalledApp` under its route.
 - The `APP_URL` of the release is the URL of the route.
+
+The route is fixed when the deployment is created: the plan update endpoint
+edits the plan of the release, not the route it is published under.
 
 ## 5. Detection and review plan
 
@@ -497,6 +512,30 @@ The deployment API uses:
 - `deployments:write` — create sources/credentials, edit plans, approve, deploy, and rotate credentials;
 - `deployments:delete` — delete deployments and credentials.
 
+The creation endpoints take the route of the deployment:
+
+| Endpoint | Route fields | Notes |
+|---|---|---|
+| `POST /deployments/archive` | `domain` (form), `binding_type` (form), `bind_port` (form) | `bind_port` is optional; an address route needs it |
+| `POST /deployments/git` | `domain`, `binding_type`, `bind_port` (JSON) | the same rules |
+
+The serialized deployment carries the resolved route:
+
+```json
+{
+  "domain": "203.0.113.10",
+  "binding_type": "ip_port",
+  "bind_port": 8080,
+  "route": "203.0.113.10:8080",
+  "url": "http://203.0.113.10:8080"
+}
+```
+
+A route that cannot be used is refused with `422` (an invalid address, a
+reserved port, a port outside the unprivileged range, an address that does
+not belong to the node). A route that another deployment already owns is
+refused with `409`.
+
 Control-plane audit events cover archive/Git creation, plan updates, approvals, deployment success/failure/cancellation, deletion, and credential lifecycle changes. Audit snapshots contain identifiers, hashes, runtime metadata, and outcomes, not secret values.
 
 Deployment logs are bounded separately from container logs. `DEPLOYMENT_LOG_MAX_BYTES` limits persisted/redacted API log output; the generated Compose local logging driver is additionally bounded to 10 MB per file and three files. The same redaction function is used for persisted logs and the live SSE stream.
@@ -516,7 +555,18 @@ The deployment-focused regression suite covers:
 - Git URL, ref, host, DNS, credential-scope, and timeout defenses;
 - generated Compose/Dockerfile safety;
 - archive review → approval → streamed deployment;
+- the route of a deployment — the parsing, the validation, the uniqueness of
+  the pair of the host and the port, the rendered Nginx configuration and the
+  TLS refusal of a route that cannot receive a certificate;
+- the Laravel options — the commands they build and their neutral defaults
+  in the plans of the other runtimes;
 - RBAC and secret non-disclosure.
+
+The route and the Laravel options are covered by
+`backend/tests/test_deployment_bindings.py`; the scanner, the source
+ingestion and the generated artifacts by
+`backend/tests/test_deployment_scanner_source.py`; the whole workflow by
+`backend/tests/test_deployments.py`.
 
 Run the backend suite with:
 

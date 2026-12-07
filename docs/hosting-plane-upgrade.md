@@ -4,7 +4,9 @@
 > behaviour that is actually implemented - the modules, the endpoints, the
 > file layout and the verification suite - is documented in
 > [`hosting-plane.md`](./hosting-plane.md). Where the two differ, the
-> implementation document wins.
+> implementation document wins. The code layout lives in
+> [`developer-guide.md`](./developer-guide.md) and the operator view in
+> [`user-manual.md`](./user-manual.md).
 
 Control document for the upgrade that turns NexoPanel's single global
 runtime into a multi-tenant hosting plane: any hostname, automated SSL,
@@ -38,6 +40,27 @@ Each binding is `{domain, type}` with `type` in
 `server_name` list so one SNI certificate covers them. Redirect aliases get a
 dedicated redirect block. `is_catchall_fallback` marks the single
 `default_server` vhost; uniqueness is enforced transactionally.
+
+## 1.1 The role of the default server
+
+The role of the default server is **not** carried by the server block of the
+site that owns it. It lives in its own configuration:
+
+```
+/etc/nginx/sites-available/00-panel-catchall.conf
+/etc/nginx/sites-enabled/00-panel-catchall.conf   -> the file above
+```
+
+The default server forwards the requests to the runtime of the owning site
+(the PHP socket, the Python socket or the static root), so it behaves
+exactly like the site itself. Because the role has its own file, the server
+block of a site never claims `default_server` and two sites can never fight
+for it.
+
+While the role is owned, the stock `default` of the distribution is
+disabled, so the host has exactly one `default_server`. When the role is
+given up, the default server stays in place and answers with a *not found*
+instead of disappearing with the site.
 
 ## 2. Nginx / SNI plane
 

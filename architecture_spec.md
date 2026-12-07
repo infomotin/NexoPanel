@@ -1,5 +1,12 @@
 # Architecture & Functional Specification: Server Control Panel (Inspired by aaPanel 8.0.8)
 
+> **Status.** This document is the **blueprint** the clean-room implementation
+> follows. It describes the reference product, not the shipped panel. The
+> structure of the shipped panel — the modules, the API prefixes, the data
+> model and the workflows — is in [`docs/developer-guide.md`](docs/developer-guide.md);
+> the behaviour of every page is in [`docs/user-manual.md`](docs/user-manual.md)
+> and the module documentation lives in [`docs/`](docs/).
+
 This document captures the complete UI, layout, module inventory, data tables, forms, modals, and operational workflows observed in the live aaPanel `8.0.8` demo (`Debian 12`, `x86_64`), adapted as the clean-room blueprint for our full-stack React (Vite) + Tailwind CSS + Node.js (Express) + SQLite application.
 
 > **Demo Environment Note:** In the live demo instance, the `Memo` widget explicitly notes `"Reset every 3 hours. Files, Terminal hidden"`. Both **Files** and **Terminal** are fully specified below for complete operational coverage.
