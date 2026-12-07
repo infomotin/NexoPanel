@@ -122,8 +122,8 @@
                   </td>
                   <td class="font-medium text-slate-700">
                     <div class="font-mono text-[11px]">{{ deploymentRoute(deployment) || '—' }}</div>
-                    <div v-if="deploymentBindingType(deployment) === 'ip_port'" class="text-[10px] text-slate-400 mt-0.5">
-                      server address and port
+                    <div v-if="deploymentRouteKind(deployment) !== 'domain'" class="text-[10px] text-slate-400 mt-0.5">
+                      {{ deploymentRouteKind(deployment) === 'ip_port' ? 'server address and port' : 'domain name and port' }}
                     </div>
                   </td>
                   <td>
@@ -231,8 +231,9 @@
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Published under</label>
-                <select v-model="archiveForm.binding_type" class="np-input">
+                <select v-model="archiveForm.route_kind" class="np-input">
                   <option value="domain">Domain name</option>
+                  <option value="domain_port">Domain name and port</option>
                   <option value="ip_port">Server address and port</option>
                 </select>
               </div>
@@ -240,20 +241,22 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">
-                  {{ archiveForm.binding_type === 'ip_port' ? 'Server address' : 'Domain' }}
+                  {{ archiveForm.route_kind === 'ip_port' ? 'Server address' : 'Domain' }}
                 </label>
                 <input
                   v-model.trim="archiveForm.domain"
                   class="np-input font-mono"
-                  :placeholder="archiveForm.binding_type === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
+                  :placeholder="archiveForm.route_kind === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
                 />
                 <p class="text-[10px] text-slate-500 mt-1">
-                  {{ archiveForm.binding_type === 'ip_port'
+                  {{ archiveForm.route_kind === 'ip_port'
                     ? 'The application is served on this address of the node, on the port below.'
-                    : 'The application is served on the standard HTTP ports under this name.' }}
+                    : archiveForm.route_kind === 'domain_port'
+                      ? 'The application is served under this name, on the port below.'
+                      : 'The application is served on the standard HTTP ports under this name.' }}
                 </p>
               </div>
-              <div v-if="archiveForm.binding_type === 'ip_port'">
+              <div v-if="archiveForm.route_kind !== 'domain'">
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Port</label>
                 <input v-model.number="archiveForm.bind_port" type="number" min="1024" max="65535" class="np-input font-mono" placeholder="8080" />
                 <p class="text-[10px] text-slate-500 mt-1">Every application may run on a port of its own.</p>
@@ -279,8 +282,9 @@
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Published under</label>
-                <select v-model="gitForm.binding_type" class="np-input">
+                <select v-model="gitForm.route_kind" class="np-input">
                   <option value="domain">Domain name</option>
+                  <option value="domain_port">Domain name and port</option>
                   <option value="ip_port">Server address and port</option>
                 </select>
               </div>
@@ -288,20 +292,22 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">
-                  {{ gitForm.binding_type === 'ip_port' ? 'Server address' : 'Domain' }}
+                  {{ gitForm.route_kind === 'ip_port' ? 'Server address' : 'Domain' }}
                 </label>
                 <input
                   v-model.trim="gitForm.domain"
                   class="np-input font-mono"
-                  :placeholder="gitForm.binding_type === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
+                  :placeholder="gitForm.route_kind === 'ip_port' ? '203.0.113.10' : 'app.example.com'"
                 />
                 <p class="text-[10px] text-slate-500 mt-1">
-                  {{ gitForm.binding_type === 'ip_port'
+                  {{ gitForm.route_kind === 'ip_port'
                     ? 'The application is served on this address of the node, on the port below.'
-                    : 'The application is served on the standard HTTP ports under this name.' }}
+                    : gitForm.route_kind === 'domain_port'
+                      ? 'The application is served under this name, on the port below.'
+                      : 'The application is served on the standard HTTP ports under this name.' }}
                 </p>
               </div>
-              <div v-if="gitForm.binding_type === 'ip_port'">
+              <div v-if="gitForm.route_kind !== 'domain'">
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Port</label>
                 <input v-model.number="gitForm.bind_port" type="number" min="1024" max="65535" class="np-input font-mono" placeholder="8080" />
                 <p class="text-[10px] text-slate-500 mt-1">Every application may run on a port of its own.</p>
@@ -472,6 +478,9 @@
             </div>
             <p class="text-[10px] text-slate-500 mt-0.5 truncate">
               {{ reviewDetail?.name || 'Detected application' }} · {{ deploymentRoute(reviewDetail) || 'No route' }}
+              <template v-if="deploymentRouteKind(reviewDetail) !== 'domain'">
+                · {{ deploymentRouteKind(reviewDetail) === 'ip_port' ? 'server address and port' : 'domain name and port' }}
+              </template>
               <template v-if="planHash"> · Plan <code class="font-mono">{{ shortHash(planHash) }}</code></template>
             </p>
           </div>
@@ -831,7 +840,7 @@
                 <span>
                   <span class="block font-semibold text-slate-700">Create DNS record</span>
                   <span class="block text-[10px] text-slate-500 mt-0.5">
-                    {{ routeSupportsTls ? 'Point the domain to this node.' : 'The route is published under a server address, so it has no DNS record.' }}
+                    {{ routeSupportsTls ? 'Point the domain to this node.' : 'The route is published under an address or on a port of its own, so it has no DNS record.' }}
                   </span>
                 </span>
               </label>
@@ -1248,16 +1257,19 @@ const newDeploymentTab = ref<'archive' | 'git'>('archive')
 const newDeploymentError = ref('')
 const isCreating = ref(false)
 const archiveFile = ref<File | null>(null)
+// The route of a new deployment: a name on the standard web ports, a name on
+// a port of its own, or the address of the node on a port of its own.
+type RouteKind = 'domain' | 'domain_port' | 'ip_port'
 const archiveForm = reactive({
   name: '',
   domain: '',
-  binding_type: 'domain' as 'domain' | 'ip_port',
+  route_kind: 'domain' as RouteKind,
   bind_port: 8080,
 })
 const gitForm = reactive<{
   name: string
   domain: string
-  binding_type: 'domain' | 'ip_port'
+  route_kind: RouteKind
   bind_port: number
   repository_url: string
   branch: string
@@ -1265,7 +1277,7 @@ const gitForm = reactive<{
 }>({
   name: '',
   domain: '',
-  binding_type: 'domain',
+  route_kind: 'domain',
   bind_port: 8080,
   repository_url: '',
   branch: '',
@@ -2256,11 +2268,11 @@ function resetNewDeploymentForm() {
   archiveFile.value = null
   archiveForm.name = ''
   archiveForm.domain = ''
-  archiveForm.binding_type = 'domain'
+  archiveForm.route_kind = 'domain'
   archiveForm.bind_port = 8080
   gitForm.name = ''
   gitForm.domain = ''
-  gitForm.binding_type = 'domain'
+  gitForm.route_kind = 'domain'
   gitForm.bind_port = 8080
   gitForm.repository_url = ''
   gitForm.branch = ''
@@ -2302,18 +2314,18 @@ function onArchiveSelected(event: Event) {
 const IP_ADDRESS_RE = /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+$/
 
 function routeInputError(
-  bindingType: 'domain' | 'ip_port',
+  routeKind: 'domain' | 'domain_port' | 'ip_port',
   host: string,
   port: number,
 ): string {
   // Validate the route of a new deployment in the browser.
   const value = String(host || '').trim()
   if (!value) {
-    return bindingType === 'ip_port'
+    return routeKind === 'ip_port'
       ? 'The server address is required.'
       : 'Application name and domain are required.'
   }
-  if (bindingType === 'ip_port') {
+  if (routeKind === 'ip_port') {
     if (!IP_ADDRESS_RE.test(value)) {
       return 'Enter a valid IPv4 or IPv6 address of the node.'
     }
@@ -2323,9 +2335,27 @@ function routeInputError(
     return ''
   }
   if (value.includes(':')) {
-    return 'A domain name cannot carry a port. Use the server address route.'
+    return 'A domain name cannot carry a port. Use the port field instead.'
+  }
+  if (routeKind === 'domain_port') {
+    if (!Number.isInteger(Number(port)) || Number(port) < 1024 || Number(port) > 65535) {
+      return 'The port must be an integer between 1024 and 65535.'
+    }
   }
   return ''
+}
+
+// The binding type and the port of a new deployment are derived from the
+// route the operator chose.  A name on a port of its own is a name based
+// route with a port; only the address of the node changes the kind.
+function routeBinding(routeKind: 'domain' | 'domain_port' | 'ip_port', port: number): { binding_type: 'domain' | 'ip_port'; bind_port?: number } {
+  if (routeKind === 'ip_port') {
+    return { binding_type: 'ip_port', bind_port: Number(port) }
+  }
+  if (routeKind === 'domain_port') {
+    return { binding_type: 'domain', bind_port: Number(port) }
+  }
+  return { binding_type: 'domain' }
 }
 
 function deploymentRoute(deployment: DeploymentDetail | DeploymentSummary | null): string {
@@ -2347,9 +2377,19 @@ function deploymentBindingType(deployment: DeploymentDetail | DeploymentSummary 
   return value || 'domain'
 }
 
+// The kind of the route as the operator reads it: a name on the standard
+// web ports, a name on a port of its own, or the address of the node on a
+// port of its own.
+function deploymentRouteKind(deployment: DeploymentDetail | DeploymentSummary | null): 'domain' | 'domain_port' | 'ip_port' {
+  if (!deployment) return 'domain'
+  if (deploymentBindingType(deployment) === 'ip_port') return 'ip_port'
+  const port = Number((deployment as Record<string, unknown>).bind_port || 0)
+  return port ? 'domain_port' : 'domain'
+}
+
 async function createArchiveDeployment() {
   newDeploymentError.value = ''
-  const routeError = routeInputError(archiveForm.binding_type, archiveForm.domain, archiveForm.bind_port)
+  const routeError = routeInputError(archiveForm.route_kind, archiveForm.domain, archiveForm.bind_port)
   if (!archiveForm.name.trim() || routeError) {
     newDeploymentError.value = routeError || 'Application name and domain are required.'
     return
@@ -2361,13 +2401,14 @@ async function createArchiveDeployment() {
 
   isCreating.value = true
   try {
+    const binding = routeBinding(archiveForm.route_kind, archiveForm.bind_port)
     const body = new FormData()
     body.append('file', archiveFile.value, archiveFile.value.name)
     body.append('name', archiveForm.name.trim())
     body.append('domain', archiveForm.domain.trim())
-    body.append('binding_type', archiveForm.binding_type)
-    if (archiveForm.binding_type === 'ip_port') {
-      body.append('bind_port', String(archiveForm.bind_port))
+    body.append('binding_type', binding.binding_type)
+    if (binding.bind_port) {
+      body.append('bind_port', String(binding.bind_port))
     }
     const response = await apiFetch('/deployments/archive', { method: 'POST', body })
     await handleDeploymentCreated(response)
@@ -2380,7 +2421,7 @@ async function createArchiveDeployment() {
 
 async function createGitDeployment() {
   newDeploymentError.value = ''
-  const routeError = routeInputError(gitForm.binding_type, gitForm.domain, gitForm.bind_port)
+  const routeError = routeInputError(gitForm.route_kind, gitForm.domain, gitForm.bind_port)
   if (!gitForm.name.trim() || routeError || !gitForm.repository_url.trim()) {
     newDeploymentError.value = routeError
       || 'Application name, domain, and repository URL are required.'
@@ -2389,13 +2430,14 @@ async function createGitDeployment() {
 
   isCreating.value = true
   try {
+    const binding = routeBinding(gitForm.route_kind, gitForm.bind_port)
     const body: Record<string, unknown> = {
       name: gitForm.name.trim(),
       domain: gitForm.domain.trim(),
-      binding_type: gitForm.binding_type,
+      binding_type: binding.binding_type,
       repository_url: gitForm.repository_url.trim(),
     }
-    if (gitForm.binding_type === 'ip_port') body.bind_port = Number(gitForm.bind_port)
+    if (binding.bind_port) body.bind_port = binding.bind_port
     if (gitForm.branch.trim()) body.branch = gitForm.branch.trim()
     if (gitForm.credential_id !== null) body.credential_id = gitForm.credential_id
 
