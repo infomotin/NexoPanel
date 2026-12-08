@@ -123,6 +123,23 @@ class DeploymentBinding:
         return ["80", "[::]:80"]
 
     @property
+    def host_header(self) -> str:
+        """The value of the ``Host`` header of a request to the route.
+
+        An application behind a proxy builds its own links from the host it
+        was called with.  A route on a port of its own therefore has to
+        carry the port, otherwise the visitor is sent to the standard web
+        port of the node instead of the port of the application.
+        """
+        if not self.has_dedicated_port:
+            return self.host
+        # An IPv6 literal is written in brackets, so the port can be told
+        # apart from the last group of the address.
+        if ":" in self.host:
+            return f"[{self.host}]:{self.port}"
+        return f"{self.host}:{self.port}"
+
+    @property
     def server_names(self) -> str:
         """The ``server_name`` directive of the route."""
         return self.host

@@ -34,6 +34,12 @@ class VhostConfig:
     listen_directives: list[str] | None = None
     # The ``listen`` directives of the secure route.
     ssl_listen_directives: list[str] | None = None
+    # The value of the ``Host`` header that is forwarded to the application.
+    # A route on a port of its own has to carry the port, because the
+    # application builds its own links from the host it was called with: a
+    # host without the port would send the visitor to the standard web port
+    # of the node.  The default forwards the host of the request.
+    proxy_host_header: str = "$host"
 
 
 class WebServerProvider(ABC):
@@ -94,6 +100,7 @@ class NginxProvider(WebServerProvider):
             vhost_name=config.vhost_name or config.domain,
             listen_directives=listen_directives,
             ssl_listen_directives=ssl_listen_directives,
+            proxy_host_header=config.proxy_host_header or "$host",
         )
 
     def vhost_config_path(self, domain: str) -> str:

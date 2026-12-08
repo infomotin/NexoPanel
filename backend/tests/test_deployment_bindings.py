@@ -198,6 +198,60 @@ def test_the_configuration_of_an_address_route_binds_its_own_socket():
     assert "listen 80;" not in rendered
 
 
+def test_the_proxy_of_a_route_on_a_port_carries_the_port_in_the_host_header():
+    """The application builds its links from the host it was called with.
+
+    A host without the port would send the visitor to the standard web
+    port of the node instead of the port of the application.
+    """
+    binding = parse_binding("203.0.113.10", 8080)
+    rendered = _render(
+        VhostConfig(
+            domain=binding.host,
+            aliases=[],
+            document_root="/var/www/acme-challenge",
+            runtime_type="proxy",
+            proxy_upstream="http://127.0.0.1:18000",
+            vhost_name=binding.vhost_key,
+            listen_directives=binding.listen_directives,
+            ssl_listen_directives=[],
+            proxy_host_header=binding.host_header,
+        )
+    )
+
+    assert "proxy_set_header Host 203.0.113.10:8080;" in rendered
+    assert "proxy_set_header Host $host;" not in rendered
+
+
+def test_the_proxy_of_a_route_on_the_standard_ports_forwards_the_request_host():
+    """A route on the standard web ports keeps the host of the request."""
+    binding = parse_binding("app.example.com")
+    rendered = _render(
+        VhostConfig(
+            domain=binding.host,
+            aliases=[],
+            document_root="/var/www/acme-challenge",
+            runtime_type="proxy",
+            proxy_upstream="http://127.0.0.1:18000",
+            vhost_name=binding.vhost_key,
+            listen_directives=binding.listen_directives,
+        )
+    )
+
+    assert "proxy_set_header Host $host;" in rendered
+
+
+def test_the_host_header_of_a_route_carries_its_port():
+    """The value of the host header of a route."""
+    assert parse_binding("203.0.113.10", 8080).host_header == "203.0.113.10:8080"
+    assert parse_binding("app.example.com", 8080).host_header == "app.example.com:8080"
+    assert parse_binding("app.example.com").host_header == "app.example.com"
+    # An IPv6 literal is written in brackets.
+    assert (
+        parse_binding("2001:db8::1", 8080).host_header == "[2001:db8::1]:8080"
+    )
+
+
 def test_the_configuration_of_a_name_route_keeps_the_standard_ports():
     binding = parse_binding("app.example.com")
     rendered = _render(

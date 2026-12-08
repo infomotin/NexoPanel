@@ -265,6 +265,11 @@ the route, the `PORT` of the release, `SERVER_HOST`, `SERVER_PORT` and the
 chosen log level, cache store, session driver and queue connection. The
 database credentials arrive as secret files, never as plain values.
 
+A route with a port of its own also forwards its **port** in the `Host`
+header of the request, so the links the application builds keep the port of
+the route. Without it, a redirect of the framework would send the visitor to
+the standard web port of the node instead of the application.
+
 ### 4.5 Approving and deploying
 
 1. **Approve** stores a copy of the plan and its hash. The approval is bound
@@ -605,6 +610,7 @@ curl -s http://127.0.0.1:8443/health
 | A page answers `404 {"detail":"Frontend not built"}` | the static bundle is missing. Run `npm run generate` in `frontend/` and restart `nexopanel.service` |
 | A deployment answers *cannot connect to the Docker daemon* | the rootless Docker daemon of the `nexopanel` user is not running. Start it; the panel never talks to a rootful socket |
 | A deployment on a port of its own times out from outside | the firewall of the host drops the port. The panel opens the port of the route when it publishes the release; check the rule with `ufw status` - a rule with the comment `NexoPanel deployment <id>` belongs to the panel |
+| A deployment on a port of its own redirects to the standard web port | the application built the link from a `Host` header without the port. The panel forwards the port of the route in the `Host` header; a release that was published before this fix needs a new deployment |
 | The route of a deployment is refused with *not assigned to this node* | the address belongs to another machine. Use the address of the node itself, or publish the application under a name |
 | The route of a deployment is refused with *the port … is owned by the web server* | the port `80` or `443` was chosen. Pick a port between `1024` and `65535` |
 | The route of a deployment is refused with *the port … is already in use* | another service of the host already owns that port. Pick another one |

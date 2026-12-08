@@ -1688,6 +1688,14 @@ async def _apply_vhost(
         ssl_listen_directives=(
             [] if binding.is_ip else ["443 ssl http2", "[::]:443 ssl http2"]
         ),
+        # The application builds its links from the host it was called with.
+        # A route on a port of its own has to carry the port, otherwise the
+        # links of the application point at the standard web port of the
+        # node.  A route on the standard web ports forwards the host of the
+        # request, as before.
+        proxy_host_header=(
+            binding.host_header if binding.has_dedicated_port else "$host"
+        ),
     )
     conf_path = provider.vhost_config_path(binding.vhost_key)
     enabled_path = provider.vhost_enabled_path(binding.vhost_key)
