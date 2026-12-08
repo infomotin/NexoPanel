@@ -1,0 +1,33 @@
+[Unit]
+Description=NexoPanel private MariaDB forwarder for rootless deployment containers
+Documentation=file:/opt/nexopanel/docs/automated-deployment-architecture.md
+After=network-online.target mariadb.service
+Wants=network-online.target
+Requires=nexopanel-deployment-gateway.service
+After=nexopanel-deployment-gateway.service
+Before=nexopanel.service
+
+[Service]
+Type=simple
+# The MariaDB server of the host only listens on the loopback interface.  The
+# forwarder publishes it on the private gateway address of the deployment
+# containers, so the server itself is never reachable from a public network.
+# The account of an application is granted for "localhost" only, and the
+# forwarder connects from the loopback interface, so the grant still matches.
+ExecStart=/usr/bin/socat TCP4-LISTEN:3306,bind=10.77.0.1,reuseaddr,fork TCP4:127.0.0.1:3306
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

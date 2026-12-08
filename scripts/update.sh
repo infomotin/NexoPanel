@@ -78,6 +78,22 @@ provision_hosting_plane() {
   chmod 0755 /var/www/_letsencrypt/.well-known/acme-challenge
 }
 
+# The private gateway of the deployment plane and its forwarder for the managed
+# MariaDB server live outside of the repository.  They are refreshed on every
+# update, so a deployment always reaches its managed database.
+provision_deployment_gateway() {
+  local unit
+  for unit in nexopanel-deployment-gateway nexopanel-deployment-mariadb-gateway; do
+    if [[ -f "${NEXOPANEL_HOME}/scripts/systemd/${unit}.service" ]]; then
+      install -m 0644 "${NEXOPANEL_HOME}/scripts/systemd/${unit}.service" "/etc/systemd/system/${unit}.service"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      systemctl enable "$unit" >/dev/null 2>&1 || true
+      timeout 15 systemctl restart "$unit" >/dev/null 2>&1 || \
+        systemctl start --no-block "$unit" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
 # Local changes of tracked files are never thrown away without an explicit
 # instruction.  Untracked files survive the update, so they are reported but
 # do not block it.
@@ -100,6 +116,7 @@ git_c checkout "$GIT_BRANCH"
 git_c reset --hard "origin/${GIT_BRANCH}" || git_c pull origin "$GIT_BRANCH"
 
 provision_hosting_plane
+provision_deployment_gateway
 
 if [[ "$FULL" -eq 1 ]]; then
   log "Running full installer (re-provisioning services and checking OS runtime)..."
@@ -115,6 +132,16 @@ else
   chmod 755 /etc/bind/zones 2>/dev/null || true
   if ! command -v named-checkzone >/dev/null 2>&1; then
     apt-get update -q && apt-get install -y -q bind9-utils dnsutils >/dev/null 2>&1 || true
+  fi
+  # The deployment plane builds its release images with Docker Compose.  Compose
+  # uses Bake for its builds, and Bake needs the buildx plugin of the Docker
+  # CLI.  Without the plugin every release build reports a warning.
+  if command -v docker >/dev/null 2>&1 && ! docker buildx version >/dev/null 2>&1; then
+    if apt-cache show docker-buildx >/dev/null 2>&1; then
+      apt-get install -y -q docker-buildx >/dev/null 2>&1 || true
+    else
+      log "docker-buildx is not in the repositories of this host - skipped"
+    fi
   fi
   # Ensure ownership of the bundle that the panel serves
   if [[ -d "${NEXOPANEL_HOME}/frontend/.output" ]]; then

@@ -57,6 +57,33 @@ _RUST_BINARY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 #: application expects, so the detected plan can use the same ones.
 _LARAVEL_ENV_FILES = (".env.example", ".env.sample", ".env.dist", ".env")
 
+#: The approved Node.js release of every supported major.  The patch release is
+#: the newest published Alpine image of the line, so a deployment always uses a
+#: runtime that exists and still receives security updates.  A project that
+#: requires an older major keeps that major; a project that requires nothing
+#: uses the newest approved line.
+APPROVED_NODE_RELEASES: dict[int, str] = {
+    18: "18.20.8",
+    20: "20.20.2",
+    22: "22.23.5",
+    24: "24.23.0",
+    26: "26.14.0",
+}
+#: The Node.js line used when a project does not declare a usable version.
+DEFAULT_NODE_MAJOR = 24
+
+#: The approved PHP release of every supported minor.  The patch release is the
+#: newest published CLI Alpine image of the line.
+APPROVED_PHP_RELEASES: dict[str, str] = {
+    "8.1": "8.1.33",
+    "8.2": "8.2.29",
+    "8.3": "8.3.37",
+    "8.4": "8.4.28",
+}
+
+#: A version triple of a runtime release.
+_Version = tuple[int, int, int]
+
 
 def _neutral_laravel_options() -> dict[str, Any]:
     """The Laravel options of a plan that is not a Laravel application.
@@ -254,11 +281,21 @@ def scan_source(root: Path) -> dict[str, Any]:
     node = _detect_node(root, candidates)
     python = _detect_python(root, candidates)
     php = _detect_php(root, candidates)
+    laravel = _detect_laravel(root, candidates)
     rust = _detect_rust(root, candidates)
 
     detections = [
-        item for item in (node, python, php, rust) if item is not None
+        item for item in (node, python, php, laravel, rust) if item is not None
     ]
+    if laravel is not None:
+        # The generic PHP detection describes the same application as the
+        # Laravel detection.  The Laravel runtime is the more specific
+        # runtime of that application, so it is not an alternative.
+        detections = [
+            item
+            for item in detections
+            if item is laravel or item["runtime"] != "php"
+        ]
     if not detections:
         raise ValueError("could not detect a supported application runtime")
     detections.sort(key=lambda item: item["score"], reverse=True)
@@ -267,8 +304,9 @@ def scan_source(root: Path) -> dict[str, Any]:
     evidence = dict(selected["evidence"])
     runtime = selected["runtime"]
     # A root package.json next to Cargo.toml is a frontend build input, not a
-    # competing application runtime.
-    complementary_frontend = runtime in {"rust", "laravel-rust"} and all(
+    # competing application runtime.  The same is true for the frontend assets
+    # of a Laravel application.
+    complementary_frontend = runtime in {"rust", "laravel-rust", "laravel"} and all(
         item["runtime"] == "nodejs" for item in detections[1:]
     )
     if len(detections) > 1 and not complementary_frontend:
@@ -295,7 +333,7 @@ def scan_source(root: Path) -> dict[str, Any]:
         "secret_names": canonical_deployment_secret_names(
             runtime=runtime,
             database_enabled=bool(selected["database"].get("enabled")),
-            environment={},
+            environment=selected.get("environment") or {},
         ),
         "container_port": selected["container_port"],
         "health_check_path": selected["health_check_path"],
@@ -305,7 +343,7 @@ def scan_source(root: Path) -> dict[str, Any]:
         "enable_tls": False,
         "force_https": False,
         "create_dns_record": False,
-        "environment": {},
+        "environment": dict(selected.get("environment") or {}),
     }
 
     confidence = selected["confidence"]
@@ -424,6 +462,308 @@ def _version_from_constraint(constraint: str, runtime: str) -> str | None:
     return f"{major}.{minor or 0}.{patch or 0}"
 
 
+def _parse_version_triple(value: str) -> _Version | None:
+    """Parse a ``major.minor.patch`` version into a comparable triple."""
+    match = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", value.strip())
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    return (int(major), int(minor or 0), int(patch or 0))
+
+
+def _constraint_clauses(constraint: str) -> list[list[tuple[str, _Version, bool]]]:
+    """Split a version range into its alternatives and their clauses.
+
+    The scanner only needs the lower bound of every alternative, because a
+    range such as ``^20.19.0 || >=22.12.0`` accepts every version from its
+    lowest accepted bound upwards.  Each clause is returned as its operator,
+    its version and whether the bound is inclusive.
+    """
+    alternatives: list[list[tuple[str, _Version, bool]]] = []
+    # Composer writes the alternatives of a range with ``|`` or ``||``; npm
+    # uses ``||``.  A single pipe is not part of any operator.
+    normalized = re.sub(r"(>=|<=|>|<|=|\^|~)\s+", r"\1", constraint)
+    for alternative in re.split(r"\|\|?", normalized):
+        alternative = alternative.strip()
+        if not alternative:
+            continue
+        # A hyphen range such as ``8.2 - 8.6`` covers both ends.
+        hyphen = re.fullmatch(
+            r"(\d+(?:\.\d+){0,2})\s+-\s+(\d+(?:\.\d+){0,2})", alternative
+        )
+        if hyphen:
+            lower = _parse_version_triple(hyphen.group(1)) or (0, 0, 0)
+            upper = _parse_version_triple(hyphen.group(2)) or (0, 0, 0)
+            alternatives.append(
+                [
+                    (">=", lower, True),
+                    ("<=", upper, True),
+                ]
+            )
+            continue
+        clauses: list[tuple[str, _Version, bool]] = []
+        for token in alternative.split():
+            token = token.strip()
+            if not token or token in {"*", "x", "X"}:
+                # An unbounded alternative accepts every version.
+                clauses.append((">=", (0, 0, 0), True))
+                continue
+            match = re.fullmatch(
+                r"(>=|<=|>|<|=|\^|~)?\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+                token,
+            )
+            if not match:
+                continue
+            operator, major, minor, patch = match.groups()
+            version = (int(major), int(minor or 0), int(patch or 0))
+            if operator in {None, ""}:
+                # A bare version is an exact range.  A partial version such as
+                # ``20`` covers the whole major line.
+                if minor is None:
+                    clauses.append((">=", version, True))
+                    clauses.append(("<", (version[0] + 1, 0, 0), False))
+                elif patch is None:
+                    clauses.append((">=", version, True))
+                    clauses.append(("<", (version[0], version[1] + 1, 0), False))
+                else:
+                    clauses.append(("=", version, True))
+                continue
+            if operator == "^":
+                if version[0] > 0 or version[1] == 0:
+                    upper = (version[0] + 1, 0, 0)
+                else:
+                    upper = (version[0], version[1] + 1, 0)
+                clauses.append((">=", version, True))
+                clauses.append(("<", upper, False))
+                continue
+            if operator == "~":
+                if version[1] == 0:
+                    upper = (version[0] + 1, 0, 0)
+                else:
+                    upper = (version[0], version[1] + 1, 0)
+                clauses.append((">=", version, True))
+                clauses.append(("<", upper, False))
+                continue
+            if operator == ">":
+                clauses.append((">", version, False))
+                continue
+            clauses.append((operator, version, True))
+        if clauses:
+            alternatives.append(clauses)
+    return alternatives
+
+
+def _constraint_lower_bound(constraint: str) -> _Version | None:
+    """Return the lowest version a version range accepts.
+
+    The alternatives of a range are joined with ``||``; a version satisfies the
+    range when it satisfies one of them.  The lowest accepted version is
+    therefore the lowest bound of the alternatives, not the highest.
+    """
+    alternatives = _constraint_clauses(constraint)
+    if not alternatives:
+        return None
+    bounds: list[_Version] = []
+    for clauses in alternatives:
+        lower = (0, 0, 0)
+        for operator, version, _inclusive in clauses:
+            if operator == ">=":
+                candidate = version
+            elif operator == ">":
+                candidate = (version[0], version[1], version[2] + 1)
+            elif operator == "=":
+                candidate = version
+            else:
+                continue
+            if candidate > lower:
+                lower = candidate
+        bounds.append(lower)
+    return min(bounds)
+
+
+def _constraint_upper_bound(constraint: str) -> _Version | None:
+    """Return the highest version a node-semver range accepts."""
+    alternatives = _constraint_clauses(constraint)
+    if not alternatives:
+        return None
+    bounds: list[_Version] = []
+    for clauses in alternatives:
+        upper: _Version | None = None
+        for operator, version, _inclusive in clauses:
+            if operator == "<":
+                candidate = version
+            elif operator == "<=":
+                candidate = (version[0], version[1], version[2] + 1)
+            else:
+                continue
+            if upper is None or candidate < upper:
+                upper = candidate
+        if upper is None:
+            # One alternative is unbounded, so the whole range is unbounded.
+            return None
+        bounds.append(upper)
+    if not bounds:
+        return None
+    return max(bounds)
+
+
+def _version_satisfies(version: _Version, constraint: str) -> bool:
+    """Return whether *version* is accepted by a node-semver range."""
+    alternatives = _constraint_clauses(constraint)
+    if not alternatives:
+        return True
+    for clauses in alternatives:
+        accepted = True
+        for operator, bound, _inclusive in clauses:
+            if operator == ">=":
+                ok = version >= bound
+            elif operator == ">":
+                ok = version > bound
+            elif operator == "<":
+                ok = version < bound
+            elif operator == "<=":
+                ok = version <= bound
+            elif operator == "=":
+                ok = version == bound
+            else:
+                ok = True
+            if not ok:
+                accepted = False
+                break
+        if accepted:
+            return True
+    return False
+
+
+def _resolve_node_version(constraints: list[str]) -> str | None:
+    """Return an approved Node.js release that satisfies every constraint.
+
+    The lowest version accepted by all constraints decides the major line.  The
+    approved release of that line is used, so the deployment always runs on a
+    published image of a supported runtime.
+    """
+    usable = [item for item in constraints if item and item.strip() not in {"*", "x"}]
+    if not usable:
+        return APPROVED_NODE_RELEASES[DEFAULT_NODE_MAJOR]
+    required: _Version | None = None
+    for constraint in usable:
+        lower = _constraint_lower_bound(constraint)
+        if lower is None:
+            continue
+        if required is None or lower > required:
+            required = lower
+    if required is None:
+        return APPROVED_NODE_RELEASES[DEFAULT_NODE_MAJOR]
+    for major in sorted(APPROVED_NODE_RELEASES):
+        if major < required[0]:
+            continue
+        candidate = _parse_version_triple(APPROVED_NODE_RELEASES[major])
+        if candidate is None:
+            continue
+        if candidate < required:
+            continue
+        if all(_version_satisfies(candidate, constraint) for constraint in usable):
+            return APPROVED_NODE_RELEASES[major]
+    # A project that pins an exact release keeps that release.
+    pinned = f"{required[0]}.{required[1]}.{required[2]}"
+    if all(_version_satisfies(required, constraint) for constraint in usable):
+        return pinned
+    return None
+
+
+def _lockfile_node_constraints(root: Path) -> list[str]:
+    """Return the Node.js engine constraints declared by a lockfile.
+
+    A lockfile pins the exact version of every dependency.  The engine
+    constraints of those dependencies are therefore the version the project
+    really needs; the root manifest alone often declares nothing at all.
+    """
+    constraints: list[str] = []
+    for name in ("package-lock.json", "npm-shrinkwrap.json"):
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = _read_json(path)
+        packages = data.get("packages")
+        if not isinstance(packages, dict):
+            continue
+        for entry in packages.values():
+            if not isinstance(entry, dict):
+                continue
+            engines = entry.get("engines")
+            if not isinstance(engines, dict):
+                continue
+            constraint = str(engines.get("node") or "").strip()
+            if constraint:
+                constraints.append(constraint)
+        break
+    return constraints
+
+
+def _resolve_php_version(constraints: list[str]) -> str | None:
+    """Return an approved PHP release that satisfies every constraint.
+
+    The lowest version accepted by all constraints decides the release line.
+    The approved patch release of that line is used, so a deployment always
+    runs on a published image that carries the security updates of the line.
+    """
+    usable = [item for item in constraints if item and item.strip() not in {"*", "x"}]
+    if not usable:
+        return APPROVED_PHP_RELEASES.get("8.2")
+    required: _Version | None = None
+    for constraint in usable:
+        lower = _constraint_lower_bound(constraint)
+        if lower is None:
+            continue
+        if required is None or lower > required:
+            required = lower
+    if required is None:
+        return APPROVED_PHP_RELEASES.get("8.2")
+    line = f"{required[0]}.{required[1]}"
+    approved = APPROVED_PHP_RELEASES.get(line)
+    if approved is None:
+        return None
+    candidate = _parse_version_triple(approved)
+    if candidate is None or candidate < required:
+        return None
+    if not all(_version_satisfies(candidate, constraint) for constraint in usable):
+        # A project that pins an exact release keeps that release.
+        pinned = f"{required[0]}.{required[1]}.{required[2]}"
+        if all(_version_satisfies(required, constraint) for constraint in usable):
+            return pinned
+        return None
+    return approved
+
+
+def _composer_php_constraints(root: Path, files: dict[str, list[Path]]) -> list[str]:
+    """Return the PHP version constraints of the locked dependencies.
+
+    The manifest of a project declares the PHP version it was written for.
+    The lockfile pins the exact dependency versions, and those dependencies
+    declare the PHP version they really need.  A locked Symfony release, for
+    example, requires a newer PHP than the manifest of the project.
+    """
+    constraints: list[str] = []
+    locks = [path for path in files.get("composer.lock", []) if path.parent == root]
+    if not locks:
+        return constraints
+    data = _read_json(locks[0])
+    for section in ("packages", "packages-dev"):
+        packages = data.get(section)
+        if not isinstance(packages, list):
+            continue
+        for package in packages:
+            if not isinstance(package, dict):
+                continue
+            require = package.get("require")
+            if not isinstance(require, dict):
+                continue
+            constraint = str(require.get("php") or "").strip()
+            if constraint:
+                constraints.append(constraint)
+    return constraints
+
+
 def _detect_node(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
     packages = [path for path in files.get("package.json", []) if path.parent == root]
     if not packages:
@@ -433,9 +773,20 @@ def _detect_node(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
         return None
     scripts = package.get("scripts") if isinstance(package.get("scripts"), dict) else {}
     engines = package.get("engines") if isinstance(package.get("engines"), dict) else {}
-    runtime_version = _version_from_constraint(str(engines.get("node", "")), "nodejs") or "20.11.0"
     warnings: list[str] = []
     evidence: dict[str, Any] = {"package_json": True}
+
+    # The root manifest rarely declares the Node.js version the project needs.
+    # The lockfile pins the exact dependency versions, so the engine
+    # constraints of those dependencies decide the runtime of the build.
+    node_constraints = [str(engines.get("node") or "")]
+    node_constraints.extend(_lockfile_node_constraints(root))
+    runtime_version = _resolve_node_version(node_constraints)
+    if runtime_version is None:
+        runtime_version = APPROVED_NODE_RELEASES[DEFAULT_NODE_MAJOR]
+        warnings.append(
+            "the declared Node.js version is outside the approved runtime policy"
+        )
 
     lock_name = next(
         (
@@ -505,6 +856,9 @@ def _detect_node(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | N
         "warnings": warnings,
         "evidence": evidence,
         "detected_files": [path.relative_to(root).as_posix() for path in packages],
+        # A manifest without a start script cannot serve traffic on its own. It
+        # is the frontend build input of another application runtime.
+        "has_start_script": "start" in scripts or "serve" in scripts,
         "score": confidence + 0.1,
     }
 
@@ -518,6 +872,11 @@ def _python_requirement_names(
     install_file = ""
     for filename in ("requirements.txt", "requirements-dev.txt"):
         for path in files.get(filename, []):
+            # Only a manifest of the project root describes the application.
+            # A requirements file of a subdirectory belongs to a helper or a
+            # test fixture of the repository, not to the deployed service.
+            if path.parent != root:
+                continue
             text = _read_text(path)
             if text:
                 detected.append(path.relative_to(root).as_posix())
@@ -531,6 +890,8 @@ def _python_requirement_names(
                 if match:
                     names.add(re.split(r"[<>=!~;\[]", match.group(1), maxsplit=1)[0].lower())
     for path in files.get("Pipfile", []):
+        if path.parent != root:
+            continue
         detected.append(path.relative_to(root).as_posix())
         try:
             data = _read_toml(path)
@@ -695,6 +1056,113 @@ def _detect_php(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | No
         "evidence": evidence,
         "detected_files": detected,
         "score": 0.98,
+    }
+
+
+def _laravel_framework_version(data: dict[str, Any]) -> str:
+    """Return the Laravel framework constraint of a Composer manifest."""
+    for key in ("require", "require-dev"):
+        section = data.get(key)
+        if not isinstance(section, dict):
+            continue
+        for name, constraint in section.items():
+            if str(name).lower() == "laravel/framework":
+                return str(constraint)
+    return ""
+
+
+def _detect_laravel(root: Path, files: dict[str, list[Path]]) -> dict[str, Any] | None:
+    """Detect a Laravel application.
+
+    A Laravel project is a PHP application whose HTTP entry point is the
+    front controller of its ``public`` directory.  A ``package.json`` beside
+    it describes the frontend asset build and is not a second application
+    runtime, so the PHP application is the runtime of the deployment.
+    """
+    composers = [path for path in files.get("composer.json", []) if path.parent == root]
+    if not composers:
+        return None
+    data = _read_json(composers[0])
+    if not data:
+        return None
+    framework = _laravel_framework_version(data)
+    if not framework:
+        return None
+    document_root = "public" if (root / "public").is_dir() else ""
+    if not document_root:
+        return None
+
+    require = data.get("require") if isinstance(data.get("require"), dict) else {}
+    php_constraints: list[str] = []
+    constraints = require.get("php")
+    if isinstance(constraints, str) and constraints.strip():
+        php_constraints.append(constraints)
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    platform = config.get("platform") if isinstance(config.get("platform"), dict) else {}
+    if isinstance(platform.get("php"), str) and platform["php"].strip():
+        php_constraints.append(platform["php"])
+    # The locked dependencies decide the PHP version the application really
+    # needs; the manifest of the project only declares what it was written for.
+    php_constraints.extend(_composer_php_constraints(root, files))
+    runtime_version = _resolve_php_version(php_constraints)
+    warnings: list[str] = []
+    if runtime_version is None:
+        runtime_version = "8.2.0"
+        warnings.append(
+            "the PHP version of the locked dependencies is outside the approved runtime policy"
+        )
+
+    dependencies = {str(name).lower() for name in require if str(name).lower() != "php"}
+    detected = [composers[0].relative_to(root).as_posix()]
+    if files.get("composer.lock"):
+        detected.append("composer.lock")
+
+    evidence: dict[str, Any] = {
+        "composer_json": True,
+        "document_root": document_root,
+        "laravel_framework": framework,
+    }
+
+    frontend_commands, node_version, has_frontend, has_build_script, frontend_warnings = (
+        _rust_frontend_metadata(root)
+    )
+    warnings.extend(frontend_warnings)
+    if has_frontend:
+        evidence["frontend_build"] = has_build_script
+
+    environment = {
+        "LOG_CHANNEL": "stderr",
+        "LOG_LEVEL": "info",
+        "CACHE_STORE": "file",
+        "SESSION_DRIVER": "file",
+        "QUEUE_CONNECTION": "sync",
+    }
+
+    return {
+        "runtime": "laravel",
+        "runtime_version": runtime_version,
+        "document_root": document_root,
+        "build_command": (
+            "composer install --no-dev --no-interaction --prefer-dist "
+            "--optimize-autoloader"
+        ),
+        "build_commands": [],
+        "frontend_build_commands": frontend_commands,
+        "deploy_commands": [],
+        "start_command": (
+            "php -S 0.0.0.0:8000 -t public /app/nexopanel-router.php"
+        ),
+        "node_version": node_version,
+        "container_port": 8000,
+        "health_check_path": "/",
+        "database": _infer_database(dependencies),
+        "mail": _infer_mail(dependencies),
+        "environment": environment,
+        "confidence": 0.94,
+        "warnings": warnings,
+        "evidence": evidence,
+        "detected_files": detected,
+        "score": 1.04,
     }
 
 
@@ -1102,7 +1570,9 @@ def _rust_frontend_metadata(
     package_json = _read_json(package_json_path)
     scripts = package_json.get("scripts") if isinstance(package_json.get("scripts"), dict) else {}
     engines = package_json.get("engines") if isinstance(package_json.get("engines"), dict) else {}
-    node_version = _version_from_constraint(str(engines.get("node", "")), "nodejs") or "22.18.0"
+    node_constraints = [str(engines.get("node") or "")]
+    node_constraints.extend(_lockfile_node_constraints(root))
+    node_version = _resolve_node_version(node_constraints) or APPROVED_NODE_RELEASES[DEFAULT_NODE_MAJOR]
     warnings: list[str] = []
 
     if (root / "package-lock.json").is_file() or (root / "npm-shrinkwrap.json").is_file():

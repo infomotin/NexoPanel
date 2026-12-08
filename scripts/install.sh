@@ -110,8 +110,24 @@ apt-get install -y -q \
   bind9 bind9-utils dnsutils \
   mariadb-server postgresql \
   pure-ftpd \
+  socat \
   ufw fail2ban \
   certbot python3 python3-venv python3-pip
+
+# The deployment plane builds the release images with Docker Compose.  Compose
+# uses Bake for its builds, and Bake needs the buildx plugin of the Docker CLI.
+# Without the plugin Compose falls back to its internal builder and reports a
+# warning for every release build.
+if command -v docker >/dev/null 2>&1; then
+  if ! docker buildx version >/dev/null 2>&1; then
+    if apt-cache show docker-buildx >/dev/null 2>&1; then
+      log "Installing docker-buildx..."
+      apt-get install -y -q docker-buildx || log "docker-buildx could not be installed"
+    else
+      log "docker-buildx is not in the repositories of this host - skipped"
+    fi
+  fi
+fi
 
 # The additional PHP versions of the hosting plane.  A version that is not in
 # the repositories of this host is reported, never installed from an unknown
@@ -287,6 +303,15 @@ PYEOF
 chown nexopanel:nexopanel "${NEXOPANEL_DATA}/panel.db"*
 
 # 8. Install systemd units (nexopanel-daemon.service & nexopanel.service)
+# The private gateway of the deployment plane and its forwarder for the
+# managed MariaDB server live outside of the repository as well, so an update
+# never leaves a deployment without a reachable database.
+for unit in nexopanel-deployment-gateway nexopanel-deployment-mariadb-gateway; do
+  if [[ -f "${NEXOPANEL_HOME}/scripts/systemd/${unit}.service" ]]; then
+    install -m 0644 "${NEXOPANEL_HOME}/scripts/systemd/${unit}.service" "/etc/systemd/system/${unit}.service"
+  fi
+done
+
 cat > /etc/systemd/system/nexopanel-daemon.service <<EOF
 [Unit]
 Description=NexoPanel Privileged Root Execution Daemon
@@ -350,7 +375,7 @@ log "Reloading systemd daemon..."
 systemctl daemon-reload
 
 log "Enabling system services (non-blocking)..."
-SERVICES=(nginx mariadb postgresql postfix dovecot named bind9 fail2ban pure-ftpd nexopanel-daemon nexopanel)
+SERVICES=(nginx mariadb postgresql postfix dovecot named bind9 fail2ban pure-ftpd nexopanel-daemon nexopanel nexopanel-deployment-gateway nexopanel-deployment-mariadb-gateway)
 for svc in "${SERVICES[@]}"; do
   timeout 5 systemctl enable "$svc" < /dev/null >/dev/null 2>&1 || true
 done
@@ -366,6 +391,8 @@ for svc in "${START_SERVICES[@]}"; do
 done
 
 log "Starting NexoPanel core services..."
+timeout 15 systemctl restart nexopanel-deployment-gateway >/dev/null 2>&1 || systemctl start --no-block nexopanel-deployment-gateway >/dev/null 2>&1 || true
+timeout 15 systemctl restart nexopanel-deployment-mariadb-gateway >/dev/null 2>&1 || systemctl start --no-block nexopanel-deployment-mariadb-gateway >/dev/null 2>&1 || true
 timeout 15 systemctl restart nexopanel-daemon >/dev/null 2>&1 || systemctl start --no-block nexopanel-daemon >/dev/null 2>&1 || true
 sleep 1
 timeout 15 systemctl restart nexopanel >/dev/null 2>&1 || systemctl start --no-block nexopanel >/dev/null 2>&1 || true

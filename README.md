@@ -175,6 +175,13 @@ route by a hash.
   plan — migrations, the framework caches, the storage link, the log level,
   the cache store, the session driver and the queue connection. The commands
   of the framework run before the deploy commands of the operator.
+* **Runtime detection.** The scanner reads the manifests of the project and
+  resolves the version of the runtime from the **lockfile**: a Node.js
+  application runs on the lowest approved release that satisfies the
+  `engines.node` of its locked packages, and a PHP or Laravel application runs
+  on the lowest approved release that satisfies the `require.php` of its
+  locked packages. A `package.json` beside a Laravel application is the
+  frontend build of the framework, not a competing Node.js application.
 * **Isolation.** Every release runs as a non-root user with a read-only root
   filesystem, no capabilities, a CPU/memory/PID ceiling, file-backed secrets
   and a project-scoped network. The source of the application never executes

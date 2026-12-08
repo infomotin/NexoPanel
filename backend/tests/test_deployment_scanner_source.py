@@ -17,7 +17,10 @@ from app.services.deployment_orchestrator import (
     _compose_document,
     _dockerfile,
     _entrypoint,
+    _laravel_deploy_commands,
+    _laravel_router,
     _managed_database_environment,
+    _runtime_command,
     _validate_effective_compose_policy,
     _validate_private_gateway_host,
     _validate_rust_plan_against_source,
@@ -26,6 +29,10 @@ from app.services.deployment_orchestrator import (
     _write_secret_files,
 )
 from app.services.deployment_scanner import (
+    _composer_php_constraints,
+    _lockfile_node_constraints,
+    _resolve_node_version,
+    _resolve_php_version,
     canonical_plan_hash,
     scan_source,
     validate_command,
@@ -281,7 +288,7 @@ def test_scan_source_detects_node_application(tmp_path: Path) -> None:
     plan = result["plan"]
 
     assert plan["runtime"] == "nodejs"
-    assert plan["runtime_version"] == "20.11.0"
+    assert plan["runtime_version"] == "20.20.2"
     assert plan["build_command"] == "npm run build"
     assert plan["start_command"] == "npm run start"
     assert plan["container_port"] == 3000
@@ -314,7 +321,7 @@ def test_scan_source_detects_php_application(tmp_path: Path) -> None:
     _write_json(
         tmp_path / "composer.json",
         {
-            "require": {"php": "^8.2", "laravel/framework": "^11.0"},
+            "require": {"php": "^8.2", "monolog/monolog": "^3.0"},
             "config": {"platform": {"php": "8.2.5"}},
         },
     )
@@ -330,6 +337,178 @@ def test_scan_source_detects_php_application(tmp_path: Path) -> None:
     assert plan["document_root"] == "public"
     assert plan["build_command"].startswith("composer install")
     assert plan["start_command"] == "php -S 0.0.0.0:8000 -t public"
+
+
+def test_scan_source_detects_laravel_application_with_frontend(tmp_path: Path) -> None:
+    _write_json(
+        tmp_path / "composer.json",
+        {
+            "require": {"php": "^8.3", "laravel/framework": "^13.17"},
+        },
+    )
+    _write_json(
+        tmp_path / "composer.lock",
+        {
+            "packages": [
+                {"name": "symfony/console", "require": {"php": ">=8.4.1"}},
+                {"name": "laravel/framework", "require": {"php": "^8.2|^8.3|^8.4"}},
+            ],
+        },
+    )
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "index.php").write_text("<?php", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {"scripts": {"build": "vite build"}},
+    )
+    _write_json(
+        tmp_path / "package-lock.json",
+        {
+            "packages": {
+                "": {},
+                "node_modules/vite": {"version": "8.4.0", "engines": {"node": "^20.19.0 || >=22.12.0"}},
+                "node_modules/undici": {"version": "8.14.0", "engines": {"node": ">=22.19.0"}},
+            }
+        },
+    )
+
+    result = scan_source(tmp_path)
+    plan = result["plan"]
+
+    # The application is a Laravel application, not a Node.js application. The
+    # package manifest beside it builds the frontend assets of the framework.
+    assert plan["runtime"] == "laravel"
+    # The locked dependencies need a newer PHP than the manifest declares.
+    assert plan["runtime_version"] == "8.4.28"
+    assert plan["document_root"] == "public"
+    assert plan["build_command"].startswith("composer install")
+    assert plan["frontend_build_commands"] == [
+        "npm ci --audit=false --fund=false",
+        "npm run build",
+    ]
+    # The locked dependencies need a newer Node.js than the manifest declares.
+    assert plan["node_version"] == "22.23.5"
+    assert plan["start_command"] == (
+        "php -S 0.0.0.0:8000 -t public /app/nexopanel-router.php"
+    )
+    assert plan["container_port"] == 8000
+    assert plan["secret_names"] == ["APP_KEY"]
+    assert plan["environment"]["LOG_CHANNEL"] == "stderr"
+    assert result["detection"]["confidence"] >= 0.9
+    assert result["detection"]["warnings"] == []
+    assert result["detection"]["evidence"]["laravel_framework"] == "^13.17"
+
+
+def test_scan_source_keeps_the_pinned_node_release(tmp_path: Path) -> None:
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "scripts": {"build": "vite build", "start": "node server.js"},
+            "engines": {"node": "22.12.0"},
+        },
+    )
+
+    result = scan_source(tmp_path)
+
+    assert result["plan"]["runtime_version"] == "22.12.0"
+
+
+def test_the_node_resolver_picks_the_lowest_accepted_approved_release() -> None:
+    # The alternatives of a range are joined with "||", so the range accepts
+    # every version from its lowest bound upwards.  The requirements of the
+    # dependencies are joined with "AND", so the highest bound decides.
+    assert _resolve_node_version(
+        ["^20.19.0 || >=22.12.0", ">=22.19.0", "^20.19.0 || ^22.12.0 || >=23"]
+    ) == "22.23.5"
+    assert _resolve_node_version([">= 18"]) == "18.20.8"
+    assert _resolve_node_version([">= 20", "< 21"]) == "20.20.2"
+    assert _resolve_node_version(["^22.12.0"]) == "22.23.5"
+    assert _resolve_node_version([]) == "24.23.0"
+    assert _resolve_node_version(["*"]) == "24.23.0"
+
+
+def test_the_node_resolver_keeps_an_exact_pin() -> None:
+    # A project that pins a release exactly keeps it - there is no approved
+    # patch release of that line.
+    assert _resolve_node_version(["22.12.0"]) == "22.12.0"
+
+
+def test_the_php_resolver_picks_the_lowest_accepted_approved_release() -> None:
+    assert _resolve_php_version(["^8.3", ">=8.4.1"]) == "8.4.28"
+    assert _resolve_php_version(["^8.2"]) == "8.2.29"
+    assert _resolve_php_version(["^8.1"]) == "8.1.33"
+    assert _resolve_php_version(["8.2 - 8.6"]) == "8.2.29"
+    assert _resolve_php_version(["~8.4.0 || ~8.5.0 || ~8.6.0"]) == "8.4.28"
+    assert _resolve_php_version([]) == "8.2.29"
+    # A release that is newer than every approved line has no image.
+    assert _resolve_php_version([">=8.5"]) is None
+
+
+def test_the_lockfile_declares_the_node_version_of_the_dependencies(
+    tmp_path: Path,
+) -> None:
+    _write_json(
+        tmp_path / "package-lock.json",
+        {
+            "packages": {
+                "": {"engines": {"node": ">=20"}},
+                "node_modules/vite": {
+                    "engines": {"node": "^20.19.0 || >=22.12.0"}
+                },
+                "node_modules/undici": {"engines": {"node": ">=22.19.0"}},
+                "node_modules/no-engines": {},
+            }
+        },
+    )
+
+    constraints = _lockfile_node_constraints(tmp_path)
+
+    assert ">=20" in constraints
+    assert "^20.19.0 || >=22.12.0" in constraints
+    assert ">=22.19.0" in constraints
+    assert _resolve_node_version(constraints) == "22.23.5"
+
+
+def test_the_composer_lockfile_declares_the_php_version_of_the_dependencies(
+    tmp_path: Path,
+) -> None:
+    _write_json(
+        tmp_path / "composer.lock",
+        {
+            "packages": [
+                {"name": "symfony/console", "require": {"php": ">=8.4.1"}},
+                {"name": "laravel/framework", "require": {"php": "^8.2|^8.3|^8.4"}},
+            ],
+            "packages-dev": [
+                {"name": "phpunit/phpunit", "require": {"php": ">=8.3"}},
+            ],
+        },
+    )
+
+    constraints = _composer_php_constraints(tmp_path, {"composer.lock": [tmp_path / "composer.lock"]})
+
+    assert ">=8.4.1" in constraints
+    assert "^8.2|^8.3|^8.4" in constraints
+    assert ">=8.3" in constraints
+    assert _resolve_php_version(constraints) == "8.4.28"
+
+
+def test_scan_source_ignores_a_requirements_file_of_a_subdirectory(
+    tmp_path: Path,
+) -> None:
+    helper = tmp_path / "tools"
+    helper.mkdir()
+    (helper / "requirements.txt").write_text("requests==2.32.0\n", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "scripts": {"build": "vite build", "start": "node server.js"},
+        },
+    )
+
+    result = scan_source(tmp_path)
+
+    assert result["plan"]["runtime"] == "nodejs"
 
 
 def test_scan_source_detects_generic_rust_with_frontend(tmp_path: Path) -> None:
@@ -370,7 +549,7 @@ default-run = "worker"
     assert plan["health_check_path"] == "/"
     assert plan["database"] == {"enabled": False, "engine": "mariadb"}
     assert plan["secret_names"] == []
-    assert plan["node_version"] == "22.18.0"
+    assert plan["node_version"] == "22.23.5"
     assert result["detection"]["evidence"]["cargo_lock"] is True
     assert result["detection"]["evidence"]["frontend_build_script"] is True
     assert not any(
@@ -1102,6 +1281,218 @@ def test_rust_deploy_commands_compose_and_dockerfile_are_safe() -> None:
     entrypoint = _entrypoint(plan.secret_names)
     assert 'export APP_KEY="$(cat "/run/secrets/APP_KEY")"' in entrypoint
     assert 'exec "$@"' in entrypoint
+
+
+def _valid_laravel_plan() -> dict:
+    return {
+        "runtime": "laravel",
+        "runtime_version": "8.4.28",
+        "document_root": "public",
+        "build_command": (
+            "composer install --no-dev --no-interaction --prefer-dist "
+            "--optimize-autoloader"
+        ),
+        "build_commands": [],
+        "frontend_build_commands": [
+            "npm ci --audit=false --fund=false",
+            "npm run build",
+        ],
+        "deploy_commands": [],
+        "start_command": (
+            "php -S 0.0.0.0:8000 -t public /app/nexopanel-router.php"
+        ),
+        "binary_name": "",
+        "cargo_features": [],
+        "node_version": "22.23.5",
+        "secret_names": ["APP_KEY"],
+        "container_port": 8000,
+        "health_check_path": "/",
+        "database": {"enabled": True, "engine": "mariadb"},
+        "mail": {"enabled": False, "mode": "local", "host": "", "port": 25, "username": ""},
+        "environment": {
+            "LOG_CHANNEL": "stderr",
+            "LOG_LEVEL": "info",
+            "CACHE_STORE": "file",
+            "SESSION_DRIVER": "file",
+            "QUEUE_CONNECTION": "sync",
+        },
+        "enable_tls": False,
+        "force_https": False,
+        "create_dns_record": False,
+    }
+
+
+def test_the_laravel_runtime_builds_the_frontend_assets_of_the_framework() -> None:
+    plan = DeploymentPlan.model_validate(_valid_laravel_plan())
+
+    dockerfile = _dockerfile(plan)
+    compose = _compose_document(
+        plan,
+        deployment_id=42,
+        job_id=8,
+        domain="app.example.com",
+        host_port=18_124,
+        secret_names=plan.secret_names,
+        environment={**plan.environment, "DB_HOST": "host.docker.internal"},
+    )
+    app = compose["services"]["app"]
+
+    # The frontend assets are built by a separate Node.js stage.
+    assert "FROM node:22.23.5-alpine AS frontend" in dockerfile
+    assert 'RUN ["npm","ci","--audit=false","--fund=false"]' in dockerfile
+    assert 'RUN ["npm","run","build"]' in dockerfile
+    assert "COPY --from=frontend --chown=www-data:www-data /app /app" in dockerfile
+    # The application itself runs on PHP.
+    assert "FROM php:8.4.28-cli-alpine" in dockerfile
+    assert "USER www-data" in dockerfile
+    assert "docker-php-ext-install" in dockerfile
+    assert "pdo_mysql" in dockerfile
+    # The reviewed build command is the composer install of the release.
+    assert 'RUN ["composer","install","--no-dev","--no-interaction","--prefer-dist","--optimize-autoloader"]' in dockerfile
+    # The front controller of the framework answers the requests.
+    assert (
+        'CMD ["php","-S","0.0.0.0:8000","-t","public","/app/nexopanel-router.php"]'
+        in dockerfile
+    )
+    assert app["command"] == [
+        "/app/nexopanel-entrypoint.sh",
+        "php",
+        "-S",
+        "0.0.0.0:8000",
+        "-t",
+        "public",
+        "/app/nexopanel-router.php",
+    ]
+    assert app["user"] == "www-data:www-data"
+    assert app["read_only"] is True
+    assert app["ports"] == ["127.0.0.1:18124:8000"]
+    # The writable directories of the framework are a named volume.
+    assert "app_storage:/app/storage" in app["volumes"]
+    assert app["environment"]["APP_DEBUG"] == "false"
+    assert app["environment"]["LOG_CHANNEL"] == "stderr"
+    assert app["environment"]["CACHE_STORE"] == "file"
+    assert "APP_KEY" not in app["environment"]
+
+    entrypoint = _entrypoint(plan.secret_names, plan.runtime)
+    assert 'export APP_KEY="$(cat "/run/secrets/APP_KEY")"' in entrypoint
+    assert "mkdir -p /app/storage/app/public" in entrypoint
+
+
+def test_the_laravel_runtime_runs_the_migrations_of_the_release() -> None:
+    plan = DeploymentPlan.model_validate(_valid_laravel_plan())
+
+    commands = _laravel_deploy_commands(plan)
+
+    assert commands == ["php artisan migrate --force"]
+
+
+def test_the_laravel_router_serves_the_files_of_the_document_root(
+    tmp_path: Path,
+) -> None:
+    router = tmp_path / "nexopanel-router.php"
+    router.write_text(_laravel_router(), encoding="utf-8")
+
+    # A static file of the document root is served by the server itself.
+    document_root = tmp_path / "public"
+    document_root.mkdir()
+    (document_root / "index.php").write_text("<?php echo 'front controller';", encoding="utf-8")
+    (document_root / "robots.txt").write_text("User-agent: *\n", encoding="utf-8")
+
+    script = (
+        "$_SERVER['DOCUMENT_ROOT'] = %s;"
+        "$_SERVER['REQUEST_URI'] = '/robots.txt';"
+        "$result = require %s;"
+        "var_export($result);"
+    ) % (
+        json.dumps(str(document_root)),
+        json.dumps(str(router)),
+    )
+
+    completed = subprocess.run(
+        ["php", "-r", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    if completed.returncode != 0:
+        pytest.skip(f"php is not available: {completed.stderr.strip()}")
+    # ``false`` tells the built-in server to serve the file itself.
+    assert completed.stdout.strip() == "false"
+
+    script = (
+        "$_SERVER['DOCUMENT_ROOT'] = %s;"
+        "$_SERVER['REQUEST_URI'] = '/attendance';"
+        "$result = require %s;"
+        "var_export($result);"
+    ) % (
+        json.dumps(str(document_root)),
+        json.dumps(str(router)),
+    )
+
+    completed = subprocess.run(
+        ["php", "-r", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    if completed.returncode != 0:
+        pytest.skip(f"php is not available: {completed.stderr.strip()}")
+    # Every other request is answered by the front controller of the framework.
+    assert "front controller" in completed.stdout
+
+
+def test_the_laravel_router_never_leaves_the_document_root(tmp_path: Path) -> None:
+    router = tmp_path / "nexopanel-router.php"
+    router.write_text(_laravel_router(), encoding="utf-8")
+
+    document_root = tmp_path / "public"
+    document_root.mkdir()
+    (document_root / "index.php").write_text("<?php echo 'front controller';", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+
+    script = (
+        "$_SERVER['DOCUMENT_ROOT'] = %s;"
+        "$_SERVER['REQUEST_URI'] = '/../secret.txt';"
+        "$result = require %s;"
+        "var_export($result);"
+    ) % (
+        json.dumps(str(document_root)),
+        json.dumps(str(router)),
+    )
+
+    completed = subprocess.run(
+        ["php", "-r", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    if completed.returncode != 0:
+        pytest.skip(f"php is not available: {completed.stderr.strip()}")
+    # The file outside of the document root is never served.
+    assert "secret" not in completed.stdout
+    assert "front controller" in completed.stdout
+
+
+def test_the_laravel_runtime_keeps_the_published_port_and_document_root() -> None:
+    raw_plan = _valid_laravel_plan()
+    raw_plan["container_port"] = 9123
+    raw_plan["document_root"] = "public"
+    raw_plan["start_command"] = "php -S 0.0.0.0:8000 -t public"
+
+    command = _runtime_command(DeploymentPlan.model_validate(raw_plan))
+
+    assert command == [
+        "php",
+        "-S",
+        "0.0.0.0:9123",
+        "-t",
+        "public",
+        "/app/nexopanel-router.php",
+    ]
 
 
 def test_rust_dockerfile_uses_conditional_frontend_stage() -> None:

@@ -443,6 +443,45 @@ always present and always valid. For a Laravel Rust source the scanner reads
 the drivers of the repository's `.env.example` and falls back to the stores
 that match the release.
 
+### The Laravel runtime
+
+`deployment_scanner.py` resolves the version of a runtime from the **lockfile**
+of the project, not from a hardcoded fallback:
+
+| Runtime | Source of the constraints | Resolver |
+|---|---|---|
+| Node.js | `packages[*].engines.node` of `package-lock.json` / `npm-shrinkwrap.json`, plus the `engines.node` of the root manifest | `_resolve_node_version` |
+| PHP / Laravel | the `require.php` of every package of `composer.lock` (`packages` and `packages-dev`), plus the `require.php` of the root `composer.json` | `_resolve_php_version` |
+
+The parser understands the range syntax of npm **and** of Composer: the `||`
+and `|` alternatives, the `^ ~ >= > <= < =` operators, bare and partial
+versions and hyphen ranges. A range joins its alternatives with "OR", so its
+lower bound is the **minimum** over the alternatives; the constraints of a
+project are joined with "AND", so the requirement is the **maximum** over the
+constraints. The resolver then picks the lowest **approved** release that
+satisfies every constraint (`APPROVED_NODE_RELEASES`, `APPROVED_PHP_RELEASES`).
+A project that pins an exact release keeps it; a project that needs a release
+that is newer than every approved line is refused.
+
+The runtime `laravel` identifies a PHP application of the Laravel framework.
+`_detect_laravel` recognises it through the `laravel/framework` dependency of
+the root `composer.json`; the generic PHP detection describes the same
+application and is therefore not reported as an alternative. A root
+`package.json` beside a Laravel application is the frontend build of the
+framework, not a competing Node.js application.
+
+The orchestrator builds such a release with `_laravel_dockerfile`: a Node.js
+stage that runs the frontend build commands, and a PHP stage that carries the
+extensions of the framework, installs the Composer dependencies and serves the
+document root. The requests are answered by `_laravel_router`, the
+front-controller router of the panel: it serves the static files of the
+document root itself and hands every other request to `public/index.php`.
+
+The `APP_KEY` of the framework is generated as `base64:<32 random bytes>`,
+stored in the encrypted secret store and delivered as a secret file. The
+migrations of the release run with `php artisan migrate --force` before the
+release serves traffic.
+
 The details are in
 [`automated-deployment-architecture.md`](./automated-deployment-architecture.md).
 

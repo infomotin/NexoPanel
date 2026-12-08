@@ -188,10 +188,51 @@ Supported application runtimes are:
 | Node.js | root `package.json` and lockfile/package-manager conventions | port `3000`, health `/` |
 | Python | root `pyproject.toml`, `requirements*.txt`, or `Pipfile` plus framework/dependency conventions | port `8000`, health `/` |
 | PHP | root `composer.json` and optional `public/` root | port `8000`, health `/` |
+| Laravel | root `composer.json` requiring `laravel/framework`, plus the `public/` root | port `8000`, health `/` |
 | Rust | root `Cargo.toml` | port `3000`, health `/` |
 | Laravel Rust | root `Cargo.toml` containing the `laravel-rust` dependency | port `3000`, health `/up` |
 
-A root `package.json` beside a Rust manifest is treated as a frontend build input rather than a competing Node.js application.
+A root `package.json` beside a Rust manifest or beside a Laravel application is treated as a frontend build input rather than a competing Node.js application.
+
+### 5.0 Version resolution
+
+The version of a runtime is never guessed from a hardcoded fallback when the
+project declares one. The scanner reads the constraints of the *locked*
+dependencies, because the lockfile pins the exact release of every dependency
+and those releases declare the runtime they really need:
+
+- **Node.js** — every `packages[*].engines.node` of `package-lock.json` /
+  `npm-shrinkwrap.json`, plus the `engines.node` of the root manifest. The
+  range syntax of npm is supported: `||` alternatives, the `^ ~ >= > <= < =`
+  operators, bare and partial versions and hyphen ranges.
+- **PHP** — the `require.php` constraint of every package of
+  `composer.lock` (both `packages` and `packages-dev`), plus the
+  `require.php` of the root `composer.json`. The range syntax of Composer is
+  supported, including the `|` alternative operator.
+
+A range that joins its alternatives with `||` accepts every version from its
+*lowest* accepted bound upwards, so the lower bound of a range is the minimum
+over its alternatives. The constraints of a project are joined with "AND", so
+the requirement of the project is the *maximum* over its constraints.
+
+The resolver then picks the lowest approved release that satisfies every
+constraint. The approved releases are the newest published patch release of
+every supported line:
+
+| Line | Node.js | PHP |
+|---|---|---|
+| 18 / 8.1 | `18.20.8` | `8.1.33` |
+| 20 / 8.2 | `20.20.2` | `8.2.29` |
+| 22 / 8.3 | `22.23.5` | `8.3.37` |
+| 24 / 8.4 | `24.23.0` | `8.4.28` |
+| 26 | `26.14.0` | — |
+
+A project that pins an exact release keeps that release, because no approved
+patch release exists for it. A project that declares no usable constraint
+falls back to the newest approved line (Node.js `24`, PHP `8.2`). A project
+that needs a release that is newer than every approved line is **refused**:
+the deployment fails closed instead of running on an image that does not
+exist or on a release with known incompatibilities.
 
 ### 5.1 Canonical plan fields
 
@@ -238,10 +279,41 @@ The validator enforces these important cross-field rules:
 - Environment names are valid uppercase identifiers and may not replace runtime-owned variables such as `PORT`, `APP_URL`, `HOST`, `PATH`, `RUSTUP_TOOLCHAIN`, or `SERVER_PORT`.
 - A Rust plan has exactly one `cargo build --release` build command and a source-derived binary name.
 - A Rust frontend stage requires an approved Node.js version.
+- A Laravel plan requires a Node.js version whenever it has frontend build commands, forbids the Rust-specific fields, and requires a document root.
 - A Laravel Rust plan is pinned to container port `3000` and the `/up` health path; the backend rejects any other value.
 - Laravel Rust with a managed PostgreSQL database requires the `database-postgres` Cargo feature; MariaDB/MySQL requires `database-mysql`.
 
-### 5.2 Rust and Laravel Rust contract
+### 5.2 The Laravel contract
+
+A Laravel application is a PHP application that owns a frontend build. The
+runtime `laravel` identifies it unambiguously, so the plan requires the
+`APP_KEY` secret of the framework and the orchestrator builds the release with
+the Laravel image builder.
+
+The release image of a Laravel application has two stages:
+
+- a **Node.js stage** (`node:<node_version>-alpine`) that runs the frontend
+  build commands — `npm ci` and the build script of the project — and produces
+  the compiled assets of the framework;
+- a **PHP stage** (`php:<runtime_version>-cli-alpine`) that carries the
+  extensions the framework needs (`bcmath exif gd intl opcache pcntl
+  pdo_mysql pdo_pgsql zip`), installs the Composer dependencies and serves the
+  document root with the built-in server of PHP.
+
+The PHP stage runs as `www-data`, the root filesystem is read-only, and the
+writable directories of the framework (`/app/storage`, `/app/data`) are named
+volumes. The release is served through the front-controller router of the
+panel (`/app/nexopanel-router.php`): the router serves the static files of the
+document root itself and hands every other request to `public/index.php`. A
+path that leaves the document root is never resolved.
+
+The `APP_KEY` of the framework is generated as `base64:<32 random bytes>`,
+stored in the encrypted secret store and delivered to the container as a secret
+file. It is never returned by the API. The migrations of the release run with
+`php artisan migrate --force` before the release serves traffic, when the
+plan has a database.
+
+### 5.3 Rust and Laravel Rust contract
 
 For a root Cargo package, the scanner:
 
@@ -329,7 +401,7 @@ An SMTP password is operator-supplied encrypted secret material, commonly under 
 
 The generated Laravel Rust Compose service has a 30-second stop grace period. Generic Rust receives `APP_ENV`, `APP_URL`, the approved `PORT`, and `HOST=::` as its IPv6-capable listener hint; Laravel Rust additionally receives the native `SERVER_PORT`/`SERVER_HOST` pair.
 
-### 5.3 Docker image generation
+### 5.4 Docker image generation
 
 Rust images are multi-stage and non-root:
 
@@ -444,7 +516,7 @@ Each job has a unique project name, project-scoped network, image tag, and relea
 - `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`;
 - no privileged mode, host PID/IPC/network namespace, devices, `volumes_from`, or Compose `extends`;
 - exactly one published port bound to `127.0.0.1` and forwarding the approved container port;
-- named `app_data` and, for Laravel Rust, `app_storage` volumes;
+- named `app_data` and, for Laravel Rust and Laravel, `app_storage` volumes;
 - CPU, memory, and PID ceilings;
 - a bounded `/tmp` tmpfs;
 - bounded local container logging;
@@ -487,7 +559,19 @@ The application container reaches the database through an administrator-managed,
 
 The module does not itself install a database forwarder, NAT gateway, or dedicated bridge network. The administrator must provide and secure that gateway and ensure the configured database account host is correct. There is no public-listener fallback.
 
-The managed password and `DATABASE_URL` are delivered through Docker secret files. `DATABASE_URL` uses `mysql://` for MariaDB/MySQL and `postgresql://` for PostgreSQL. Laravel Rust is the one exception: it addresses the managed MariaDB server with `mariadb://` so the framework emits MariaDB-specific SQL, and it receives no `DB_CONNECTION` value because that variable names a connection rather than a driver.
+The installation provisions the private gateway of the deployment plane
+(`scripts/systemd/nexopanel-deployment-gateway.service`), which assigns
+`10.77.0.1/32` to the loopback interface, and the forwarder of the managed
+MariaDB server (`scripts/systemd/nexopanel-deployment-mariadb-gateway.service`),
+which publishes `10.77.0.1:3306` and forwards to `127.0.0.1:3306`. The
+MariaDB server itself keeps listening on the loopback interface only, so it is
+never reachable from a public network; the forwarder connects from the
+loopback interface, so the `localhost` grant of the application account still
+matches. The installer and the updater refresh both units, so a deployment
+always reaches its managed database. PostgreSQL already listens on the
+private gateway address.
+
+The managed password and `DATABASE_URL` are delivered through Docker secret files. `DATABASE_URL` uses `mysql://` for MariaDB/MySQL and `postgresql://` for PostgreSQL. Laravel Rust is the one exception: it addresses the managed MariaDB server with `mariadb://` so the framework emits MariaDB-specific SQL, and it receives no `DB_CONNECTION` value because that variable names a connection rather than a driver. A Laravel application addresses the managed server with `DB_CONNECTION=mysql`.
 
 ### 10.2 Mail gateway
 

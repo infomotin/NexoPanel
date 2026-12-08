@@ -694,6 +694,10 @@
                   <option v-if="reviewPlan.runtime === 'php'" value="8.2" />
                   <option v-if="reviewPlan.runtime === 'php'" value="8.3" />
                   <option v-if="reviewPlan.runtime === 'php'" value="8.4" />
+                  <option v-if="reviewPlan.runtime === 'laravel'" value="8.1" />
+                  <option v-if="reviewPlan.runtime === 'laravel'" value="8.2" />
+                  <option v-if="reviewPlan.runtime === 'laravel'" value="8.3" />
+                  <option v-if="reviewPlan.runtime === 'laravel'" value="8.4" />
                   <option v-if="isRustRuntime" value="stable" />
                   <option v-if="isRustRuntime" value="1.99" />
                 </datalist>
@@ -709,26 +713,26 @@
               <input v-model.trim="reviewPlan.document_root" class="np-input font-mono" placeholder="public" :disabled="!canEditPlan" />
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div v-if="!isRustRuntime">
+              <div v-if="!isRustRuntime" class="space-y-2">
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Build command</label>
                 <input v-model.trim="reviewPlan.build_command" class="np-input font-mono" placeholder="npm run build" :disabled="!canEditPlan" />
-              </div>
-              <div v-else class="space-y-2">
-                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Frontend build commands (one per line)</label>
-                <textarea
-                  :value="reviewPlan.frontend_build_commands.join('\n')"
-                  rows="3"
-                  class="np-input font-mono"
-                  placeholder="npm ci --audit=false --fund=false"
-                  :disabled="!canEditPlan"
-                  @input="setCommandList('frontend_build_commands', $event)"
-                />
-                <p class="text-[10px] text-slate-500">Commands run in the listed order in the frontend stage, before the Cargo release build.</p>
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Start command</label>
                 <input v-model.trim="reviewPlan.start_command" class="np-input font-mono" :placeholder="isRustRuntime ? '/app/bin/application' : 'npm start'" :disabled="!canEditPlan" />
               </div>
+            </div>
+            <div v-if="isRustRuntime || isLaravelRuntime" class="space-y-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Frontend build commands (one per line)</label>
+              <textarea
+                :value="reviewPlan.frontend_build_commands.join('\n')"
+                rows="3"
+                class="np-input font-mono"
+                placeholder="npm ci --audit=false --fund=false"
+                :disabled="!canEditPlan"
+                @input="setCommandList('frontend_build_commands', $event)"
+              />
+              <p class="text-[10px] text-slate-500">Commands run in the listed order in the frontend stage of the image, before the application build.</p>
             </div>
             <div v-if="isRustRuntime" class="space-y-2">
               <label class="block text-[11px] font-semibold text-slate-600 mb-1">Cargo build command</label>
@@ -746,7 +750,7 @@
                 :value="reviewPlan.deploy_commands.join('\n')"
                 rows="3"
                 class="np-input font-mono"
-                :placeholder="isLaravelRust ? '/app/bin/application migrate --force' : 'Optional one-shot command'"
+                :placeholder="isLaravelRust ? '/app/bin/application migrate --force' : (isLaravelRuntime ? 'php artisan migrate --force' : 'Optional one-shot command')"
                 :disabled="!canEditPlan"
                 @input="setCommandList('deploy_commands', $event)"
               />
@@ -779,6 +783,15 @@
                 </div>
               </div>
               <p class="text-[10px] text-slate-500">The Rust toolchain, binary name, and Cargo features are source-derived and read-only. The Node.js frontend build version is operator-editable.</p>
+            </div>
+            <div v-if="isLaravelRuntime" class="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-[11px] font-semibold text-slate-600 mb-1">Node.js build version</label>
+                  <input v-model.trim="reviewPlan.node_version" class="np-input font-mono" placeholder="24.23.0" :disabled="!canEditPlan" />
+                </div>
+              </div>
+              <p class="text-[10px] text-slate-500">The frontend assets of the application are built by a separate Node.js stage of the image. The PHP runtime serves the public directory of the framework.</p>
             </div>
           </section>
 
@@ -1156,18 +1169,19 @@ import {
 import { useAuthStore } from '~/stores/auth'
 import type { DeploymentConsoleLine, DeploymentLogStream, DeploymentStatus, DeploymentTerminalStatus } from '~/composables/useDeploymentStream'
 
-type Runtime = 'nodejs' | 'python' | 'php' | 'rust' | 'laravel-rust'
+type Runtime = 'nodejs' | 'python' | 'php' | 'laravel' | 'rust' | 'laravel-rust'
 type DatabaseEngine = 'mariadb' | 'postgresql'
 type MailMode = 'local' | 'smtp'
 type CredentialKind = 'pat' | 'ssh_key'
 type DeploymentId = number | string
 type CommandListKey = 'build_commands' | 'frontend_build_commands' | 'deploy_commands'
 
-const SUPPORTED_RUNTIMES: Runtime[] = ['nodejs', 'python', 'php', 'rust', 'laravel-rust']
+const SUPPORTED_RUNTIMES: Runtime[] = ['nodejs', 'python', 'php', 'laravel', 'rust', 'laravel-rust']
 const RUNTIME_LABELS: Record<Runtime, string> = {
   nodejs: 'Node.js',
   python: 'Python',
   php: 'PHP',
+  laravel: 'Laravel',
   rust: 'Rust',
   'laravel-rust': 'Laravel Rust',
 }
@@ -1175,6 +1189,7 @@ const RUNTIME_VERSION_PATTERNS: Record<Runtime, RegExp> = {
   nodejs: /^(?:18|20|22|24|26)(?:\.\d+){0,2}$/,
   python: /^3\.(?:9|1[0-9])(?:\.\d+){0,2}$/,
   php: /^8\.[1-4](?:\.\d+){0,2}$/,
+  laravel: /^8\.[1-4](?:\.\d+){0,2}$/,
   rust: /^(?:stable|1\.\d+(?:\.\d+){0,2})$/,
   'laravel-rust': /^(?:stable|1\.\d+(?:\.\d+){0,2})$/,
 }
@@ -1474,6 +1489,10 @@ const availableRuntimeOptions = computed<Runtime[]>(() => {
     // manifest beside Rust is a frontend build input, not an alternative app.
     if (runtime === 'rust' || runtime === 'laravel-rust') continue
     if ((selected === 'rust' || selected === 'laravel-rust') && runtime === 'nodejs') continue
+    // The frontend assets of a Laravel application are built by a separate
+    // stage of the image.  A Node.js manifest beside it is not an alternative
+    // application runtime.
+    if (selected === 'laravel' && runtime === 'nodejs') continue
 
     options.add(runtime as Runtime)
   }
@@ -1481,6 +1500,7 @@ const availableRuntimeOptions = computed<Runtime[]>(() => {
 })
 const isRustRuntime = computed(() => reviewPlan.runtime === 'rust' || reviewPlan.runtime === 'laravel-rust')
 const isLaravelRust = computed(() => reviewPlan.runtime === 'laravel-rust')
+const isLaravelRuntime = computed(() => reviewPlan.runtime === 'laravel')
 // A certificate is issued for a name that is reachable on the standard HTTP
 // port.  A route under a server address or on a port of its own cannot
 // receive one.
@@ -1609,9 +1629,10 @@ function defaultHealthCheckPath(runtime: Runtime): string {
 
 function defaultRuntimeVersion(runtime: Runtime): string {
   const versions: Record<Runtime, string> = {
-    nodejs: '20.11.0',
+    nodejs: '24.23.0',
     python: '3.11.0',
-    php: '8.2.0',
+    php: '8.2.29',
+    laravel: '8.2.29',
     rust: 'stable',
     'laravel-rust': 'stable',
   }
@@ -1619,7 +1640,7 @@ function defaultRuntimeVersion(runtime: Runtime): string {
 }
 
 function defaultContainerPort(runtime: Runtime): number {
-  return runtime === 'python' || runtime === 'php' ? 8000 : 3000
+  return runtime === 'python' || runtime === 'php' || runtime === 'laravel' ? 8000 : 3000
 }
 
 function defaultStartCommand(runtime: Runtime): string {
@@ -1627,6 +1648,7 @@ function defaultStartCommand(runtime: Runtime): string {
     nodejs: 'npm run start',
     python: 'python main.py',
     php: 'php -S 0.0.0.0:8000',
+    laravel: 'php -S 0.0.0.0:8000 -t public /app/nexopanel-router.php',
     rust: '/app/bin/application',
     'laravel-rust': '/app/bin/application',
   }
@@ -1883,7 +1905,7 @@ function canonicalSecretNames(
     names.add('DB_PASSWORD')
     names.add('DATABASE_URL')
   }
-  if (runtime === 'laravel-rust') names.add('APP_KEY')
+  if (runtime === 'laravel' || runtime === 'laravel-rust') names.add('APP_KEY')
   return Array.from(names).sort()
 }
 
@@ -1907,7 +1929,7 @@ function removeMaskedEnvironmentRows(names: string[]) {
 function clearIncompatibleMaskedEnvironment(runtime: Runtime, databaseEnabled: boolean) {
   const staleNames: string[] = []
   if (!databaseEnabled) staleNames.push('DB_PASSWORD', 'DATABASE_URL')
-  if (runtime !== 'laravel-rust') staleNames.push('APP_KEY')
+  if (runtime !== 'laravel' && runtime !== 'laravel-rust') staleNames.push('APP_KEY')
   removeMaskedEnvironmentRows(staleNames)
 }
 
@@ -2035,8 +2057,12 @@ function onRuntimeChanged() {
     ? detected.build_command
     : (runtime === 'nodejs'
         ? 'npm run build'
-        : (runtime === 'python' ? 'pip install .' : 'composer install --no-dev --optimize-autoloader'))
-  reviewPlan.document_root = sameDetectedRuntime ? detected.document_root : (runtime === 'php' ? 'public' : '')
+        : (runtime === 'python'
+            ? 'pip install .'
+            : 'composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader'))
+  reviewPlan.document_root = sameDetectedRuntime
+    ? detected.document_root
+    : ((runtime === 'php' || runtime === 'laravel') ? 'public' : '')
   reviewPlan.database = sameDetectedRuntime
     ? { ...detected.database }
     : { enabled: false, engine: 'mariadb' }

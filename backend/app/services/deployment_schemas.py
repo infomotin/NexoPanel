@@ -18,6 +18,8 @@ RUNTIME_VERSIONS = {
     "nodejs": re.compile(r"^(?:18|20|22|24|26)(?:\.\d+){0,2}$"),
     "python": re.compile(r"^3\.(?:9|1[0-9])(?:\.\d+){0,2}$"),
     "php": re.compile(r"^8\.[1-4](?:\.\d+){0,2}$"),
+    # A Laravel application runs on the PHP runtime of the framework.
+    "laravel": re.compile(r"^8\.[1-4](?:\.\d+){0,2}$"),
     # Generic Rust applications may use any current 1.x release.  Laravel Rust
     # itself requires Rust 1.99 or newer and is checked in the plan validator.
     "rust": re.compile(r"^(?:stable|1\.\d+(?:\.\d+){0,2})$"),
@@ -103,7 +105,9 @@ def canonical_deployment_secret_names(
     names = {name for name in environment if is_secret_environment_name(name)}
     if database_enabled:
         names.update({"DB_PASSWORD", "DATABASE_URL"})
-    if runtime == "laravel-rust":
+    if runtime in {"laravel", "laravel-rust"}:
+        # The framework encrypts its cookies and its sessions with this key.
+        # It is generated once and reused on later releases.
         names.add("APP_KEY")
     return sorted(names)
 
@@ -224,7 +228,7 @@ class DeploymentPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    runtime: Literal["nodejs", "python", "php", "rust", "laravel-rust"]
+    runtime: Literal["nodejs", "python", "php", "laravel", "rust", "laravel-rust"]
     runtime_version: str = Field(min_length=1, max_length=16)
     document_root: str = Field(default="", max_length=512)
     # ``build_command`` is retained for the established single-command
@@ -412,6 +416,25 @@ class DeploymentPlan(BaseModel):
                 raise ValueError(
                     "A Rust build with frontend commands requires a Node.js version"
                 )
+
+        if self.runtime == "laravel":
+            # The frontend assets of a Laravel application are built by a
+            # separate Node.js stage of the image.  The reviewed plan names the
+            # Node.js release of that stage.
+            if self.frontend_build_commands and not self.node_version:
+                raise ValueError(
+                    "A Laravel application with frontend commands requires a Node.js version"
+                )
+            if self.binary_name:
+                raise ValueError("A Laravel application does not build a binary")
+            if self.cargo_features:
+                raise ValueError("A Laravel application does not use Cargo features")
+            if self.build_commands:
+                raise ValueError(
+                    "A Laravel application uses the build_command and the frontend commands"
+                )
+            if not self.document_root:
+                raise ValueError("A Laravel application requires its public document root")
 
         if self.runtime == "laravel-rust":
             if self.runtime_version != "stable":

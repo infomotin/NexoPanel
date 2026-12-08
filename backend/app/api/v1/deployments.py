@@ -304,9 +304,10 @@ def _detected_plan(result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, An
         # deployment cannot be created with an image tag that the policy does
         # not allow.
         fallback_versions = {
-            "nodejs": "20.11.0",
+            "nodejs": "24.23.0",
             "python": "3.11.0",
-            "php": "8.2.0",
+            "php": "8.2.29",
+            "laravel": "8.2.29",
             "rust": "stable",
             "laravel-rust": "stable",
         }
@@ -1148,7 +1149,7 @@ async def update_deployment_plan(
         for name in ("DATABASE_URL", "DB_PASSWORD"):
             if effective_environment.get(name) == "********":
                 effective_environment.pop(name, None)
-    if previous_runtime == "laravel-rust" and body.plan.runtime != "laravel-rust":
+    if previous_runtime in {"laravel", "laravel-rust"} and body.plan.runtime != previous_runtime:
         if effective_environment.get("APP_KEY") == "********":
             effective_environment.pop("APP_KEY", None)
     canonical_secret_names = canonical_deployment_secret_names(

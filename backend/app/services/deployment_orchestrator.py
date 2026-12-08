@@ -122,7 +122,7 @@ def _runtime_image(runtime: str, version: str) -> str:
         return f"node:{version}-alpine"
     if runtime == "python":
         return f"python:{version}-slim"
-    if runtime == "php":
+    if runtime in {"php", "laravel"}:
         return f"php:{version}-cli-alpine"
     if runtime in {"rust", "laravel-rust"}:
         # The builder starts from the current stable 1.x image. A repository
@@ -275,11 +275,116 @@ CMD ["/app/bin/{plan.binary_name}"]
 """
 
 
+def _laravel_dockerfile(plan: DeploymentPlan) -> str:
+    """Generate the image of a Laravel application.
+
+    A Laravel application is a PHP application whose frontend assets are built
+    by a separate Node.js stage.  The PHP runtime serves the public directory
+    of the framework, and the front controller of the framework answers every
+    request that is not a static file.
+    """
+    image = _runtime_image(plan.runtime, plan.runtime_version)
+    document_root = plan.document_root or "public"
+
+    frontend_stage = ""
+    builder_copy = "COPY --chown=www-data:www-data . ."
+    if plan.frontend_build_commands:
+        if not plan.node_version:
+            raise DeploymentOrchestrationError(
+                "The Laravel frontend build requires an approved Node.js version"
+            )
+        frontend_image = f"node:{plan.node_version}-alpine"
+        frontend_build = "\n".join(
+            _docker_exec(command) for command in plan.frontend_build_commands
+        )
+        frontend_stage = f"""FROM {frontend_image} AS frontend
+WORKDIR /app
+COPY --chown=node:node . .
+# The work directory itself belongs to root, so the build user could not
+# create the node_modules directory of the project.
+RUN chown node:node /app
+USER node
+{frontend_build}
+RUN rm -rf /app/node_modules
+
+"""
+        builder_copy = "COPY --from=frontend --chown=www-data:www-data /app /app"
+
+    build_command = plan.build_command.strip()
+    if build_command:
+        dependency_step = _docker_exec(build_command)
+    else:
+        dependency_step = (
+            "RUN if [ -f composer.json ]; then composer install --no-dev "
+            "--no-interaction --prefer-dist --optimize-autoloader; fi"
+        )
+
+    return f"""# syntax=docker/dockerfile:1.7
+{frontend_stage}FROM {image}
+RUN apk add --no-cache --virtual .build-deps $PHPIZE_DEPS icu-dev libpq-dev \\
+        libpng-dev libjpeg-turbo-dev freetype-dev libwebp-dev libzip-dev \\
+    && docker-php-ext-install -j$(nproc) bcmath exif gd intl opcache pcntl \\
+        pdo_mysql pdo_pgsql zip \\
+    && apk add --no-cache icu-libs libjpeg-turbo libpng libpq libwebp libzip unzip \\
+    && apk del .build-deps
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+WORKDIR /app
+ENV HOME=/tmp \\
+    COMPOSER_HOME=/tmp/composer \\
+    COMPOSER_ALLOW_SUPERUSER=0 \\
+    PHP_CLI_SERVER_WORKERS=4
+{builder_copy}
+# The work directory itself belongs to root, so the build user could not
+# create the vendor directory or the writable directories of the framework.
+RUN mkdir -p /app/data /app/storage/app/public /app/storage/framework/cache \\
+        /app/storage/framework/sessions /app/storage/framework/views \\
+        /app/storage/logs \\
+    && chown -R www-data:www-data /app/data /app/storage /app/public \\
+    && chown www-data:www-data /app \\
+    && if [ ! -e /app/public/storage ] && [ ! -L /app/public/storage ]; \\
+        then ln -s /app/storage/app/public /app/public/storage; fi
+USER www-data
+{dependency_step}
+EXPOSE {plan.container_port}
+CMD ["php","-S","0.0.0.0:{plan.container_port}","-t","{document_root}","/app/nexopanel-router.php"]
+"""
+
+
+def _laravel_router() -> str:
+    """Return the front controller router of the PHP built-in server.
+
+    The router is part of the panel, not of the application.  It serves the
+    static files of the document root and hands every other request to the
+    front controller of the framework.  A path that leaves the document root
+    is never resolved.
+    """
+    return """<?php
+// The front controller router of the NexoPanel deployment runtime.
+$public = rtrim($_SERVER['DOCUMENT_ROOT'] ?? '/app/public', '/');
+$uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+$path = is_string($uri) ? urldecode($uri) : '/';
+$candidate = realpath($public . $path);
+if (
+    $candidate !== false
+    && is_file($candidate)
+    && str_starts_with($candidate, $public . '/')
+) {
+    // A static file of the document root is served by the server itself.
+    return false;
+}
+$_SERVER['SCRIPT_NAME'] = '/index.php';
+$_SERVER['SCRIPT_FILENAME'] = $public . '/index.php';
+require $public . '/index.php';
+"""
+
+
 def _dockerfile(plan: DeploymentPlan) -> str:
     """Generate a minimal runtime image with non-root build and execution."""
     image = _runtime_image(plan.runtime, plan.runtime_version)
     if plan.runtime in {"rust", "laravel-rust"}:
         return _rust_dockerfile(plan)
+    if plan.runtime == "laravel":
+        return _laravel_dockerfile(plan)
 
     if plan.runtime == "nodejs":
         build = f"{_docker_exec(plan.build_command)}\n" if plan.build_command else ""
@@ -352,7 +457,7 @@ def _entrypoint(secret_names: list[str], runtime: str = "") -> str:
                 "fi",
             ]
         )
-    if runtime == "laravel-rust":
+    if runtime in {"laravel", "laravel-rust"}:
         # The storage directory of the release is a volume. Its content comes
         # from the image of the first deployment, so the writable directories
         # of the framework are created on every start. A volume that cannot
@@ -482,7 +587,7 @@ def _runtime_command(plan: DeploymentPlan) -> list[str]:
     command = shlex.split(plan.start_command)
     if not command:
         raise DeploymentOrchestrationError("The start command may not be empty")
-    if plan.runtime == "php" and command[0] == "php" and "-S" in command:
+    if plan.runtime in {"php", "laravel"} and command[0] == "php" and "-S" in command:
         server_index = command.index("-S")
         if server_index + 1 >= len(command):
             raise DeploymentOrchestrationError(
@@ -505,6 +610,12 @@ def _runtime_command(plan: DeploymentPlan) -> list[str]:
                 command[index + 1] = plan.document_root
             else:
                 command.extend(["-t", plan.document_root])
+        if plan.runtime == "laravel":
+            # The front controller router of the panel answers every request
+            # that is not a static file of the document root.
+            router = "/app/nexopanel-router.php"
+            if router not in command:
+                command.append(router)
     elif plan.runtime == "python":
         if "--port" in command:
             index = command.index("--port")
@@ -1093,10 +1204,17 @@ def _laravel_deploy_commands(plan: DeploymentPlan) -> list[str]:
     command either.  The release therefore runs the migrations and clears
     the application cache; the storage link is part of the image.
     """
+    commands: list[str] = []
+    if plan.runtime == "laravel":
+        # The framework of a Laravel application migrates the database of the
+        # release before it serves traffic.  The command is part of the
+        # reviewed runtime contract, so the approval covers it.
+        if plan.database.enabled:
+            commands.append("php artisan migrate --force")
+        return commands
     if plan.runtime != "laravel-rust":
         return []
     binary = plan.binary_name or "application"
-    commands: list[str] = []
     if plan.laravel.run_migrations and plan.database.enabled:
         commands.append(f"/app/bin/{binary} migrate --force")
     if plan.laravel.optimize and _laravel_cache_can_be_cleared(plan):
@@ -1156,6 +1274,11 @@ def _compose_document(
         compose_environment["HOST"] = "::"
     elif plan.runtime != "laravel-rust":
         compose_environment["HOST"] = "0.0.0.0"
+    if plan.runtime == "laravel":
+        # The framework refuses to start without an application key and it
+        # writes its diagnostics to the log of the container.  Both values are
+        # system owned, so the reviewed plan cannot weaken them.
+        compose_environment["APP_DEBUG"] = "false"
     if plan.runtime == "laravel-rust":
         compose_environment.update(
             {
@@ -1183,7 +1306,7 @@ def _compose_document(
     volume_definitions: dict[str, dict[str, str]] = {
         "app_data": {"name": f"np_dep_{deployment_id}_data"}
     }
-    if plan.runtime == "laravel-rust":
+    if plan.runtime in {"laravel", "laravel-rust"}:
         service_volumes.append("app_storage:/app/storage")
         volume_definitions["app_storage"] = {"name": f"np_dep_{deployment_id}_storage"}
 
@@ -1197,6 +1320,7 @@ def _compose_document(
                     "nodejs": "node:node",
                     "python": "app:app",
                     "php": "www-data:www-data",
+                    "laravel": "www-data:www-data",
                     "rust": "app:app",
                     "laravel-rust": "app:app",
                 }[plan.runtime],
@@ -1543,7 +1667,10 @@ def _managed_database_environment(
         "DB_USERNAME": db_user,
     }
     if runtime != "laravel-rust":
-        environment["DB_CONNECTION"] = engine
+        # The framework of a Laravel application knows a ``mysql`` connection
+        # that speaks the protocol of the managed MariaDB server.  The name of
+        # the connection is part of the framework, so the driver name is used.
+        environment["DB_CONNECTION"] = "mysql" if runtime == "laravel" else engine
     scheme = (
         "mariadb"
         if engine == "mariadb" and runtime == "laravel-rust"
@@ -2024,7 +2151,7 @@ async def run_deployment(
                 }
             )
 
-        if plan.runtime == "laravel-rust":
+        if plan.runtime in {"laravel", "laravel-rust"}:
             app_key = secrets.get("APP_KEY") or ""
             if not app_key:
                 # Laravel application keys use a base64-encoded 32-byte key.
@@ -2060,10 +2187,10 @@ async def run_deployment(
         secret_names = sorted(
             planned_secret_names.union(
                 name for name in secret_values if name in managed_secret_names
-            ).union({"APP_KEY"} if plan.runtime == "laravel-rust" else set())
+            ).union({"APP_KEY"} if plan.runtime in {"laravel", "laravel-rust"} else set())
         )
         secret_dir = _write_secret_files(release_dir, secret_names, secret_values)
-        if plan.runtime == "laravel-rust":
+        if plan.runtime in {"laravel", "laravel-rust"}:
             await _upsert_secret(db, deployment.id, "APP_KEY", secret_values["APP_KEY"])
             secrets["APP_KEY"] = secret_values["APP_KEY"]
 
@@ -2073,6 +2200,13 @@ async def run_deployment(
             _entrypoint(secret_names, plan.runtime), encoding="utf-8"
         )
         (build_dir / "nexopanel-entrypoint.sh").chmod(0o755)
+        if plan.runtime == "laravel":
+            # The front controller router is part of the panel, so it is
+            # written into the release instead of the reviewed source.
+            (build_dir / "nexopanel-router.php").write_text(
+                _laravel_router(), encoding="utf-8"
+            )
+            (build_dir / "nexopanel-router.php").chmod(0o644)
         (build_dir / ".dockerignore").write_text(_dockerignore(), encoding="utf-8")
 
         compose_path = release_dir / "docker-compose.yml"

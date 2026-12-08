@@ -220,7 +220,7 @@ or *server address and port*.
 The review modal shows the route of the deployment and the detected plan, and
 lets the operator correct the plan:
 
-* the runtime and its version (Node.js, Python, PHP, Rust or Laravel Rust),
+* the runtime and its version (Node.js, Python, PHP, Laravel, Rust or Laravel Rust),
 * the build commands, the frontend build commands and the deploy commands,
 * the start command, the container port and the health path,
 * the database (MariaDB or PostgreSQL) and the mail plan,
@@ -236,7 +236,14 @@ route that the deployment owned is released immediately, so the application is
 no longer reachable under the old address. A route that cannot receive a
 certificate switches **Enable TLS** off in the plan.
 
-### 4.4 The Laravel options
+### 4.4 The Laravel runtimes
+
+The panel knows two Laravel runtimes: **Laravel** — a PHP application of the
+Laravel framework with its own frontend build — and **Laravel Rust**, the Rust
+implementation of the framework. The plan of a deployment names the runtime
+it uses, so the release is built with the matching image builder.
+
+#### The options of Laravel Rust
 
 The Laravel section is part of the approved plan and decides what the
 framework does before the release serves traffic:
@@ -270,6 +277,33 @@ A route with a port of its own also forwards its **port** in the `Host`
 header of the request, so the links the application builds keep the port of
 the route. Without it, a redirect of the framework would send the visitor to
 the standard web port of the node instead of the application.
+
+#### The Laravel application
+
+An application whose `composer.json` requires `laravel/framework` is detected
+as the runtime **Laravel**. The release is built in two stages: a Node.js
+stage compiles the frontend assets of the framework (Vite), and a PHP stage
+installs the Composer dependencies and serves the `public/` directory of the
+application.
+
+The version of the PHP runtime is the version the **locked** dependencies
+need, not the version the manifest declares. A project whose lockfile pulls in
+a Symfony release that needs PHP `8.4.1` therefore runs on PHP `8.4.28`,
+even when its `composer.json` only asks for `^8.3`. The same rule applies to
+the Node.js version of the frontend stage: the `engines` of the locked
+packages decide the version. The plan shows both versions, and the operator
+can change them.
+
+The release needs the `APP_KEY` of the framework. The panel generates it as
+`base64:<32 random bytes>`, stores it encrypted and delivers it to the
+container as a secret file — its value is never returned by the API. The
+migrations of the framework run with `php artisan migrate --force` before the
+release serves traffic, when the plan has a database.
+
+The container runs as `www-data`, its root filesystem is read-only, and only
+the loopback interface of the host publishes its port. The application is
+reachable under the route of the deployment, and the framework builds its own
+links from the `Host` header of the request.
 
 ### 4.5 Approving and deploying
 

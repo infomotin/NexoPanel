@@ -1,0 +1,19 @@
+[Unit]
+Description=NexoPanel private gateway for rootless deployment containers
+Documentation=file:/opt/nexopanel/docs/automated-deployment-architecture.md
+After=network-online.target
+Wants=network-online.target
+Before=postgresql.service nexopanel.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The deployment containers of the panel run in the rootless Docker daemon of
+# the panel user.  They reach the services of the host through this private
+# address on the loopback interface.  The address is never routed to a public
+# interface, so the forwarders below are the only way in.
+ExecStart=/usr/sbin/ip address replace 10.77.0.1/32 dev lo
+ExecStop=-/usr/sbin/ip address del 10.77.0.1/32 dev lo
+
+[Install]
+WantedBy=multi-user.target
