@@ -1433,9 +1433,39 @@ async function openHealthModal(site: any) {
   }
 }
 
-function showFileDirectory(site: any) {
+function deploymentIdOf(site: any): number | null {
+  // A site that is published by a deployment carries the deployment in its
+  // application type, for example "deployment-3".
+  const appType = String(site?.app_type || '').trim()
+  const match = /^deployment-(\d+)$/.exec(appType)
+  if (!match) return null
+  return Number(match[1])
+}
+
+async function showFileDirectory(site: any) {
   // The file manager opens the root of the application, so the files of the
   // website are shown where they are served from.
+  const deploymentId = deploymentIdOf(site)
+  if (deploymentId) {
+    // The site is published by a deployment: its files are the source of the
+    // deployment, which lives below the web root.
+    globalError.value = ''
+    try {
+      const id = encodeURIComponent(String(deploymentId))
+      let source = await apiFetch<any>(`/deployments/${id}/source`)
+      if (!source?.published) {
+        // The source of an older deployment still lives in the workspace of
+        // the panel; it is published below the web root on the first request.
+        source = await apiFetch<any>(`/deployments/${id}/publish-source`, { method: 'POST' })
+      }
+      const path = String(source?.path || '').trim()
+      if (!path) throw new Error('The source of the deployment has no directory.')
+      await navigateTo({ path: '/files', query: { path } })
+    } catch (error) {
+      globalError.value = errorText(error)
+    }
+    return
+  }
   const root = String(site.document_root || '').trim()
   if (!root) {
     globalError.value = 'This website has no file directory.'
