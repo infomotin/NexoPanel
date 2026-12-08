@@ -30,6 +30,7 @@ from app.core.rbac import require_permission
 from app.core.validators import canonicalize_safe_path, validate_outbound_url
 from app.db.models import AuditLog, FileTrashItem, User
 from app.db.session import get_db
+from app.services.deployment_publish import note_source_change
 from app.services.executor import get_node_executor
 
 router = APIRouter(prefix="/files", tags=["Web File Manager"])
@@ -47,6 +48,19 @@ def _safe_path(path: str) -> Path:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _note_source_change(db: AsyncSession, *paths: Path) -> None:
+    """Record a change of the source tree of a deployment.
+
+    The source of a deployment is published below the web root, so it can be
+    edited with the file manager.  A change invalidates the approval of the
+    deployment, because the approval is bound to the digest of the reviewed
+    source tree: the operator reviews the application again before it is
+    released.
+    """
+    for path in paths:
+        await note_source_change(db, path)
 
 
 def _is_permission_error(exc: BaseException) -> bool:
@@ -374,6 +388,7 @@ async def write_file_content(
 ) -> dict:
     target = _safe_path(body.path)
     await _write_file_bytes(target, body.content.encode("utf-8"))
+    await _note_source_change(db, target)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="write_file", target_resource=str(target)
     )
@@ -398,6 +413,7 @@ async def upload_chunk(
     data = await file.read()
     await _write_file_bytes(target, data, append=chunk_index > 0)
     if chunk_index + 1 >= total_chunks:
+        await _note_source_change(db, target)
         await record_audit_event(
             db, actor=actor, request=request, permission="files:write", action="upload_file", target_resource=str(target)
         )
@@ -437,6 +453,7 @@ async def make_directory(
 ) -> dict:
     target = _safe_path(body.source)
     await _ensure_directory(target)
+    await _note_source_change(db, target)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="mkdir", target_resource=str(target)
     )
@@ -458,6 +475,7 @@ async def rename_or_move(
     if not src.exists():
         raise HTTPException(status_code=404, detail="Source not found")
     await _move_item(src, dst)
+    await _note_source_change(db, src, dst)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="move_file", target_resource=f"{src} -> {dst}"
     )
@@ -479,6 +497,7 @@ async def copy_item(
     if not src.exists():
         raise HTTPException(status_code=404, detail="Source not found")
     await _copy_item(src, dst)
+    await _note_source_change(db, dst)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="copy_file", target_resource=f"{src} -> {dst}"
     )
@@ -503,6 +522,7 @@ async def chmod_item(
     if mode_val & 0o7000:
         raise HTTPException(status_code=400, detail="setuid/setgid bits are not permitted")
     await _chmod_item(target, mode_val)
+    await _note_source_change(db, target)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="chmod", target_resource=f"{target}:{body.mode}"
     )
@@ -596,6 +616,7 @@ async def extract_archive(
         await _install_tree(tmp_dir, dest)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    await _note_source_change(db, dest)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="extract_archive", target_resource=str(arch)
     )
@@ -614,6 +635,7 @@ async def delete_item(
     if not target.exists() and not target.is_symlink():
         raise HTTPException(status_code=404, detail="Path not found")
     await _remove_item(target)
+    await _note_source_change(db, target)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:delete", action="delete_file", target_resource=str(target)
     )
@@ -691,6 +713,7 @@ async def fetch_remote_url(
     if len(content) > max_bytes:
         raise HTTPException(status_code=413, detail="Remote file exceeds the 100 MB limit")
     await _write_file_bytes(target, content)
+    await _note_source_change(db, target)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="fetch_url", target_resource=str(target)
     )
@@ -714,6 +737,7 @@ async def move_to_trash(
     size = src.stat().st_size if src.is_file() else 0
     is_dir = src.is_dir()
     await _move_item(src, trash_target)
+    await _note_source_change(db, src)
     item = FileTrashItem(original_path=str(src), trash_path=str(trash_target), is_dir=is_dir, size_bytes=size)
     db.add(item)
     await db.flush()
@@ -757,6 +781,7 @@ async def restore_from_trash(
     trash_path = Path(item.trash_path)
     if trash_path.exists() or trash_path.is_symlink():
         await _move_item(trash_path, dest)
+    await _note_source_change(db, dest)
     await db.delete(item)
     await record_audit_event(
         db, actor=actor, request=request, permission="files:write", action="restore_trash", target_resource=str(dest)

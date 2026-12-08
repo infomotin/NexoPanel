@@ -347,6 +347,7 @@ The details are in [`hosting-plane.md`](./hosting-plane.md).
 | `deployment_runtime.py` | the rootless Docker / Compose boundary |
 | `deployment_orchestrator.py` | the release: the build, the database, the commands, the health, the route |
 | `firewall.py` | the ufw rule of a route that runs on a port of its own |
+| `deployment_publish.py` | the published source directory of a deployment below the web root |
 
 ### The route of a deployment
 
@@ -393,6 +394,30 @@ operator opened by hand stays open. The command runs through the privileged
 daemon, which validates the argument vector (`_validate_ufw`); it is never
 passed through a shell. A route on the standard web ports does not touch the
 firewall.
+
+### The published source of a deployment
+
+The source of a deployment is published below the web root, in a directory that
+carries the name of the application (`/var/www/<application>`).
+`app/services/deployment_publish.py` owns that directory:
+
+| Call | Effect |
+|---|---|
+| `publish_source(db, deployment)` | moves the source of the deployment below the web root and records the new path |
+| `published_source_path(deployment)` | the directory the deployment owns |
+| `note_source_change(db, path)` | refreshes the digest of the source after a change and returns the deployment to the review state |
+| `remove_published_source(path)` | removes the directory of a deleted deployment |
+
+The published directory *is* the source of the deployment: the release is built
+from it, and the copy of the tree in the release is verified against the digest
+of the reviewed source. The directory belongs to the panel user and is not
+readable by the web server, so the source of an application is never published
+by accident. Because the file manager may edit the directory, a change
+invalidates the approval of the deployment - the approval is bound to the
+digest of the reviewed source tree.
+
+The orchestrator accepts a source inside the deployment workspace or inside the
+web root; every other directory is refused before the build starts.
 
 ### The Laravel options
 

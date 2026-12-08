@@ -1839,9 +1839,21 @@ async def run_deployment(
 
     source = Path(deployment.source_path)
     try:
-        workspace_root = settings.DEPLOYMENT_WORKSPACE_DIR.resolve(strict=True)
         resolved_source = source.resolve(strict=True)
-        resolved_source.relative_to(workspace_root)
+        # The source of a deployment is published below the web root, so that
+        # the file manager shows the files of the application.  The release is
+        # built from a copy of that tree, and the copy is verified against
+        # the digest of the reviewed source, so a change between the review
+        # and the build is refused.
+        permitted_roots = (
+            settings.DEPLOYMENT_WORKSPACE_DIR.resolve(strict=True),
+            Path(settings.WEB_ROOT_BASE).resolve(strict=True),
+        )
+        if not any(
+            resolved_source == root or resolved_source.is_relative_to(root)
+            for root in permitted_roots
+        ):
+            raise ValueError("the source tree is outside of the permitted roots")
     except (OSError, ValueError) as exc:
         raise DeploymentOrchestrationError("The reviewed source directory is unavailable") from exc
     release_dir = (

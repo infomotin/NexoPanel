@@ -117,6 +117,7 @@ previous configuration is restored and the site keeps serving requests.
 | **Database** | provision the database of the site, or drop it |
 | **Restart** | restart the Python unit of the site |
 | **Health** | run the check suite of the site and show the result of every check |
+| **Files** | open the file manager in the document root of the site |
 | **Apply** | render and publish the configuration of the site again |
 | **Delete** | remove the site, its configuration, its database and its account |
 
@@ -284,7 +285,24 @@ the standard web port of the node instead of the application.
 The console of the deployment streams the log of the release live. The log is
 also kept in the database and is readable afterwards.
 
-### 4.6 Repository credentials
+### 4.6 The source files of a deployment
+
+The source of a deployment is published below the web root, in a directory that
+carries the name of the application (`/var/www/<application>`; a deployment
+without a usable name uses its route). The **Files** action of a deployment
+opens the file manager in that directory, so the files of the application are
+edited exactly like the files of a website.
+
+The published directory *is* the source of the deployment: the release is built
+from it. A change of a file therefore changes the application and invalidates
+the approval, because the approval is bound to the digest of the reviewed
+source tree. The deployment returns to the state **Review** and has to be
+approved again before it is released.
+
+The directory belongs to the panel user and is not readable by the web server,
+so the source of an application is never published by accident.
+
+### 4.7 Repository credentials
 
 The tab **Repository Credentials** stores the personal access tokens and the
 SSH keys of the repositories. A secret is encrypted with the master key of
@@ -292,13 +310,14 @@ the panel and is never returned by the API — only its fingerprint is. The
 scope of a credential has to name the exact repository; a wildcard or a
 host-only scope is refused.
 
-### 4.7 Deleting a deployment
+### 4.8 Deleting a deployment
 
 The deletion tears down the container project, removes the volumes and the
 built image, restores the configuration of the host that existed before the
 deployment took the route over and removes the records of the application. If
 a step fails, the row is kept with the error *Cleanup pending* and the
-deletion can be retried.
+deletion can be retried. The published source of the deployment is removed
+together with it.
 
 ---
 
@@ -368,6 +387,12 @@ The file manager is rooted in the allowed roots of the panel (`/var/www`,
 upload, download, create, rename, copy, compress, extract, change the
 permissions and delete. Every path is canonicalised and refused when it
 leaves its root.
+
+The page opens the root of the panel; the **Files** action of a website and
+of a deployment opens the directory of the application directly. A change of a
+file inside the source of a deployment returns that deployment to the state
+**Review**, because the approval of a deployment is bound to the digest of the
+reviewed source tree.
 
 ---
 

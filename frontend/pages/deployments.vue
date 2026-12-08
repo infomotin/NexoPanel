@@ -158,6 +158,15 @@
                       Logs
                     </button>
                     <button
+                      v-if="canRead && canBrowseFiles"
+                      class="text-amber-600 hover:underline mr-3"
+                      :disabled="openingSourceId === deployment.id"
+                      title="Show the source files of the application in the file manager"
+                      @click="openSourceFiles(deployment)"
+                    >
+                      {{ openingSourceId === deployment.id ? 'Opening…' : 'Files' }}
+                    </button>
+                    <button
                       v-if="canWrite && canDeployStatus(deploymentStatus(deployment)) && approvedPlanHashFor(deployment)"
                       class="text-indigo-600 hover:underline mr-3"
                       @click="deployDeployment(deployment)"
@@ -1336,6 +1345,7 @@ const streamCancellationPending = stream.cancellationPending
 const canRead = computed(() => auth.can('deployments:read'))
 const canWrite = computed(() => auth.can('deployments:write'))
 const canDelete = computed(() => auth.can('deployments:delete'))
+const canBrowseFiles = computed(() => auth.can('files:read'))
 
 const deployments = ref<DeploymentSummary[]>([])
 const isLoading = ref(false)
@@ -1397,6 +1407,7 @@ const showReviewModal = ref(false)
 const reviewDetail = ref<DeploymentDetail | null>(null)
 const reviewError = ref('')
 const openingDetailId = ref<DeploymentId | null>(null)
+const openingSourceId = ref<DeploymentId | null>(null)
 const savingPlan = ref(false)
 const approvingPlan = ref(false)
 const approvalConfirmed = ref(false)
@@ -2608,6 +2619,28 @@ function closeReviewModal() {
   if (isDeploying.value) return
   showReviewModal.value = false
   reviewError.value = ''
+}
+
+async function openSourceFiles(deployment: DeploymentSummary) {
+  if (!canRead.value) return
+  globalError.value = ''
+  openingSourceId.value = deployment.id
+  try {
+    const id = encodeURIComponent(String(deployment.id))
+    let source = await apiFetch<any>(`/deployments/${id}/source`)
+    if (!source?.published) {
+      // The source of an older deployment still lives in the workspace of
+      // the panel; it is published below the web root on the first request.
+      source = await apiFetch<any>(`/deployments/${id}/publish-source`, { method: 'POST' })
+    }
+    const path = String(source?.path || '').trim()
+    if (!path) throw new Error('The source of the deployment has no directory.')
+    await navigateTo({ path: '/files', query: { path } })
+  } catch (error) {
+    globalError.value = errorText(error)
+  } finally {
+    openingSourceId.value = null
+  }
 }
 
 function routeKindLabel(kind: 'domain' | 'domain_port' | 'ip_port'): string {

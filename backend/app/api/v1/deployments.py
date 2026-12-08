@@ -64,6 +64,10 @@ from app.services.deployment_orchestrator import (
     run_deployment,
     teardown_superseded_release,
 )
+from app.services.deployment_publish import (
+    publish_source_best_effort,
+    remove_published_source,
+)
 from app.services.deployment_runtime import get_deployment_runtime
 from app.services.deployment_scanner import scan_source
 from app.services.deployment_schemas import (
@@ -976,6 +980,10 @@ async def create_archive_deployment(
         await db.rollback()
         shutil.rmtree(operation, ignore_errors=True)
         raise
+    # The source of the deployment is published below the web root, so that
+    # the file manager shows - and edits - the files of the application.
+    if await publish_source_best_effort(db, deployment):
+        await db.commit()
     return await _serialize_deployment(db, deployment)
 
 
@@ -1083,6 +1091,10 @@ async def create_git_deployment(
         await db.rollback()
         shutil.rmtree(operation, ignore_errors=True)
         raise
+    # The source of the deployment is published below the web root, so that
+    # the file manager shows - and edits - the files of the application.
+    if await publish_source_best_effort(db, deployment):
+        await db.commit()
     return await _serialize_deployment(db, deployment)
 
 
@@ -1889,6 +1901,9 @@ async def delete_deployment(
     await db.delete(deployment)
     await db.commit()
     shutil.rmtree(deployment_root, ignore_errors=True)
+    # The published source of the deployment lives below the web root; it is
+    # removed together with the deployment.
+    await remove_published_source(source_path)
     if source_parent is not None:
         safe_source = _workspace_path(source_parent)
         if safe_source is not None and safe_source != _workspace_root().resolve():

@@ -20,6 +20,7 @@ The authoritative implementation areas are:
 | Plan validation, normalization, hashing, and redaction | `backend/app/services/deployment_schemas.py` |
 | Container, Compose, secret, migration, health, Nginx, and rollback orchestration | `backend/app/services/deployment_orchestrator.py` |
 | Firewall rules of the published routes | `backend/app/services/firewall.py` |
+| Published source directory of a deployment | `backend/app/services/deployment_publish.py` |
 | Rootless Docker/Compose boundary | `backend/app/services/deployment_runtime.py` |
 | Privileged host actions | `backend/app/services/executor.py`, `backend/daemon/nexopanel_daemon.py` |
 | Nginx rendering | `backend/app/drivers/webserver/__init__.py`, `backend/app/templates/nginx_vhost.conf.j2` |
@@ -38,6 +39,16 @@ The deployment module separates three trust domains:
 3. **Privileged host integration** — Nginx, Certbot, firewall and managed-database operations are delegated through the existing privilege-separated daemon and binary/argument allowlists.
 
 The rootful Docker Manager remains a separate administrator feature. The deployment runtime never falls back to `/var/run/docker.sock` or `/run/docker.sock`. Rootless operation is a privilege boundary, not complete tenant isolation: containers still share the host kernel and daemon, and network egress, filesystem, and global resource admission require separate controls.
+
+The source of a deployment is published below the web root
+(`/var/www/<application>`), so that the file manager shows and edits the files
+of the application. The directory belongs to the panel user and is not readable
+by the web server. A user with the file-manager write permission can therefore
+change the source of a deployment - the same permission that changes the code
+of a hosted website. The approval envelope keeps that change from reaching a
+release unnoticed: the approval is bound to the digest of the reviewed source
+tree, so an edited source returns the deployment to the review state and needs
+a new approval before it is built.
 
 ## 3. Lifecycle and state machine
 
@@ -104,7 +115,7 @@ There is not yet a separate background-job/worker API with an independent job lo
 9. Delete the uploaded archive after extraction. The original archive is not retained by this module.
 10. Run the static scanner and store both `detected_plan` and the initial effective `plan` with status `review`.
 
-The source tree and release copies remain outside every public web root.
+The release copies remain outside every public web root. The source tree itself is published below the web root, in the directory of the application (`/var/www/<application>`), so that the file manager shows and edits the files of the application. The directory belongs to the panel user and is not readable by the web server; the release copies are the only trees that the build and the container ever see.
 
 ### 4.2 Git ingestion
 

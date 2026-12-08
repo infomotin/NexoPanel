@@ -130,6 +130,13 @@
                 <span class="text-slate-300">|</span>
                 <button @click="openHealthModal(site)" class="text-slate-600 hover:underline">Health</button>
                 <span class="text-slate-300">|</span>
+                <button
+                  v-if="auth.can('files:read')"
+                  @click="showFileDirectory(site)"
+                  class="text-emerald-600 hover:underline font-medium"
+                  title="Show the file directory of the application"
+                >Files</button>
+                <span v-if="auth.can('files:read')" class="text-slate-300">|</span>
                 <button v-if="auth.can('websites:delete')" @click="deleteSite(site)" class="text-rose-600 hover:underline">Del</button>
               </td>
             </tr>
@@ -1424,6 +1431,17 @@ async function openHealthModal(site: any) {
   } finally {
     busy.value = false
   }
+}
+
+function showFileDirectory(site: any) {
+  // The file manager opens the root of the application, so the files of the
+  // website are shown where they are served from.
+  const root = String(site.document_root || '').trim()
+  if (!root) {
+    globalError.value = 'This website has no file directory.'
+    return
+  }
+  navigateTo({ path: '/files', query: { path: root } })
 }
 
 async function reloadNginx() {
