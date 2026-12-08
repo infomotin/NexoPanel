@@ -34,6 +34,7 @@ from app.core.validators import validate_package_name
 from app.db.models import PackageOperation, User
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
+from app.services import apt_index
 from app.services.deployment_source import (
     DeploymentSourceError,
     clone_repository,
@@ -619,6 +620,9 @@ async def get_curated_packages_catalog(
                 installed_map[parts[0]] = {"version": parts[1], "status": parts[2]}
 
     results = []
+    primary_packages = [item["apt_packages"][0] for item in CURATED_STACK_CATALOG]
+    candidates = await apt_index.candidates(executor, primary_packages)
+    available_php = apt_index.php_versions(candidates)
     for item in CURATED_STACK_CATALOG:
         cat_match = category == "ALL" or category == "Installed" or item["category"].lower() == category.lower()
         if not cat_match:
@@ -631,6 +635,24 @@ async def get_curated_packages_catalog(
         primary_pkg = item["apt_packages"][0]
         is_installed = primary_pkg in installed_map
         version = installed_map[primary_pkg]["version"] if is_installed else None
+
+        # A stack that the repositories of the host do not offer cannot be
+        # installed.  The panel says so instead of letting APT fail with a
+        # list of "Unable to locate package" lines.
+        is_available = apt_index.is_available(candidates, primary_pkg)
+        availability_note = ""
+        if is_available is False and not is_installed:
+            if item["category"] == "PHP":
+                offered = ", ".join(f"PHP {version}" for version in available_php)
+                availability_note = (
+                    f"{item['name']} is not offered for {apt_index.host_description()}"
+                    + (f"; this host offers {offered}." if offered else ".")
+                )
+            else:
+                availability_note = (
+                    f"{item['name']} is not offered by the repositories of "
+                    f"{apt_index.host_description()}."
+                )
 
         service_status = "none"
         if is_installed and item.get("service"):
@@ -650,9 +672,33 @@ async def get_curated_packages_catalog(
             "version": version,
             "service_status": service_status,
             "is_critical": primary_pkg in CRITICAL_PACKAGES,
+            "is_available": is_available,
+            "availability_note": availability_note,
         })
 
     return results
+
+
+def _availability_probe(packages: list[str], target: dict[str, Any]) -> list[str]:
+    """The packages APT is asked about before an installation.
+
+    The packages of the stack are always asked about.  For PHP the other
+    versions are asked about as well, so that a refusal can name the
+    versions the host really offers.
+    """
+    probe = list(packages)
+    if target.get("category") == "PHP":
+        probe.extend(f"php{version}-fpm" for version in apt_index.PHP_VERSIONS)
+    return list(dict.fromkeys(probe))
+
+
+def _missing_summary(missing: list[str]) -> str:
+    """A short description of the packages a repository does not offer."""
+    if not missing:
+        return ""
+    if len(missing) == 1:
+        return missing[0]
+    return f"{missing[0]} and {len(missing) - 1} more packages of the stack"
 
 
 @router.post("/curated/{slug}/install")
@@ -695,6 +741,87 @@ async def install_curated_package(
 
     async def event_stream() -> AsyncIterator[str]:
         yield _sse_line(f"=== NexoPanel Package Installer: Installing {pkg_name} ===")
+
+        # A release ships one PHP version in its archive, and the third party
+        # repository only covers the releases it has published a build for.
+        # The panel asks APT what the host offers before it starts, so an
+        # impossible installation is reported in one sentence instead of a
+        # list of "Unable to locate package" lines.
+        candidates = await apt_index.candidates(
+            executor, _availability_probe(validated, target)
+        )
+
+        def missing_packages(answer: dict[str, str]) -> list[str]:
+            """The packages the repositories do not offer, if that is known."""
+            if not answer:
+                return []
+            return [pkg for pkg in validated if apt_index.is_available(answer, pkg) is False]
+
+        missing = missing_packages(candidates)
+        if missing:
+            if target.get("category") == "PHP" and distro.family == "debian":
+                yield _sse_line(
+                    f"The repositories of {apt_index.host_description()} do not offer "
+                    f"{_missing_summary(missing)}. Configuring Ondřej Surý PHP repository..."
+                )
+                await executor.run_command(["/usr/bin/apt-get", "install", "-y", "-q", "software-properties-common", "ca-certificates", "apt-transport-https"])
+                ppa_res = await executor.run_command(["/usr/bin/add-apt-repository", "-y", "ppa:ondrej/php"])
+                if not ppa_res.ok:
+                    yield _sse_line(
+                        "! The Ondřej Surý PHP repository could not be added: "
+                        f"{ppa_res.stderr or ppa_res.stdout or 'unknown error'}"
+                    )
+                else:
+                    yield _sse_line("✓ Added ppa:ondrej/php. Updating APT repository index...")
+                    await executor.run_command(["/usr/bin/apt-get", "update", "-qq"])
+                    candidates = await apt_index.candidates(
+                        executor, _availability_probe(validated, target)
+                    )
+                    missing = missing_packages(candidates)
+                    if not missing:
+                        yield _sse_line(f"✓ The repository offers {pkg_name}.")
+            elif target.get("category") == "Python" and distro.family == "debian":
+                yield _sse_line(
+                    f"The repositories of {apt_index.host_description()} do not offer "
+                    f"{_missing_summary(missing)}. Configuring Deadsnakes Python repository..."
+                )
+                await executor.run_command(["/usr/bin/apt-get", "install", "-y", "-q", "software-properties-common", "ca-certificates"])
+                ppa_res = await executor.run_command(["/usr/bin/add-apt-repository", "-y", "ppa:deadsnakes/ppa"])
+                if not ppa_res.ok:
+                    yield _sse_line(
+                        "! The Deadsnakes Python repository could not be added: "
+                        f"{ppa_res.stderr or ppa_res.stdout or 'unknown error'}"
+                    )
+                else:
+                    yield _sse_line("✓ Added ppa:deadsnakes/ppa. Updating APT repository index...")
+                    await executor.run_command(["/usr/bin/apt-get", "update", "-qq"])
+                    candidates = await apt_index.candidates(executor, validated)
+                    missing = missing_packages(candidates)
+                    if not missing:
+                        yield _sse_line(f"✓ The repository offers {pkg_name}.")
+
+            if missing:
+                offered = ""
+                if target.get("category") == "PHP":
+                    versions = apt_index.php_versions(candidates)
+                    if versions:
+                        offered = " This host offers " + ", ".join(
+                            f"PHP {version}" for version in versions
+                        ) + "."
+                yield _sse_line(
+                    f"✗ {pkg_name} cannot be installed on {apt_index.host_description()}: "
+                    f"{_missing_summary(missing)} is not offered by the archive of the "
+                    f"distribution nor by the third party repositories.{offered}"
+                )
+                log_buffer.append(f"✗ {pkg_name} is not available for this host.")
+                operation.status = "failed"
+                operation.returncode = 100
+                operation.log = log_buffer.render()
+                operation.finished_at = datetime.now(timezone.utc)
+                await db.commit()
+                yield _sse_done(100)
+                return
+
         yield _sse_line(f"Running command: {cmd_str}")
         log_buffer.append(f"Running command: {cmd_str}")
         res = await executor.run_command(cmd, timeout=900)
@@ -734,6 +861,10 @@ async def install_curated_package(
                         yield _sse_line(line)
 
         if res.ok:
+            # The index of the host has changed: the cached package names are
+            # no longer the answer for the next request.
+            global _apt_index_cache
+            _apt_index_cache = None
             yield _sse_line("✓ APT packages installed successfully.")
             log_buffer.append("✓ APT packages installed successfully.")
             svc = target.get("service")

@@ -40,6 +40,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
+from app.services import apt_index
 from app.services.executor import get_node_executor
 from app.services.procinfo import collect_listening_ports_privileged, collect_processes
 from app.services.updater import check_for_updates
@@ -301,9 +302,17 @@ async def get_php_runtimes(_: User = Depends(require_permission("websites:read")
             if len(parts) >= 3 and "installed" in parts[2]:
                 installed_pkgs.add(parts[0])
 
+    # The archive of a release carries one PHP version, and the third party
+    # repository only covers the releases it has published a build for, so
+    # the panel tells which versions the host can really install.
+    fpm_packages = [f"php{version}-fpm" for version in versions]
+    candidates = await apt_index.candidates(executor, fpm_packages)
+    offered = apt_index.php_versions(candidates)
+
     for v in versions:
         fpm_pkg = f"php{v}-fpm"
         is_installed = fpm_pkg in installed_pkgs
+        is_available = apt_index.is_available(candidates, fpm_pkg)
         service_status = "inactive"
         if is_installed:
             try:
@@ -317,9 +326,20 @@ async def get_php_runtimes(_: User = Depends(require_permission("websites:read")
         results.append({
             "version": v,
             "is_installed": is_installed,
+            "is_available": is_available,
             "socket": f"/run/php/php{v}-fpm.sock",
             "service_status": service_status,
             "label": f"PHP {v} ({status_text})",
+            "availability_note": (
+                ""
+                if is_available is not False or is_installed
+                else f"PHP {v} is not offered for {apt_index.host_description()}"
+                + (
+                    "; this host offers " + ", ".join(f"PHP {version}" for version in offered) + "."
+                    if offered
+                    else "."
+                )
+            ),
         })
 
     return results

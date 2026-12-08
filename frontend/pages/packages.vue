@@ -116,6 +116,13 @@
                       <span v-if="item.version" class="text-[10px] font-mono px-1 py-0.2 rounded bg-slate-100 text-slate-600">
                         v{{ item.version.split('+')[0].split('-')[0] }}
                       </span>
+                      <span
+                        v-if="item.is_available === false && !item.is_installed"
+                        class="text-[10px] font-medium px-1 py-0.2 rounded bg-amber-50 text-amber-700 border border-amber-200"
+                        :title="item.availability_note"
+                      >
+                        Not available on this host
+                      </span>
                     </div>
                     <span class="text-[10px] font-mono text-slate-400">{{ item.slug }}</span>
                   </div>
@@ -133,6 +140,9 @@
                     {{ pkg }}
                   </span>
                 </div>
+                <p v-if="item.is_available === false && !item.is_installed" class="text-[11px] text-amber-700 mt-1">
+                  {{ item.availability_note }}
+                </p>
               </td>
               <td class="text-center">
                 <div v-if="item.is_installed">
@@ -198,8 +208,9 @@
                 <button
                   v-if="!item.is_installed"
                   @click="confirmInstall(item)"
-                  :disabled="isStreaming"
-                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm transition-colors"
+                  :disabled="isStreaming || item.is_available === false"
+                  :title="item.is_available === false ? (item.availability_note || 'Not available on this host') : 'Install this stack'"
+                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm transition-colors disabled:bg-slate-300 disabled:cursor-not-allowed"
                 >
                   Install
                 </button>
@@ -680,6 +691,13 @@
                   Stopped
                 </span>
                 <span
+                  v-else-if="r.is_available === false"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                  :title="r.availability_note"
+                >
+                  Not offered by this host
+                </span>
+                <span
                   v-else
                   class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-400"
                 >
@@ -714,8 +732,9 @@
                 <button
                   v-if="!r.is_installed"
                   @click="installPhpVersion(r.version)"
-                  :disabled="isStreaming"
-                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm"
+                  :disabled="isStreaming || r.is_available === false"
+                  :title="r.is_available === false ? (r.availability_note || 'Not offered by this host') : 'Install this PHP version'"
+                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm disabled:bg-slate-300 disabled:cursor-not-allowed"
                 >
                   Install PHP {{ r.version }}
                 </button>
@@ -1387,6 +1406,9 @@ function formatTimestamp(value?: string | null): string {
 }
 
 function switchMainTab(tabId: string) {
+  // The tab bar only shows the content of the active tab, so the active tab
+  // is set before its data is loaded.
+  activeMainTab.value = tabId
   if (tabId === 'curated') {
     loadCatalog()
   } else if (tabId === 'php') {
