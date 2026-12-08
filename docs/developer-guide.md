@@ -346,6 +346,7 @@ The details are in [`hosting-plane.md`](./hosting-plane.md).
 | `deployment_schemas.py` | the Pydantic models of the plan, the canonical hash |
 | `deployment_runtime.py` | the rootless Docker / Compose boundary |
 | `deployment_orchestrator.py` | the release: the build, the database, the commands, the health, the route |
+| `firewall.py` | the ufw rule of a route that runs on a port of its own |
 
 ### The route of a deployment
 
@@ -374,6 +375,24 @@ The route may be changed after the creation with
 the endpoint releases the route the deployment owned, resets the approval and
 returns the deployment to the review state. A route that cannot receive a
 certificate switches the TLS options of the plan off.
+
+### The firewall of a dedicated port
+
+A route with a port of its own is only reachable when the firewall of the host
+allows that port. `app/services/firewall.py` owns that rule:
+
+| Call | Effect |
+|---|---|
+| `ensure_route_port_allowed(executor, port=…, comment=…)` | `ufw --force rule allow proto tcp from any to any port <port> comment "NexoPanel deployment <id>"` |
+| `release_route_port(executor, port=…, comment=…)` | the same rule with `rule delete allow …` |
+
+The orchestrator opens the port before it publishes the route; the route
+release - a route change or the deletion of the deployment - closes it again.
+Only the rule with the comment of the deployment is closed, so a port the
+operator opened by hand stays open. The command runs through the privileged
+daemon, which validates the argument vector (`_validate_ufw`); it is never
+passed through a shell. A route on the standard web ports does not touch the
+firewall.
 
 ### The Laravel options
 

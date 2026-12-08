@@ -203,6 +203,12 @@ The rules of the port:
 * An address route binds the socket `<address>:<port>` of the node and
   answers every request that reaches it, whatever the `Host` header says.
   A name on a port of its own answers on the port under its name.
+* A route with a port of its own also needs the port in the **firewall** of
+  the host. The panel opens the port when the release is published and
+  closes it again when the route is given back - when the route is changed
+  or the deployment is deleted. The rule carries the comment
+  `NexoPanel deployment <id>`, so a port the operator opened by hand stays
+  open.
 
 The **Published under** column of the table shows the route of every
 deployment. A route with a port of its own is marked *domain name and port*
@@ -598,6 +604,7 @@ curl -s http://127.0.0.1:8443/health
 |---|---|
 | A page answers `404 {"detail":"Frontend not built"}` | the static bundle is missing. Run `npm run generate` in `frontend/` and restart `nexopanel.service` |
 | A deployment answers *cannot connect to the Docker daemon* | the rootless Docker daemon of the `nexopanel` user is not running. Start it; the panel never talks to a rootful socket |
+| A deployment on a port of its own times out from outside | the firewall of the host drops the port. The panel opens the port of the route when it publishes the release; check the rule with `ufw status` - a rule with the comment `NexoPanel deployment <id>` belongs to the panel |
 | The route of a deployment is refused with *not assigned to this node* | the address belongs to another machine. Use the address of the node itself, or publish the application under a name |
 | The route of a deployment is refused with *the port … is owned by the web server* | the port `80` or `443` was chosen. Pick a port between `1024` and `65535` |
 | The route of a deployment is refused with *the port … is already in use* | another service of the host already owns that port. Pick another one |

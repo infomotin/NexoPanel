@@ -50,6 +50,7 @@ from app.db.models import (
 from app.db.session import AsyncSession
 from app.drivers.distro import get_distro_driver
 from app.drivers.webserver import NginxProvider, VhostConfig
+from app.services import firewall
 from app.services.databases import (
     provision_database,
     record_database_password,
@@ -2251,6 +2252,24 @@ async def run_deployment(
             await safe_emit("stdout", "Mock runtime: skipping the live HTTP health probe.")
 
         await safe_emit("stdout", "[9/9] Applying Nginx routing and TLS policy...")
+        if binding.has_dedicated_port:
+            # A route on a port of its own is only reachable when the
+            # firewall of the host allows that port.  The rule is opened
+            # before the route is published, so the release never answers
+            # on a port that the host drops.
+            await safe_emit(
+                "stdout", f"Opening port {binding.port} in the firewall of the host..."
+            )
+            allowed = await firewall.ensure_route_port_allowed(
+                executor,
+                port=binding.port,
+                comment=firewall.route_rule_comment(deployment.id),
+            )
+            if not allowed:
+                raise DeploymentOrchestrationError(
+                    f"The firewall of the host could not be opened for port {binding.port}; "
+                    "the route would not be reachable"
+                )
         if plan.create_dns_record and binding.supports_tls:
             dns_record_id = await _create_managed_dns_record(db, binding.host)
             if dns_record_id is None:

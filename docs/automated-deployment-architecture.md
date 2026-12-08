@@ -19,6 +19,7 @@ The authoritative implementation areas are:
 | Runtime and Cargo-manifest detection | `backend/app/services/deployment_scanner.py` |
 | Plan validation, normalization, hashing, and redaction | `backend/app/services/deployment_schemas.py` |
 | Container, Compose, secret, migration, health, Nginx, and rollback orchestration | `backend/app/services/deployment_orchestrator.py` |
+| Firewall rules of the published routes | `backend/app/services/firewall.py` |
 | Rootless Docker/Compose boundary | `backend/app/services/deployment_runtime.py` |
 | Privileged host actions | `backend/app/services/executor.py`, `backend/daemon/nexopanel_daemon.py` |
 | Nginx rendering | `backend/app/drivers/webserver/__init__.py`, `backend/app/templates/nginx_vhost.conf.j2` |
@@ -34,7 +35,7 @@ The deployment module separates three trust domains:
 
 1. **NexoPanel control plane** — the unprivileged API worker, control-plane database, audit log, and browser UI.
 2. **Deployment execution plane** — the configured rootless-oriented Docker daemon and per-deployment containers. Repository source, dependency installation, frontend builds, Cargo builds, migrations, and application processes do not execute as the NexoPanel service account merely because they came from an uploaded repository.
-3. **Privileged host integration** — Nginx, Certbot, and managed-database operations are delegated through the existing privilege-separated daemon and binary/argument allowlists.
+3. **Privileged host integration** — Nginx, Certbot, firewall and managed-database operations are delegated through the existing privilege-separated daemon and binary/argument allowlists.
 
 The rootful Docker Manager remains a separate administrator feature. The deployment runtime never falls back to `/var/run/docker.sock` or `/run/docker.sock`. Rootless operation is a privilege boundary, not complete tenant isolation: containers still share the host kernel and daemon, and network egress, filesystem, and global resource admission require separate controls.
 
@@ -154,6 +155,7 @@ The consequences of the route kind are:
 - The Nginx configuration of an `ip_port` route listens on the socket `<address>:<port>` and is the default server of that socket, so it answers every request that reaches the address whatever the `Host` header says.
 - The file name of the Nginx configuration carries the port for a dedicated route (`203-0-113-10-8080.conf`), so two applications may share an address without overwriting each other.
 - A certificate is issued only for a `domain` route on the standard ports, because a certificate belongs to a name that is reachable on the standard HTTP port. A dedicated-port or address-based route receives no certificate, no managed DNS record, and no `Website` row; it is recorded as an `InstalledApp` under its route.
+- A dedicated port also needs the firewall of the host. The orchestrator opens the port of the route through the privileged daemon before the route is published (`backend/app/services/firewall.py`), with the rule `ufw --force rule allow proto tcp from any to any port <port> comment "NexoPanel deployment <id>"`. The rule is closed again when the route is given back - when the route is changed or the deployment is deleted. Only the rule with the comment of the deployment is closed, so a port the operator opened by hand stays open. A route on the standard web ports does not touch the firewall; those ports belong to the websites of the panel.
 - The `APP_URL` of the release is the URL of the route.
 
 The route may be changed after the creation with `PUT /deployments/{id}/route`.

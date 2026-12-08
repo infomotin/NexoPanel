@@ -49,6 +49,7 @@ from app.db.models import (
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.drivers.webserver import NginxProvider
+from app.services import firewall
 from app.services.deployment_binding import (
     BINDING_DOMAIN,
     DeploymentBinding,
@@ -1231,6 +1232,10 @@ async def _release_managed_route(
     configuration it found; a route that did not exist before is removed.
     The web server is validated and reloaded afterwards, so the host never
     keeps a configuration it refuses to load.
+
+    A route on a port of its own also returns the port to the firewall:
+    the rule the panel opened for the deployment is closed, so the port
+    does not stay open for an application that is gone.
     """
     provider = NginxProvider(get_distro_driver())
     executor = get_node_executor(deployment.node_id)
@@ -1262,6 +1267,14 @@ async def _release_managed_route(
     if not reload_result.ok:
         raise RuntimeError(
             f"Nginx reload failed: {reload_result.stderr or reload_result.stdout}"
+        )
+    if binding.has_dedicated_port:
+        # The web server does not listen on the port any more, so the
+        # firewall may close it again.
+        await firewall.release_route_port(
+            executor,
+            port=binding.port,
+            comment=firewall.route_rule_comment(deployment.id),
         )
 
 
@@ -1812,6 +1825,14 @@ async def delete_deployment(
             if not reload_result.ok:
                 raise RuntimeError(
                     f"Nginx reload failed: {reload_result.stderr or reload_result.stdout}"
+                )
+            if binding.has_dedicated_port:
+                # The route is gone, so the port of the route is closed in
+                # the firewall as well.
+                await firewall.release_route_port(
+                    executor,
+                    port=binding.port,
+                    comment=firewall.route_rule_comment(deployment.id),
                 )
         except Exception as exc:
             failures.append(f"nginx: {exc}")

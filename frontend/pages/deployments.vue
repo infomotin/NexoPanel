@@ -483,6 +483,16 @@
               </template>
               <template v-if="planHash"> · Plan <code class="font-mono">{{ shortHash(planHash) }}</code></template>
             </p>
+            <a
+              v-if="deploymentUrl(reviewDetail)"
+              :href="deploymentUrl(reviewDetail)"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 mt-1 text-[10px] font-semibold text-emerald-700 hover:text-emerald-800"
+            >
+              <ExternalLink class="w-3 h-3" />
+              <span>Open {{ deploymentUrl(reviewDetail) }}</span>
+            </a>
           </div>
           <button class="np-btn-secondary" :disabled="isDeploying" @click="closeReviewModal">Close</button>
         </div>
@@ -504,7 +514,13 @@
           </div>
 
           <div class="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-blue-800">
-            The runtime was detected automatically. Review every setting before approving the deployment plan.
+            <template v-if="deploymentStatus(reviewDetail) === 'review'">
+              The runtime was detected automatically. Review every setting before approving the deployment plan.
+            </template>
+            <template v-else>
+              This deployment is already published. Review the settings of the release - editing the plan returns the
+              deployment to review, so the plan is approved again before the next release.
+            </template>
           </div>
 
           <section class="rounded-md border border-slate-200 bg-white p-3 space-y-3">
@@ -967,7 +983,8 @@
             <template v-if="!canWrite">Your account does not have permission to approve deployment plans.</template>
             <template v-else-if="deploymentStatus(reviewDetail) === 'deploying'">The plan is locked while the deployment is running.</template>
             <template v-else-if="['approved', 'failed'].includes(deploymentStatus(reviewDetail))">This plan is approved. Editing it returns the deployment to review and requires a new approval.</template>
-            <template v-else-if="['succeeded', 'cancelled'].includes(deploymentStatus(reviewDetail))">This deployment is no longer running. Editing its plan returns it to review and requires a new approval.</template>
+            <template v-else-if="deploymentStatus(reviewDetail) === 'succeeded'">This deployment is running. Editing its plan returns it to review and requires a new approval.</template>
+            <template v-else-if="deploymentStatus(reviewDetail) === 'cancelled'">This deployment is no longer running. Editing its plan returns it to review and requires a new approval.</template>
             <template v-else>Only a deployment in review can be approved.</template>
           </div>
         </div>
@@ -1110,6 +1127,7 @@ import {
   Archive,
   CheckCircle2,
   Database,
+  ExternalLink,
   FileText,
   GitBranch,
   Globe,
@@ -2465,6 +2483,19 @@ function deploymentRoute(deployment: DeploymentDetail | DeploymentSummary | null
   // from the last group of the address.
   if (domain.includes(':')) return `[${domain}]:${port}`
   return `${domain}:${port}`
+}
+
+// The public address of a deployment that is published.  The panel only
+// offers the link when the deployment owns a route, so the operator never
+// clicks a link that cannot work.
+function deploymentUrl(deployment: DeploymentDetail | DeploymentSummary | null): string {
+  if (!deployment) return ''
+  const url = String((deployment as Record<string, unknown>).url || '').trim()
+  if (url) return url
+  const route = deploymentRoute(deployment)
+  if (!route) return ''
+  if (route.startsWith('http://') || route.startsWith('https://')) return route
+  return `http://${route}`
 }
 
 function deploymentBindingType(deployment: DeploymentDetail | DeploymentSummary | null): string {
