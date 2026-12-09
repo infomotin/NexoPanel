@@ -59,6 +59,8 @@ former `system.py` endpoints used) and is guarded by the existing
 | `GET` | `/system/packages/operations` | Operation history |
 | `GET` | `/system/packages/operations/{id}` | Operation detail including the log |
 | `POST` | `/system/packages/operations/clear` | Clear the operation history |
+| `POST` | `/system/packages/php/install` | Install one PHP version on the host (SSE) |
+| `POST` | `/system/packages/php/uninstall` | Remove one PHP version from the host (SSE) |
 | `POST` | `/system/packages/php/security-update` | Update the installed PHP runtime |
 | `POST` | `/system/packages/python/security-update` | Update the installed Python runtime |
 | `POST` | `/system/packages/{action}` | Legacy single-action entry point (`install`, `remove`, `upgrade`) |
@@ -138,7 +140,67 @@ tarball or Git repository.
 | `PACKAGE_OPERATION_LOG_MAX_BYTES` | `512 KiB` | Size budget of a stored operation log |
 | `PACKAGE_OPERATION_HISTORY_LIMIT` | `200` | Number of operations kept in the history |
 
-## 7. Operation history
+## 7. PHP runtimes
+
+A distribution carries one PHP version in its archive, and the repository of
+Ondřej Surý carries a build of every version the panel may offer (7.0 up to
+8.5). The repository publishes one **suite** per release of the distribution,
+so a host whose own release has no suite yet can still install an older
+version: the panel then enables the suite of the newest release that
+publishes it.
+
+**The PHP tab of `/packages`** lists every version the panel manages with its
+state (running, stopped, not installed), its source (the archive of the
+distribution, the repository of the maintainer, or a compatibility suite), the
+package version of the host and the socket of the runtime. A version that no
+suite publishes is marked as *not offered by this host* and cannot be
+installed.
+
+**`POST /system/packages/php/install`** carries out the installation:
+
+1. The panel asks APT whether the host already offers the version.
+2. If it does not, the panel looks for a suite that publishes it, writes the
+   key, the source and the pins of that suite, and refreshes the index of the
+   host.
+3. The packages of the version (`php<version>-fpm`, `-cli`, `-common` and the
+   extensions `mysql`, `curl`, `mbstring`, `xml`, `zip` and `gd` - only those
+   the index really offers) are installed with
+   `apt-get install --no-install-recommends`.
+4. The service `php<version>-fpm` is enabled and started.
+
+**`POST /system/packages/php/uninstall`** stops the service, purges the
+packages of the version and removes the repository again when it was the last
+version of it. The package `php-common` of the distribution is restored
+afterwards, so the host keeps only the packages it needs.
+
+### The pins of a compatibility suite
+
+The suite of an older release brings packages that were built for that
+release. Two pins keep the host consistent:
+
+| Pin | Priority | Reason |
+|---|---|---|
+| `Package: *` | `100` | Every package of the suite stays below the packages of the host, so the release of the host always wins. |
+| `Package: php-common` | `600` | The `php-common` of the distribution breaks the shared files of every other PHP version, while the `php-common` of the repository supports all of them. |
+
+The suite of the release of the host does not need a compatibility suite, but
+it uses the same pins, because the packages of the repository have to be able
+to live next to the packages of the distribution.
+
+### Trust
+
+* The key of the repository is embedded in the panel and its fingerprint is
+  documented (`B8DC 7E53 9466 56EF BCE4 C1DD 71DE AAB4 4AD4 CAB6` for Ubuntu,
+  `1505 8500 A023 5D97 F5D1 0063 B188 E2B6 95BD 4743` for Debian). The key is
+  written to `/etc/apt/trusted.gpg.d/nexopanel-php.asc` and the source refers
+  to it with `Signed-By`.
+* Only the three roots of APT are written: `/etc/apt/sources.list.d/`,
+  `/etc/apt/preferences.d/` and `/etc/apt/trusted.gpg.d/`. They are part of
+  the allowlist of the privileged daemon.
+* The index of a repository is read over HTTPS and cached for six hours. The
+  panel never trusts a package name it did not read from the index.
+
+## 8. Operation history
 
 Every operation (bulk action, curated install, source build, legacy action)
 is stored in the new `package_operations` table with the action, the affected
@@ -151,7 +213,7 @@ chatty compiler cannot exhaust the control-plane database. The history is
 readable through `/system/packages/operations` and can be cleared with
 `POST /system/packages/operations/clear`.
 
-## 8. Frontend
+## 9. Frontend
 
 `frontend/pages/packages.vue` exposes nine tabs: Curated Stack, Global Store,
 Bulk Operations, Install from Source, PHP, Python, Installed DPKG, Update
@@ -161,3 +223,9 @@ confirmation, the Update Centre lists the upgradable packages with their
 suite and candidate versions, and the Operation History tab shows the stored
 log of every operation. The source-build form and the presets are driven by
 `GET /system/packages/presets`, so the UI and the backend cannot drift apart.
+
+The PHP tab drives the runtimes of the host: it lists every version with its
+state and its source, installs a version with
+`POST /system/packages/php/install` and removes it with
+`POST /system/packages/php/uninstall`. Both run as a stream of events, so the
+operator sees the progress of the installation while it runs.

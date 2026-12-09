@@ -270,16 +270,26 @@ of the ACME challenge (`/var/www/_letsencrypt/.well-known/acme-challenge`).
 At the end it reports the state of the plane with `scripts/verify-hosting.sh`.
 
 The panel only offers a PHP version that is really installed on the host. The
-distributions ship one version; additional versions are installed from the
-repositories of the host before or during the installation:
+distributions ship one version; the additional versions are installed either
+from the repositories that are configured on the host or from the official
+repository of Ondřej Surý, which publishes a build of every version the panel
+may offer:
 
 ```bash
-# 8.2 and 8.3 from the repositories that are configured on the host
-sudo NEXOPANEL_PHP_VERSIONS="8.2 8.3" bash scripts/install.sh
+# 7.4 and 8.3 from the repositories that are configured on the host
+sudo NEXOPANEL_PHP_VERSIONS="7.4 8.3" bash scripts/install.sh
 ```
 
-No third-party repository is added automatically — a version that is not in the
-repositories of the host is reported and skipped.
+A version that neither the archive of the distribution nor the configured
+repositories carry is taken from the repository of Ondřej Surý: the installer
+enables the suite of the release that publishes it, pins that suite below the
+packages of the host and installs the runtime together with its extensions.
+
+The same is possible at any time on the `/packages` page, in the tab **PHP**:
+the table lists every version the panel manages (7.0 up to 8.5) with its
+state and its source, and the installation of a version runs as a stream of
+events. Because every application has its own PHP-FPM pool, several versions
+may run at the same time — a site on PHP 7.0 next to another one on PHP 8.5.
 
 ### Updating an existing installation
 

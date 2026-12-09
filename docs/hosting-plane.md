@@ -166,6 +166,12 @@ allowlist of paths, binaries and argument shapes.
 * The supported versions are the ones the panel is configured for
   (`HOSTING_PHP_VERSIONS`, 7.0 … 8.5 by default); every other value is
   refused.
+* A version is only offered when its package is really installed on the
+  host. The versions of the host are discovered with `dpkg-query`, so an
+  application may run on PHP 7.0 next to another one that runs on PHP 8.5.
+* A version that the archive of the distribution does not carry is installed
+  from the repository of Ondřej Surý - see
+  [`package-manager-module.md`](./package-manager-module.md#7-php-runtimes).
 * Every application gets its own pool in
   `/etc/php/<VER>/fpm/pool.d/<slug>.conf` and its own socket
   `/run/php/php<VER>-fpm-<slug>.sock`.
@@ -176,6 +182,32 @@ allowlist of paths, binaries and argument shapes.
   the temporary directories) and allows the operator to override
   `memory_limit`, `upload_max_filesize`, `post_max_size`,
   `max_execution_time` and `error_log`.
+
+### Installing a version
+
+The runtimes of the host are managed on the `/packages` page, in the PHP tab.
+A version that the host does not carry is installed from the repository of
+Ondřej Surý: the panel enables the suite of the release that publishes it,
+pins it below the packages of the host and installs the runtime together with
+its extensions. The repository is removed again as soon as the last version of
+it is uninstalled.
+
+Because every application has its own pool, a version may be installed while
+the sites that run on another version keep serving their requests.
+
+### The pools of the old versions
+
+The pool of an application is written for the version the application runs
+on, and the directives that the version does not know are left out. The
+directive `decorate_workers_output` only arrived with PHP 8.0, so the panel
+writes it for the versions from 8.0 onwards and omits it for the older ones -
+a pool of PHP 7.0 that carries it would be refused by the runtime with
+`unknown entry 'decorate_workers_output'` and the site would never start.
+
+The panel therefore knows the first version that understands every directive
+of the pool template (`supports_decorate_workers_output()` in
+`backend/app/services/hosting/php_fpm.py`). A new directive needs the same
+treatment: the version that introduced it decides whether it is written.
 
 ### The zero-downtime version switch
 
@@ -368,7 +400,10 @@ The daemon (`backend/daemon/nexopanel_daemon.py`) is the only component that
 may change the host. It enforces:
 
 * the write prefixes `/etc/nginx/`, `/etc/php/`, `/etc/systemd/system/`,
-  `/srv/apps/`, `/var/log/panel/`, `/usr/lib/nexopanel/` and `/var/www/`,
+  `/srv/apps/`, `/var/log/panel/`, `/usr/lib/nexopanel/`, `/var/www/` and the
+  three roots of APT (`/etc/apt/sources.list.d/`, `/etc/apt/preferences.d/`
+  and `/etc/apt/trusted.gpg.d/`), which the package manager uses to enable the
+  repository of a PHP version,
 * the read prefixes of the hosting configuration roots,
 * a per-binary allowlist with a strict argument grammar (`php-fpm<VER> -t`,
   `nginx -t`, `certbot certonly …`, `mariadb …` with a loopback target),

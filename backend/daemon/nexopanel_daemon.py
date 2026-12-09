@@ -166,6 +166,12 @@ ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     "/etc/opendkim/",
     "/etc/letsencrypt/",
     "/etc/systemd/system/",
+    # The repositories of APT: the package manager enables the repository of
+    # Ondřej Surý when a PHP version is missing on the host, and pins it below
+    # the packages of the host.
+    "/etc/apt/sources.list.d/",
+    "/etc/apt/preferences.d/",
+    "/etc/apt/trusted.gpg.d/",
     "/var/www/",
     "/var/mail/vhosts/",
     "/var/backups/nexopanel/",
@@ -691,7 +697,15 @@ SYSTEMCTL_ACTIONS = {
 }
 
 APT_ACTIONS = {"update", "install", "remove", "purge", "upgrade", "--only-upgrade", "clean", "autoremove"}
-APT_FLAGS = {"-y", "-q", "-qq", "--only-upgrade", "--allow-downgrades", "--allow-remove-essential"}
+APT_FLAGS = {
+    "-y",
+    "-q",
+    "-qq",
+    "--only-upgrade",
+    "--allow-downgrades",
+    "--allow-remove-essential",
+    "--no-install-recommends",
+}
 
 NGINX_SIGNALS = {"reload", "reopen"}
 

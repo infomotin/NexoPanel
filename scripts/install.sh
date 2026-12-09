@@ -21,9 +21,14 @@ INSTALL_AGENT=0
 
 # The versions of PHP the hosting plane may offer.  The panel only offers a
 # version that is really installed, so every version that should be
-# selectable has to be provisioned here.  The packages are taken from the
-# repositories of the host - no third-party repository is added silently.
+# selectable has to be provisioned here.  A version that the archive of the
+# host does not carry is taken from the repository of Ondřej Surý, which
+# publishes one suite per release of the distribution.
 PHP_VERSIONS="${NEXOPANEL_PHP_VERSIONS:-}"
+PHP_REPO_KEY_FINGERPRINT="B8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6"
+PHP_REPO_DEBIAN_FINGERPRINT="15058500A0235D97F5D10063B188E2B695BD4743"
+PHP_REPO_KEY_PATH="/etc/apt/trusted.gpg.d/nexopanel-php.asc"
+PHP_REPO_DEBIAN_KEY_PATH="/etc/apt/trusted.gpg.d/nexopanel-php.gpg"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -129,9 +134,110 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# The additional PHP versions of the hosting plane.  A version that is not in
-# the repositories of this host is reported, never installed from an unknown
-# source.
+# The additional PHP versions of the hosting plane.  A version that the
+# archive of the host does not carry comes from the repository of Ondřej
+# Surý.  The repository publishes one suite per release of the distribution,
+# so the panel installs such a version from the newest release that
+# publishes it and pins that suite below the packages of the host.
+php_repository_uri() {
+  if [[ "${OS_ID}" == "debian" ]]; then
+    echo "https://packages.sury.org/php"
+  else
+    echo "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"
+  fi
+}
+
+php_repository_key_url() {
+  if [[ "${OS_ID}" == "debian" ]]; then
+    echo "https://packages.sury.org/php/apt.gpg"
+  else
+    echo "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x${PHP_REPO_KEY_FINGERPRINT}"
+  fi
+}
+
+php_repository_key_fingerprint() {
+  if [[ "${OS_ID}" == "debian" ]]; then
+    echo "${PHP_REPO_DEBIAN_FINGERPRINT}"
+  else
+    echo "${PHP_REPO_KEY_FINGERPRINT}"
+  fi
+}
+
+php_repository_key_path() {
+  if [[ "${OS_ID}" == "debian" ]]; then
+    echo "${PHP_REPO_DEBIAN_KEY_PATH}"
+  else
+    echo "${PHP_REPO_KEY_PATH}"
+  fi
+}
+
+# The suites the panel may take a PHP version from: the release of the host
+# first, then the releases that are older than it.
+php_repository_suites() {
+  local suites=("${VERSION_CODENAME:-}")
+  case "${OS_ID}:${OS_VER}" in
+    ubuntu:26.04) suites+=("noble" "jammy" "focal") ;;
+    ubuntu:24.04) suites+=("jammy" "focal") ;;
+    ubuntu:22.04) suites+=("focal") ;;
+  esac
+  printf '%s\n' "${suites[@]}"
+}
+
+ensure_php_repository() {
+  # Enable the suite of a release of the distribution and refresh the index.
+  local suite="$1"
+  local key_path fingerprint
+  key_path="$(php_repository_key_path)"
+  fingerprint="$(php_repository_key_fingerprint)"
+
+  if [[ ! -f "${key_path}" ]]; then
+    if ! curl -fsSL "$(php_repository_key_url)" -o "${key_path}"; then
+      rm -f "${key_path}"
+      return 1
+    fi
+    chmod 0644 "${key_path}"
+    # The key is only trusted when its fingerprint is the expected one.
+    if ! gpg --show-keys --with-colons "${key_path}" 2>/dev/null | grep -q "^fpr:::::::::${fingerprint}:"; then
+      rm -f "${key_path}"
+      return 1
+    fi
+  fi
+
+  {
+    echo "Types: deb"
+    echo "URIs: $(php_repository_uri)"
+    echo "Suites: ${suite}"
+    echo "Components: main"
+    echo "Signed-By: ${key_path}"
+    if [[ "${OS_ID}" != "debian" ]]; then
+      # The archive of the release carries the runtime libraries that the
+      # release of the host no longer ships (the PCRE library of PHP 7.0).
+      echo ""
+      echo "Types: deb"
+      echo "URIs: http://archive.ubuntu.com/ubuntu"
+      echo "Suites: ${suite}"
+      echo "Components: main universe"
+      echo "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"
+    fi
+  } > "/etc/apt/sources.list.d/nexopanel-php-${suite}.sources"
+
+  # Every package of the suite stays below the packages of the host, but the
+  # shared package of PHP moves above them: the package of the distribution
+  # breaks the shared files of every other PHP version, the package of the
+  # repository supports all of them.
+  cat > "/etc/apt/preferences.d/nexopanel-php-${suite}.pref" <<EOF
+Package: *
+Pin: release n=${suite}
+Pin-Priority: 100
+
+Package: php-common
+Pin: release n=${suite}
+Pin-Priority: 600
+EOF
+
+  apt-get update -qq || return 1
+}
+
 if [[ -n "$PHP_VERSIONS" ]]; then
   for version in ${PHP_VERSIONS//,/ }; do
     [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || continue
@@ -139,12 +245,33 @@ if [[ -n "$PHP_VERSIONS" ]]; then
       log "PHP ${version}-fpm is already installed"
       continue
     fi
-    if apt-cache show "php${version}-fpm" >/dev/null 2>&1; then
-      log "Installing php${version}-fpm..."
-      apt-get install -y -q "php${version}-fpm" || log "php${version}-fpm could not be installed"
-    else
-      log "php${version}-fpm is not in the repositories of this host - skipped"
+    if ! apt-cache show "php${version}-fpm" >/dev/null 2>&1; then
+      # The archive of the host does not carry the version: the repository of
+      # the maintainer publishes it for one of the releases of the host.
+      found=""
+      for suite in $(php_repository_suites); do
+        [[ -n "${suite}" ]] || continue
+        if ensure_php_repository "${suite}"; then
+          if apt-cache show "php${version}-fpm" >/dev/null 2>&1; then
+            found="${suite}"
+            log "PHP ${version} comes from the repository of Ondřej Surý (${suite})"
+            break
+          fi
+        fi
+      done
+      if [[ -z "${found}" ]]; then
+        log "php${version}-fpm is not published for this host - skipped"
+        continue
+      fi
     fi
+    PACKAGES=("php${version}-fpm" "php${version}-cli" "php${version}-common")
+    for extension in mysql curl mbstring xml zip gd; do
+      if apt-cache show "php${version}-${extension}" >/dev/null 2>&1; then
+        PACKAGES+=("php${version}-${extension}")
+      fi
+    done
+    log "Installing ${PACKAGES[*]}..."
+    apt-get install -y -q --no-install-recommends "${PACKAGES[@]}" || log "php${version}-fpm could not be installed"
   done
 fi
 

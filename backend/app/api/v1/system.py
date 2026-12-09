@@ -40,7 +40,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
-from app.services import apt_index
+from app.services import php_runtime
 from app.services.executor import get_node_executor
 from app.services.procinfo import collect_listening_ports_privileged, collect_processes
 from app.services.updater import check_for_updates
@@ -287,62 +287,17 @@ async def control_service(
 
 @router.get("/runtimes/php")
 async def get_php_runtimes(_: User = Depends(require_permission("websites:read"))) -> list[dict]:
+    """The PHP versions of the host.
+
+    A distribution carries one PHP version in its archive, and the repository
+    of Ondřej Surý carries a build of every version the panel may offer.  The
+    answer names the repository a version comes from, so the operator knows
+    that an old version is installed from the repository of the maintainer
+    and not from the archive of the distribution.
+    """
     executor = get_node_executor()
-    distro = get_distro_driver()
-    versions = ["8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"]
-    results = []
-
-    res = await executor.run_command(
-        ["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"]
-    )
-    installed_pkgs = set()
-    if res.ok:
-        for line in res.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 3 and "installed" in parts[2]:
-                installed_pkgs.add(parts[0])
-
-    # The archive of a release carries one PHP version, and the third party
-    # repository only covers the releases it has published a build for, so
-    # the panel tells which versions the host can really install.
-    fpm_packages = [f"php{version}-fpm" for version in versions]
-    candidates = await apt_index.candidates(executor, fpm_packages)
-    offered = apt_index.php_versions(candidates)
-
-    for v in versions:
-        fpm_pkg = f"php{v}-fpm"
-        is_installed = fpm_pkg in installed_pkgs
-        is_available = apt_index.is_available(candidates, fpm_pkg)
-        service_status = "inactive"
-        if is_installed:
-            try:
-                svc_cmd = distro.build_service_control_cmd(fpm_pkg, "is-active")
-                svc_res = await executor.run_command(svc_cmd)
-                service_status = svc_res.stdout.strip() or ("active" if svc_res.ok else "inactive")
-            except Exception:
-                service_status = "inactive"
-
-        status_text = "Running" if service_status == "active" else ("Installed" if is_installed else "Not Installed")
-        results.append({
-            "version": v,
-            "is_installed": is_installed,
-            "is_available": is_available,
-            "socket": f"/run/php/php{v}-fpm.sock",
-            "service_status": service_status,
-            "label": f"PHP {v} ({status_text})",
-            "availability_note": (
-                ""
-                if is_available is not False or is_installed
-                else f"PHP {v} is not offered for {apt_index.host_description()}"
-                + (
-                    "; this host offers " + ", ".join(f"PHP {version}" for version in offered) + "."
-                    if offered
-                    else "."
-                )
-            ),
-        })
-
-    return results
+    runtimes = await php_runtime.collect_runtimes(executor)
+    return [runtime.as_dict() for runtime in runtimes]
 
 
 @router.get("/runtimes/python")

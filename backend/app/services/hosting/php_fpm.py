@@ -43,6 +43,25 @@ INTEGER_RE = re.compile(r"^\d{1,5}$")
 #: The PHP-FPM service unit of a version.
 SERVICE_TEMPLATE = "php{version}-fpm"
 
+#: The first PHP version that knows the directive ``decorate_workers_output``.
+#: The older versions of the runtime refuse a pool that carries it.
+DECORATE_WORKERS_OUTPUT_SINCE = "8.0"
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    """A PHP version as a tuple of numbers."""
+    return tuple(int(part) for part in value.split("."))
+
+
+def supports_decorate_workers_output(version: str) -> bool:
+    """Does the version of the runtime know the directive?
+
+    ``decorate_workers_output`` was introduced in PHP 8.0.  A pool of an
+    older version that carries the directive is refused by the runtime, so
+    the panel only writes it when the version understands it.
+    """
+    return _version_tuple(version) >= _version_tuple(DECORATE_WORKERS_OUTPUT_SINCE)
+
 
 def validate_php_version(value: str) -> str:
     """Validate a PHP version such as ``8.2``."""
@@ -167,6 +186,7 @@ def render_pool(spec: PhpSpec, *, app_root: str) -> str:
         max_execution_time=overrides.get("max_execution_time", "300"),
         error_log=overrides.get("error_log", spec.error_log),
         php_version=spec.php_version,
+        decorate_workers_output=supports_decorate_workers_output(spec.php_version),
     )
 
 

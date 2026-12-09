@@ -24,6 +24,10 @@ class OSReleaseInfo:
     version_id: str
     pretty_name: str
     arch: str
+    # The codename of the release ("noble", "bookworm").  It names the suite
+    # of the repositories of the distribution, so the panel knows which
+    # packages it may take from them.
+    codename: str = ""
 
 
 def parse_os_release(path: Path = Path("/etc/os-release")) -> OSReleaseInfo:
@@ -42,6 +46,7 @@ def parse_os_release(path: Path = Path("/etc/os-release")) -> OSReleaseInfo:
     distro_id = data.get("ID", "").lower()
     version_id = data.get("VERSION_ID", "").strip()
     pretty_name = data.get("PRETTY_NAME", f"{distro_id} {version_id}")
+    codename = data.get("VERSION_CODENAME", "").strip()
     arch = platform.machine().lower()
 
     return OSReleaseInfo(
@@ -49,6 +54,7 @@ def parse_os_release(path: Path = Path("/etc/os-release")) -> OSReleaseInfo:
         version_id=version_id,
         pretty_name=pretty_name,
         arch=arch,
+        codename=codename,
     )
 
 

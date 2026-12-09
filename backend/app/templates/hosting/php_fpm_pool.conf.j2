@@ -24,8 +24,8 @@ pm.max_requests = {{ pm_max_requests }}
 
 request_terminate_timeout = {{ request_terminate_timeout }}
 catch_workers_output = yes
-decorate_workers_output = no
-clear_env = yes
+{% if decorate_workers_output %}decorate_workers_output = no
+{% endif %}clear_env = yes
 
 ; The application may only read and write inside its own root.
 php_admin_value[open_basedir] = {{ open_basedir }}

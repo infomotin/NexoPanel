@@ -518,6 +518,36 @@ centre and the builds from a source.
 * The **source builds** never run as root: the build happens unprivileged in
   a private directory and only the staged result is published.
 
+### The PHP tab — several PHP versions on one host
+
+The tab **PHP** lists every PHP version the panel manages (7.0 up to 8.5) with
+its state and its source:
+
+| Column | Meaning |
+|---|---|
+| **PHP Version** | the version and whether its release is still maintained |
+| **Status** | `Running`, `Stopped`, `Not Installed` or `Not offered by this host` |
+| **Source** | the archive of the distribution, the repository of Ondřej Surý, or the release that publishes the version |
+| **Socket** | the socket of the runtime of the version |
+| **Service Actions** | restart or stop the service of the version |
+| **Package Actions** | install or uninstall the version |
+
+A distribution carries one PHP version in its archive. Every other version
+comes from the official repository of Ondřej Surý, which publishes one suite
+per release of the distribution. When a version is missing, the panel enables
+the suite that publishes it, pins it **below** the packages of the host and
+installs the runtime together with its extensions (`mysql`, `curl`,
+`mbstring`, `xml`, `zip` and `gd`). The stream shows every step, so the
+operator sees which repository was enabled and which packages were installed.
+
+The repository is removed again as soon as the last version of it is
+uninstalled, and the `php-common` package of the distribution takes its place.
+
+Every application has its own PHP-FPM pool, so several versions may run at the
+same time: a site may run on PHP 7.0 while another one runs on PHP 8.5. The
+versions that are installed appear in the version switch of a site
+(`/websites` → **PHP version**) and in the plan of a deployment.
+
 The details are in [`package-manager-module.md`](./package-manager-module.md).
 
 ---

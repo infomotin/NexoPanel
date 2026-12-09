@@ -655,6 +655,7 @@
             <tr>
               <th class="w-44">PHP Version</th>
               <th class="w-32 text-center">Status</th>
+              <th class="w-48">Source</th>
               <th>UNIX Domain Socket Path</th>
               <th class="w-40 text-center">Service Actions</th>
               <th class="w-32 text-right">Package Actions</th>
@@ -669,10 +670,7 @@
                   </div>
                   <div>
                     <span class="block">PHP {{ r.version }}</span>
-                    <span v-if="r.version === '8.5'" class="text-[10px] text-amber-600 font-medium">Next-Gen Preview</span>
-                    <span v-else-if="r.version === '8.4'" class="text-[10px] text-emerald-600 font-medium">Latest Active Stable</span>
-                    <span v-else-if="r.version === '8.3'" class="text-[10px] text-emerald-600 font-medium">LTS Production</span>
-                    <span v-else class="text-[10px] text-slate-400">Security LTS</span>
+                    <span class="text-[10px] font-medium" :class="phpBadgeClass(r.version)">{{ phpBadge(r.version) }}</span>
                   </div>
                 </div>
               </td>
@@ -702,6 +700,29 @@
                   class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-400"
                 >
                   Not Installed
+                </span>
+              </td>
+              <td>
+                <span
+                  v-if="r.is_installed"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200"
+                >
+                  {{ r.from_repository ? 'Ondřej Surý repository' : 'Distribution archive' }}
+                </span>
+                <span
+                  v-else-if="r.repository"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200"
+                  :title="r.availability_note"
+                >
+                  {{ r.repository }}
+                </span>
+                <span v-else class="text-slate-400 text-[11px]">-</span>
+                <span
+                  v-if="r.package_version"
+                  class="block mt-1 font-mono text-[10px] text-slate-400 truncate"
+                  :title="r.package_version"
+                >
+                  {{ r.package_version }}
                 </span>
               </td>
               <td class="font-mono text-[11px] text-slate-600">
@@ -750,6 +771,18 @@
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div class="np-card p-3 bg-slate-50 border-slate-200 text-[11px] text-slate-600 leading-relaxed">
+        <p class="font-semibold text-slate-800 mb-1">How the panel installs a PHP version</p>
+        <p>
+          A distribution carries one PHP version in its archive. Every other version comes from the
+          official repository of Ondřej Surý, which publishes one suite per release of the
+          distribution. When a version is missing, the panel enables the suite that publishes it,
+          pins it below the packages of the host and installs the runtime together with its
+          extensions. The repository is removed again as soon as the last version of it is
+          uninstalled.
+        </p>
       </div>
     </div>
 
@@ -1465,6 +1498,25 @@ async function loadPhpRuntimes() {
   }
 }
 
+// The badge of a version tells the operator how long the release of PHP is
+// supported: the versions below 8.0 reached the end of their life, and the
+// panel keeps them for the applications that still need them.
+function phpBadge(version: string) {
+  if (version === '8.5') return 'Next-Gen Preview'
+  if (version === '8.4') return 'Latest Active Stable'
+  if (version === '8.3') return 'LTS Production'
+  if (version === '8.2' || version === '8.1' || version === '8.0') return 'Security Maintained'
+  if (version === '7.4') return 'Security LTS'
+  return 'End of life'
+}
+
+function phpBadgeClass(version: string) {
+  if (version === '8.5') return 'text-amber-600'
+  if (version === '8.4' || version === '8.3') return 'text-emerald-600'
+  if (version === '7.4' || version === '8.2' || version === '8.1' || version === '8.0') return 'text-slate-500'
+  return 'text-rose-600'
+}
+
 async function loadPythonRuntimes() {
   try {
     const res = await apiFetch<any[]>('/system/runtimes/python')
@@ -1742,8 +1794,8 @@ async function confirmUninstall(item: any) {
 async function installPhpVersion(version: string) {
   await startSseStream(
     `Installing PHP ${version} Runtime`,
-    `${apiBase}/system/packages/curated/php${version}/install`,
-    {}
+    `${apiBase}/system/packages/php/install`,
+    { version }
   )
 }
 
@@ -1751,8 +1803,8 @@ async function uninstallPhpVersion(version: string) {
   if (!confirm(`Are you sure you want to uninstall PHP ${version}?`)) return
   await startSseStream(
     `Uninstalling PHP ${version}`,
-    `${apiBase}/system/packages/curated/php${version}/uninstall`,
-    {}
+    `${apiBase}/system/packages/php/uninstall`,
+    { version }
   )
 }
 

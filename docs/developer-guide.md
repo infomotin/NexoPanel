@@ -68,6 +68,8 @@ prerendered bundle of the frontend live on the same origin.
 │   │   │   ├── deployment_*.py     the automated deployment module (see section 8)
 │   │   │   ├── ai_*.py             the assistant, the providers, the agent, the models, the skills
 │   │   │   ├── packages.py         the APT policy: the validation and the command construction
+│   │   │   ├── apt_index.py        what the repositories of the host really offer
+│   │   │   ├── php_runtime.py      the PHP versions of the host: repositories, pins and installation
 │   │   │   ├── databases.py        the database service
 │   │   │   ├── rust.py             the Rust runtime components
 │   │   │   ├── cron.py             the scheduler of the cron jobs
@@ -92,7 +94,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │           └── panel_acme_dns_hook.py
 │   ├── daemon/
 │   │   └── nexopanel_daemon.py     the only component that may change the host
-│   └── tests/                      the test suite (27 modules, see section 9)
+│   └── tests/                      the test suite (32 modules, see section 9)
 │
 ├── frontend/                        the Nuxt 3 application
 │   ├── nuxt.config.ts               the configuration (SPA mode, Pinia, Tailwind)
@@ -334,6 +336,39 @@ ever fight with the server block of a site for the `default_server` role.
 
 The details are in [`hosting-plane.md`](./hosting-plane.md).
 
+### The PHP versions of the host
+
+`backend/app/services/php_runtime.py` owns the versions of PHP the host
+carries. It is free of FastAPI and of the database: it takes a `NodeExecutor`
+and returns plain data.
+
+| Function | Responsibility |
+|---|---|
+| `candidate_repositories()` | the suites the panel may take a version from: the release of the host first, then the older releases |
+| `repository_packages()` | the packages a suite publishes, read over HTTPS and cached for six hours |
+| `resolve_repositories()` | the suite that publishes a version, for several versions at once |
+| `source_content()` / `preferences_content()` | the deb822 source and the pins of a suite |
+| `ensure_repository()` | writes the key, the source and the pins, and refreshes the index of the host |
+| `collect_runtimes()` | the state of every version: installed, available, running, and where it comes from |
+| `install_version()` / `uninstall_version()` | the installation and the removal, including the repository and the shared package |
+
+Two rules are worth knowing before changing the module:
+
+* **The pins decide the health of the host.** Every package of a suite is
+  pinned below the packages of the host (`Pin-Priority: 100`), but
+  `php-common` is pinned above them (`Pin-Priority: 600`). The `php-common`
+  of the distribution breaks the shared files of every other PHP version, so
+  the package of the repository has to win - otherwise no old version can be
+  installed next to the version of the distribution.
+* **The key is embedded, not fetched blindly.** The public key of the
+  repository of Ondřej Surý is part of the module, together with its
+  fingerprint. The panel writes it to `/etc/apt/trusted.gpg.d/` and the source
+  refers to it with `Signed-By`.
+
+The endpoints are `POST /system/packages/php/install` and
+`POST /system/packages/php/uninstall` (both stream their progress), and the
+listing is `GET /system/runtimes/php`.
+
 ---
 
 ## 8. The automated deployment module
@@ -520,6 +555,8 @@ replace the model of the running agent with a model of the test.
 | `test_deployment_bindings.py` | the route of a deployment and the Laravel options |
 | `test_deployment_scanner_source.py` | the scanner, the schema bootstrap, the generated artifacts |
 | `test_packages.py` | the APT policy |
+| `test_packages_availability.py` | what the repositories of the host really offer |
+| `test_php_runtime.py` | the PHP versions of the host: the repositories, the pins, the installation and the removal |
 | `test_cron_module.py` | the scheduler |
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |

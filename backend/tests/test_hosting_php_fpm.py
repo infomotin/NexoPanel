@@ -10,6 +10,7 @@ from app.services.hosting.php_fpm import (
     pool_path,
     render_pool,
     socket_path,
+    supports_decorate_workers_output,
     validate_php_settings,
     validate_php_version,
 )
@@ -67,6 +68,46 @@ def test_render_pool_contains_the_isolated_socket():
     assert "user = panel-shop" in pool
     assert "group = panel-shop" in pool
     assert "php_admin_value[open_basedir] = /srv/apps/shop/:/tmp/:/var/tmp/" in pool
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("7.0", False),
+        ("7.3", False),
+        ("7.4", False),
+        ("8.0", True),
+        ("8.2", True),
+        ("8.5", True),
+    ],
+)
+def test_only_the_new_versions_know_the_directive_of_the_output(
+    version: str, expected: bool
+):
+    """The directive ``decorate_workers_output`` arrived with PHP 8.0."""
+    assert supports_decorate_workers_output(version) is expected
+
+
+@pytest.mark.parametrize("version", ["7.0", "7.4"])
+def test_the_pool_of_an_old_version_carries_no_unknown_directive(version: str):
+    """A pool of an old version is refused by the runtime when it carries a
+    directive the runtime does not know."""
+    pool = render_pool(
+        php_spec(
+            php_version=version,
+            socket_path=f"/run/php/php{version}-fpm-shop.sock",
+        ),
+        app_root="/srv/apps/shop",
+    )
+    assert "decorate_workers_output" not in pool
+    assert "catch_workers_output = yes" in pool
+    assert "clear_env = yes" in pool
+
+
+def test_the_pool_of_a_new_version_carries_the_directive():
+    pool = render_pool(php_spec(), app_root="/srv/apps/shop")
+    assert "decorate_workers_output = no" in pool
+    assert "clear_env = yes" in pool
 
 
 def test_render_pool_uses_the_overrides():

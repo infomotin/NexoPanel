@@ -35,6 +35,7 @@ from app.db.models import PackageOperation, User
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
 from app.services import apt_index
+from app.services import php_runtime
 from app.services.deployment_source import (
     DeploymentSourceError,
     clone_repository,
@@ -1299,6 +1300,171 @@ async def run_bulk_package_action(
         operation.finished_at = datetime.now(timezone.utc)
         await db.commit()
         yield _sse_done(res.returncode)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+class PhpVersionRequest(BaseModel):
+    """The request of an installation or a removal of a PHP version."""
+
+    version: str = Field(min_length=3, max_length=8, pattern=r"^\d{1,2}\.\d{1,2}$")
+
+
+async def _run_php_operation(
+    db: AsyncSession,
+    executor: NodeExecutor,
+    operation: PackageOperation,
+    log_buffer: _LogBuffer,
+    headline: str,
+    work: Any,
+) -> AsyncIterator[str]:
+    """Run an operation of the package manager and report it as it happens.
+
+    The work runs in a task, and its messages are read from a queue, so the
+    operator sees the progress of a long installation while it runs.
+    """
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def report(message: str) -> None:
+        await queue.put(message)
+
+    async def worker() -> None:
+        try:
+            await work(report)
+        except php_runtime.PhpRuntimeError as exc:
+            await queue.put(f"✗ {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            await queue.put(f"✗ The operation failed: {exc}")
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(worker())
+    yield _sse_line(headline)
+    failure = ""
+    while True:
+        message = await queue.get()
+        if message is None:
+            break
+        if message.startswith("✗"):
+            failure = message
+        log_buffer.append(message)
+        yield _sse_line(message)
+    await task
+
+    operation.status = "failed" if failure else "succeeded"
+    operation.returncode = 1 if failure else 0
+    operation.log = log_buffer.render()
+    operation.finished_at = datetime.now(timezone.utc)
+    await db.commit()
+    yield _sse_done(1 if failure else 0)
+
+
+@router.post("/php/install")
+async def install_php_runtime(
+    body: PhpVersionRequest,
+    request: Request,
+    actor: User = Depends(require_permission("packages:write")),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """Install a PHP version on the host.
+
+    A distribution carries one PHP version in its archive, and the repository
+    of Ondřej Surý carries a build of every version the panel may offer.  The
+    repository is enabled when the host does not offer the version yet, so a
+    version that the distribution does not ship can be installed as well.
+    """
+    executor = get_node_executor()
+    try:
+        version = php_runtime.validate_version(body.version)
+    except php_runtime.PhpRuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="packages:write",
+        action="install_php_runtime",
+        target_resource=f"php{version}",
+    )
+    operation = await _record_operation(
+        db,
+        action="php-install",
+        packages=php_runtime.package_names(version),
+        command=["/usr/bin/apt-get", "install", f"php{version}-fpm"],
+        actor=actor,
+        detail={"version": version},
+    )
+    await db.commit()
+    log_buffer = _LogBuffer()
+
+    async def event_stream() -> AsyncIterator[str]:
+        async def work(report: Any) -> None:
+            await php_runtime.install_version(executor, version, report=report)
+
+        async for line in _run_php_operation(
+            db,
+            executor,
+            operation,
+            log_buffer,
+            f"=== NexoPanel: Installing PHP {version} ===",
+            work,
+        ):
+            yield line
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/php/uninstall")
+async def uninstall_php_runtime(
+    body: PhpVersionRequest,
+    request: Request,
+    actor: User = Depends(require_permission("packages:write")),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """Remove a PHP version from the host.
+
+    The repository of the version is removed again when it was the last
+    version of that repository, so the host keeps only the packages it needs.
+    """
+    executor = get_node_executor()
+    try:
+        version = php_runtime.validate_version(body.version)
+    except php_runtime.PhpRuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="packages:write",
+        action="uninstall_php_runtime",
+        target_resource=f"php{version}",
+    )
+    operation = await _record_operation(
+        db,
+        action="php-uninstall",
+        packages=php_runtime.package_names(version),
+        command=["/usr/bin/apt-get", "purge", f"php{version}-fpm"],
+        actor=actor,
+        detail={"version": version},
+    )
+    await db.commit()
+    log_buffer = _LogBuffer()
+
+    async def event_stream() -> AsyncIterator[str]:
+        async def work(report: Any) -> None:
+            await php_runtime.uninstall_version(executor, version, report=report)
+
+        async for line in _run_php_operation(
+            db,
+            executor,
+            operation,
+            log_buffer,
+            f"=== NexoPanel: Removing PHP {version} ===",
+            work,
+        ):
+            yield line
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
