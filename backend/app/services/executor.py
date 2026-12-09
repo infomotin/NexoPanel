@@ -329,6 +329,79 @@ class NodeExecutor(ABC):
         """
         return None
 
+    async def ensure_ftp_user(
+        self,
+        username: str,
+        password: str,
+        home: str,
+        *,
+        active: bool = True,
+    ) -> ExecutionResult:
+        """Create the Unix account of an FTP account.
+
+        pure-ftpd authenticates the accounts through PAM, so an FTP account
+        needs a real account with a password.  Only the privileged daemon may
+        create it; the worker itself runs unprivileged.
+        """
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Creating an FTP account requires the privileged daemon",
+        )
+
+    async def remove_ftp_user(
+        self,
+        username: str,
+        *,
+        remove_home: bool = False,
+    ) -> ExecutionResult:
+        """Remove the Unix account of an FTP account."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Removing an FTP account requires the privileged daemon",
+        )
+
+    async def ftp_accounts_state(self, usernames: list[str]) -> ExecutionResult:
+        """The state of the Unix accounts of the FTP accounts."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Reading the FTP accounts requires the privileged daemon",
+        )
+
+    async def write_ftp_config(
+        self,
+        *,
+        passive_min: int = 0,
+        passive_max: int = 0,
+        no_anonymous: bool = True,
+        write_passive: bool = True,
+        write_anonymous: bool = True,
+    ) -> ExecutionResult:
+        """Write the options of pure-ftpd that the panel manages."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Configuring the FTP daemon requires the privileged daemon",
+        )
+
+    async def ftp_config_state(self) -> ExecutionResult:
+        """The options of pure-ftpd that the panel manages."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Reading the FTP configuration requires the privileged daemon",
+        )
+
+    async def ftp_port_redirect(self, port: int, *, previous: int = 0) -> ExecutionResult:
+        """Point the port the panel advertises to the FTP daemon."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Redirecting the FTP port requires the privileged daemon",
+        )
+
     async def write_acme_credentials(
         self, provider: str, credentials: dict[str, str]
     ) -> ExecutionResult:
@@ -968,6 +1041,88 @@ class LocalNodeExecutor(NodeExecutor):
         except (json.JSONDecodeError, TypeError):
             return None
         return payload if isinstance(payload, dict) else None
+
+    async def ensure_ftp_user(
+        self,
+        username: str,
+        password: str,
+        home: str,
+        *,
+        active: bool = True,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="created", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "ensure_ftp_user",
+                "username": username,
+                "password": password,
+                "home": home,
+                "active": active,
+            },
+            timeout=120,
+        )
+
+    async def remove_ftp_user(
+        self,
+        username: str,
+        *,
+        remove_home: bool = False,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="removed", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "remove_ftp_user",
+                "username": username,
+                "remove_home": remove_home,
+            },
+            timeout=120,
+        )
+
+    async def ftp_accounts_state(self, usernames: list[str]) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="[]", stderr="")
+        return await self._send_daemon_request(
+            {"op": "ftp_accounts_state", "usernames": list(usernames)},
+            timeout=60,
+        )
+
+    async def write_ftp_config(
+        self,
+        *,
+        passive_min: int = 0,
+        passive_max: int = 0,
+        no_anonymous: bool = True,
+        write_passive: bool = True,
+        write_anonymous: bool = True,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="written", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "write_ftp_config",
+                "passive_min": passive_min,
+                "passive_max": passive_max,
+                "no_anonymous": no_anonymous,
+                "write_passive": write_passive,
+                "write_anonymous": write_anonymous,
+            },
+            timeout=60,
+        )
+
+    async def ftp_config_state(self) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="{}", stderr="")
+        return await self._send_daemon_request({"op": "ftp_config_state"}, timeout=30)
+
+    async def ftp_port_redirect(self, port: int, *, previous: int = 0) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="created", stderr="")
+        return await self._send_daemon_request(
+            {"op": "ftp_port_redirect", "port": port, "previous": previous},
+            timeout=60,
+        )
 
     async def write_acme_credentials(
         self, provider: str, credentials: dict[str, str]

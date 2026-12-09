@@ -28,9 +28,23 @@
         >
           ⚠ {{ overview.security.weak_password_accounts.length }} Weak Password(s)
         </span>
-        <span class="px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium flex items-center gap-1.5">
-          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          Pure-Ftpd
+        <span
+          v-if="missingAccounts.length"
+          @click="repairAll"
+          class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 cursor-pointer font-medium"
+          title="The account does not exist on the host - a login would be refused. Click to create it."
+        >
+          ⚠ {{ missingAccounts.length }} account(s) missing on the host — repair
+        </span>
+        <span
+          class="px-2.5 py-1 rounded border font-medium flex items-center gap-1.5"
+          :class="overview.service_running ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-rose-50 border-rose-200 text-rose-700'"
+        >
+          <span
+            class="w-2 h-2 rounded-full"
+            :class="overview.service_running ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'"
+          ></span>
+          {{ overview.service_running ? 'Pure-Ftpd running' : 'Pure-Ftpd stopped' }}
         </span>
       </div>
     </div>
@@ -58,6 +72,7 @@
             <th>Username</th>
             <th>Password</th>
             <th>Status</th>
+            <th>Host Account</th>
             <th>Document Root</th>
             <th>Quota</th>
             <th>Note</th>
@@ -86,6 +101,37 @@
                 class="px-2 py-0.5 rounded text-[11px] font-medium"
               >
                 {{ a.is_active ? '▶ Activated' : '⏸ Stopped' }}
+              </button>
+            </td>
+            <td>
+              <span
+                v-if="a.host_state === 'ready'"
+                class="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200"
+                :title="`The account exists on the host (uid ${a.host_uid}).`"
+              >
+                Ready
+              </span>
+              <span
+                v-else-if="a.host_state === 'locked'"
+                class="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                :title="'The account exists on the host, but its password is locked.'"
+              >
+                Locked
+              </span>
+              <span
+                v-else-if="a.host_state === 'unknown'"
+                class="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200"
+                title="The host did not answer, so the state of the account is unknown."
+              >
+                Unknown
+              </span>
+              <button
+                v-else
+                @click="repairAccount(a)"
+                class="px-2 py-0.5 rounded text-[11px] font-medium bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                title="The account does not exist on the host - a login would be refused. Click to create it."
+              >
+                Missing — repair
               </button>
             </td>
             <td>
@@ -118,7 +164,7 @@
             </td>
           </tr>
           <tr v-if="!overview.items?.length">
-            <td colspan="8" class="text-center py-8 text-slate-400">No FTP accounts found. Click "Add FTP" to create one.</td>
+            <td colspan="9" class="text-center py-8 text-slate-400">No FTP accounts found. Click "Add FTP" to create one.</td>
           </tr>
         </tbody>
       </table>
@@ -163,7 +209,22 @@
       <div class="bg-white rounded-lg p-5 w-full max-w-sm space-y-3 shadow-xl">
         <h3 class="text-sm font-bold">Change FTP Port</h3>
         <input v-model.number="portInput" type="number" min="1" max="65535" class="np-input font-mono" />
-        <p class="text-[11px] text-slate-500">Firewall port rules are automatically synced. Passive range: {{ overview.passive_range }}.</p>
+        <p class="text-[11px] text-slate-500">
+          pure-ftpd itself always answers on port 21 — every other port is reached through a
+          redirect of the firewall, and the firewall rules are synced automatically.
+        </p>
+        <div class="border-t pt-2 space-y-1">
+          <label class="text-[11px] font-medium text-slate-700">Passive port range</label>
+          <div class="flex items-center gap-2">
+            <input v-model.number="passiveMin" type="number" min="1024" max="65535" class="np-input font-mono flex-1" />
+            <span class="text-slate-400">-</span>
+            <input v-model.number="passiveMax" type="number" min="1024" max="65535" class="np-input font-mono flex-1" />
+          </div>
+          <p class="text-[11px] text-slate-500">
+            The data connection of a transfer uses a port of this range, so the range is written
+            to the configuration of the daemon and opened in the firewall.
+          </p>
+        </div>
         <div class="flex justify-end gap-2">
           <button @click="showPort = false" class="np-btn-secondary">Cancel</button>
           <button @click="savePort" class="np-btn-primary">Save</button>
@@ -315,6 +376,8 @@ const showAdd = ref(false)
 const showPort = ref(false)
 const showSecurity = ref(false)
 const portInput = ref(21)
+const passiveMin = ref(39000)
+const passiveMax = ref(40000)
 const addForm = reactive({ username: '', password: '', home_directory: '/var/www', quota_mb: 0, note: '' })
 const homeModal = reactive<{ open: boolean; row: any; path: string; migrate: boolean }>({ open: false, row: null, path: '', migrate: false })
 const passModal = reactive<{ open: boolean; row: any; password: string }>({ open: false, row: null, password: '' })
@@ -335,6 +398,11 @@ const ftpAddress = computed(() => {
   const host = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'
   return `ftp://${host}:${overview.value.port || 21}`
 })
+
+// The accounts the host does not know: a login for them would be refused.
+const missingAccounts = computed(() =>
+  (overview.value.items || []).filter((item: any) => item.host_state === 'missing')
+)
 
 function notify(msg: string, ok = true) {
   toast.value = { msg, ok }
@@ -370,6 +438,11 @@ async function loadOverview() {
   const data = await apiFetch(`/ftp/overview?search=${encodeURIComponent(searchQuery.value)}`)
   overview.value = data
   portInput.value = data.port
+  const range = String(data.passive_range || '').split('-')
+  if (range.length === 2) {
+    passiveMin.value = Number(range[0])
+    passiveMax.value = Number(range[1])
+  }
   for (const item of data.items || []) {
     noteEdits[item.id] = item.note || ''
   }
@@ -404,6 +477,25 @@ async function toggleAccountStatus(a: any) {
   await apiFetch(`/ftp/${a.id}/toggle`, { method: 'POST' })
   await loadOverview()
 }
+
+// The account of the host is created again when it is missing - for example
+// when it was removed outside of the panel.
+async function repairAccount(a: any) {
+  try {
+    await apiFetch(`/ftp/${a.id}/sync`, { method: 'POST' })
+    notify(`The account ${a.username} was created on the host`)
+  } catch (err: any) {
+    notify(err.message || 'The account could not be created on the host', false)
+  }
+  await loadOverview()
+}
+
+async function repairAll() {
+  for (const account of missingAccounts.value) {
+    await repairAccount(account)
+  }
+}
+
 async function saveNote(a: any) {
   await apiFetch(`/ftp/${a.id}/note`, { method: 'PUT', body: { note: noteEdits[a.id] || '' } })
   notify('Note saved')
@@ -455,9 +547,19 @@ async function executeBatch() {
   await loadOverview()
 }
 async function savePort() {
-  await apiFetch('/ftp/port', { method: 'PUT', body: { port: portInput.value } })
-  showPort.value = false
-  notify('FTP port updated')
+  try {
+    await apiFetch('/ftp/port', { method: 'PUT', body: { port: portInput.value } })
+    if (passiveMin.value && passiveMax.value && passiveMin.value <= passiveMax.value) {
+      await apiFetch('/ftp/passive-range', {
+        method: 'PUT',
+        body: { minimum: passiveMin.value, maximum: passiveMax.value },
+      })
+    }
+    showPort.value = false
+    notify('FTP port updated')
+  } catch (err: any) {
+    notify(err.message || 'The FTP port could not be changed', false)
+  }
   await loadOverview()
 }
 async function updateSec(key: string, val: boolean) {

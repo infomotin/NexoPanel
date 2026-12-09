@@ -498,6 +498,25 @@ if [[ -f /etc/default/pure-ftpd-common ]]; then
 fi
 rm -f /var/run/pure-ftpd.pid /run/pure-ftpd.pid 2>/dev/null || true
 
+# The PAM configuration of Pure-FTPd only accepts an account whose shell is
+# listed in /etc/shells.  The FTP accounts of the panel carry the shell that
+# refuses every login, so the shell has to be listed there.
+if [[ ! -f /etc/shells ]]; then
+  : > /etc/shells
+fi
+if ! grep -qx '/usr/sbin/nologin' /etc/shells 2>/dev/null; then
+  echo '/usr/sbin/nologin' >> /etc/shells
+fi
+
+# The options of Pure-FTPd live in one file per option: the wrapper of the
+# daemon reads /etc/pure-ftpd/conf/<Option>.  The panel manages the passive
+# port range, because the data connection of a transfer uses a port of it.
+FTP_PASSIVE_MIN="${NEXOPANEL_FTP_PASSIVE_MIN:-39000}"
+FTP_PASSIVE_MAX="${NEXOPANEL_FTP_PASSIVE_MAX:-40000}"
+mkdir -p /etc/pure-ftpd/conf
+printf '%s %s\n' "$FTP_PASSIVE_MIN" "$FTP_PASSIVE_MAX" > /etc/pure-ftpd/conf/PassivePortRange
+printf 'yes\n' > /etc/pure-ftpd/conf/NoAnonymous
+
 log "Reloading systemd daemon..."
 systemctl daemon-reload
 
@@ -528,6 +547,10 @@ timeout 15 systemctl restart nexopanel >/dev/null 2>&1 || systemctl start --no-b
 if command -v ufw >/dev/null 2>&1; then
   if timeout 5 ufw status 2>/dev/null | grep -q "Status: active"; then
     timeout 5 ufw allow 8443/tcp >/dev/null 2>&1 || true
+    # The FTP daemon and its passive ports: without them a client connects
+    # and every transfer fails.
+    timeout 5 ufw allow 21/tcp >/dev/null 2>&1 || true
+    timeout 5 ufw allow "${FTP_PASSIVE_MIN}:${FTP_PASSIVE_MAX}/tcp" >/dev/null 2>&1 || true
   fi
 fi
 

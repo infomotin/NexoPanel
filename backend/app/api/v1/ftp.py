@@ -25,7 +25,9 @@ from app.core.security import hash_password, secret_manager
 from app.core.validators import canonicalize_safe_path, validate_ip_address
 from app.db.models import FirewallRule, FtpAccount, FtpLogEntry, PanelSetting, User
 from app.db.session import get_db
+from app.services import ftp_accounts
 from app.services.executor import get_node_executor
+from app.services.ftp_accounts import FtpAccountError, PassiveRange
 
 router = APIRouter(prefix="/ftp", tags=["FTP Management"])
 
@@ -86,6 +88,10 @@ def _validate_ftp_username(value: str) -> str:
         raise ValueError("FTP username cannot be less than 3 characters")
     if not FTP_USERNAME_RE.match(cleaned):
         raise ValueError("FTP username can only contain letters, numbers, and underscores")
+    # The name of the account is the name of a Unix account of the host, so a
+    # name of the system is refused.
+    if cleaned.lower() in ftp_accounts.RESERVED_USERNAMES:
+        raise ValueError(f"The name '{cleaned}' belongs to the system")
     return cleaned
 
 
@@ -156,6 +162,89 @@ def _serialize_ftp_account(a: FtpAccount) -> dict[str, Any]:
     }
 
 
+def _with_host_state(
+    accounts: list[FtpAccount],
+    states: dict[str, dict[str, Any]],
+    *,
+    known: bool = True,
+) -> list[dict[str, Any]]:
+    """The accounts of the panel, with the state of the host.
+
+    The panel keeps the FTP accounts in its own database, but the daemon of
+    the host authenticates the accounts of the system.  An account that the
+    host does not know can never log in, so the panel shows that state
+    instead of pretending the account works.
+
+    The state is *unknown* when the host could not be asked - the panel does
+    not claim that an account is missing when it simply does not know.
+    """
+    items: list[dict[str, Any]] = []
+    for account in accounts:
+        item = _serialize_ftp_account(account)
+        state = states.get(account.username)
+        item["host_exists"] = bool(state and state.get("exists"))
+        item["host_locked"] = bool(state and state.get("locked"))
+        item["host_home"] = str(state.get("home", "")) if state else ""
+        item["host_uid"] = int(state.get("uid", 0)) if state else 0
+        if not known:
+            item["host_state"] = "unknown"
+        elif not item["host_exists"]:
+            item["host_state"] = "missing"
+        elif item["host_locked"] or not account.is_active:
+            item["host_state"] = "locked"
+        else:
+            item["host_state"] = "ready"
+        items.append(item)
+    return items
+
+
+async def _host_states(accounts: list[FtpAccount]) -> tuple[dict[str, dict[str, Any]], bool]:
+    """The state of the Unix accounts of the FTP accounts.
+
+    The second value tells the caller whether the host answered at all.
+    """
+    executor = get_node_executor()
+    try:
+        states = await ftp_accounts.account_states(
+            executor, [account.username for account in accounts]
+        )
+    except FtpAccountError:
+        return {}, False
+    return states, True
+
+
+async def _sync_account_to_host(
+    account: FtpAccount, *, password: str | None = None
+) -> None:
+    """Prepare the Unix account of an FTP account on the host.
+
+    The account is created when it does not exist yet, and its password and
+    its document root are refreshed in any case.  A deactivated account is
+    locked, so the daemon of the host refuses every login for it.
+    """
+    plain = password
+    if plain is None and account.password_encrypted:
+        try:
+            plain = secret_manager.decrypt(account.password_encrypted)
+        except ValueError:
+            plain = None
+    if not plain:
+        raise FtpAccountError(
+            "The password of the account is not stored, so it cannot be prepared on the host"
+        )
+    executor = get_node_executor()
+    # The document root exists before the account is prepared, so the daemon
+    # of the host may change into it.
+    await executor.ensure_directory(account.home_directory)
+    await ftp_accounts.ensure_account(
+        executor,
+        account.username,
+        plain,
+        account.home_directory,
+        active=bool(account.is_active),
+    )
+
+
 class FtpAccountCreate(BaseModel):
     username: str = Field(min_length=3, max_length=32)
     password: str = Field(min_length=6, max_length=128)
@@ -198,6 +287,13 @@ class FtpBatchDeleteRequest(BaseModel):
 
 class FtpPortUpdate(BaseModel):
     port: int = Field(ge=1, le=65535)
+
+
+class FtpPassiveRangeUpdate(BaseModel):
+    """The passive port range of the FTP daemon."""
+
+    minimum: int = Field(ge=1024, le=65535)
+    maximum: int = Field(ge=1024, le=65535)
 
 
 class FtpSecurityUpdate(BaseModel):
@@ -244,7 +340,8 @@ async def list_ftp_accounts(
     if search.strip():
         q = search.strip().lower()
         accounts = [a for a in accounts if q in a.username.lower() or q in (a.note or "").lower() or q in a.home_directory.lower()]
-    return [_serialize_ftp_account(a) for a in accounts]
+    states, known = await _host_states(list(accounts))
+    return _with_host_state(list(accounts), states, known=known)
 
 
 @router.get("/overview")
@@ -262,14 +359,40 @@ async def get_ftp_overview(
 
     total = len(accounts)
     start = (page - 1) * limit
-    page_items = [_serialize_ftp_account(a) for a in accounts[start : start + limit]]
+    page_accounts = list(accounts[start : start + limit])
+    states, known = await _host_states(list(accounts))
+    page_items = _with_host_state(page_accounts, states, known=known)
 
     port = int(await _get_setting(db, "ftp_port", "21"))
+    default_range = (
+        f"{ftp_accounts.DEFAULT_PASSIVE_MIN}-{ftp_accounts.DEFAULT_PASSIVE_MAX}"
+    )
+    passive = ftp_accounts.parse_passive_range(
+        await _get_setting(db, "ftp_passive_range", default_range)
+    ) or PassiveRange.parse(default_range)
     log_service = await _get_setting(db, "ftp_log_service", "start")
     no_anonymous = (await _get_setting(db, "ftp_no_anonymous", "true")) == "true"
     forbid_root = (await _get_setting(db, "ftp_forbid_root", "true")) == "true"
     pureftpd_installed = Path("/usr/sbin/pure-ftpd").exists() or Path("/www/server/pure-ftpd/sbin/pure-ftpd").exists()
     executor = get_node_executor()
+    service = await executor.run_command(["/bin/systemctl", "is-active", "pure-ftpd"], timeout=30)
+    service_running = service.stdout.strip() == "active" if not executor.use_mock else True
+
+    # The page reports what the daemon of the host really uses, not what the
+    # panel believes it wrote: the files of the host may also be changed by
+    # hand.
+    try:
+        configuration = await ftp_accounts.read_configuration(executor)
+    except FtpAccountError:
+        configuration = {}
+    host_passive = ftp_accounts.parse_passive_range(
+        str(configuration.get("passive_range", ""))
+    )
+    if host_passive is not None:
+        passive = host_passive
+    host_anonymous = str(configuration.get("no_anonymous", "")).strip().lower()
+    if host_anonymous in ("yes", "no"):
+        no_anonymous = host_anonymous == "yes"
 
     weak_accounts: list[str] = []
     for a in accounts:
@@ -287,9 +410,9 @@ async def get_ftp_overview(
         "page": page,
         "limit": limit,
         "port": port,
-        "passive_range": "39000-40000",
+        "passive_range": passive.label,
         "service_installed": pureftpd_installed or executor.use_mock,
-        "service_running": True,
+        "service_running": service_running,
         "log_service_status": log_service,
         "security": {
             "no_anonymous": no_anonymous,
@@ -331,6 +454,18 @@ async def create_ftp_account(
     )
     db.add(acct)
     await db.flush()
+
+    # The daemon of the host authenticates the accounts of the system, so the
+    # account has to exist there - otherwise the account would show up in the
+    # panel but every login would be refused.
+    try:
+        await ftp_accounts.ensure_account(
+            executor, acct.username, body.password, safe_home, active=True
+        )
+    except FtpAccountError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     db.add(
         FtpLogEntry(
             username=acct.username,
@@ -386,6 +521,14 @@ async def update_ftp_password(
         raise HTTPException(status_code=404, detail="FTP account not found")
     acct.password_hash = hash_password(body.password)
     acct.password_encrypted = secret_manager.encrypt(body.password)
+    await db.flush()
+    # The password of the host is the one the client sends, so it is changed
+    # there as well - otherwise the old password would still work.
+    try:
+        await _sync_account_to_host(acct, password=body.password)
+    except FtpAccountError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await record_audit_event(
         db, actor=actor, request=request, permission="ftp:write", action="rotate_ftp_password", target_resource=f"ftp:{acct.username}"
     )
@@ -404,6 +547,14 @@ async def toggle_ftp_account(
     if not acct:
         raise HTTPException(status_code=404, detail="FTP account not found")
     acct.is_active = not acct.is_active
+    await db.flush()
+    # A deactivated account is locked on the host, so the daemon of the host
+    # refuses every login for it.
+    try:
+        await _sync_account_to_host(acct)
+    except FtpAccountError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await record_audit_event(
         db, actor=actor, request=request, permission="ftp:write", action="toggle_ftp_account", target_resource=f"ftp:{acct.username}"
     )
@@ -424,6 +575,12 @@ async def set_ftp_status(
     if not acct:
         raise HTTPException(status_code=404, detail="FTP account not found")
     acct.is_active = body.is_active
+    await db.flush()
+    try:
+        await _sync_account_to_host(acct)
+    except FtpAccountError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await record_audit_event(
         db,
         actor=actor,
@@ -465,6 +622,13 @@ async def set_user_home(
         migrated = True
 
     acct.home_directory = new_home
+    await db.flush()
+    # The account of the host follows the document root of the account.
+    try:
+        await _sync_account_to_host(acct)
+    except FtpAccountError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await record_audit_event(
         db,
         actor=actor,
@@ -529,6 +693,13 @@ async def delete_ftp_account(
     if not acct:
         raise HTTPException(status_code=404, detail="FTP account not found")
     username = acct.username
+    executor = get_node_executor()
+    # The account of the host is removed as well, so the name may be used
+    # again and no account may log in with the old password.
+    try:
+        await ftp_accounts.remove_account(executor, username, remove_home=True)
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await db.delete(acct)
     await record_audit_event(
         db, actor=actor, request=request, permission="ftp:delete", action="delete_ftp_account", target_resource=f"ftp:{username}"
@@ -545,12 +716,18 @@ async def batch_delete_ftp_accounts(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     results: list[dict[str, Any]] = []
+    executor = get_node_executor()
     for fid in body.ids:
         acct = (await db.execute(select(FtpAccount).where(FtpAccount.id == fid))).scalar_one_or_none()
         if not acct:
             results.append({"id": fid, "username": f"#{fid}", "ok": False, "msg": "Account not found"})
             continue
         uname = acct.username
+        try:
+            await ftp_accounts.remove_account(executor, uname, remove_home=True)
+        except FtpAccountError as exc:
+            results.append({"id": fid, "username": uname, "ok": False, "msg": str(exc)})
+            continue
         await db.delete(acct)
         results.append({"id": fid, "username": uname, "ok": True, "msg": "Deleted"})
     await record_audit_event(
@@ -567,6 +744,14 @@ async def update_ftp_port(
     actor: User = Depends(require_permission("ftp:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    previous = int(await _get_setting(db, "ftp_port", "21"))
+    executor = get_node_executor()
+    # pure-ftpd always answers on port 21, so every other port is reached
+    # through a redirect of the firewall - the panel opens it as well.
+    try:
+        state = await ftp_accounts.set_port(executor, body.port, previous=previous)
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await _set_setting(db, "ftp_port", str(body.port))
     # Sync UFW firewall rule record if missing
     existing_fw = (
@@ -574,14 +759,49 @@ async def update_ftp_port(
     ).scalar_one_or_none()
     if not existing_fw:
         db.add(FirewallRule(port=str(body.port), protocol="tcp", action="allow", source_ip="any", comment="FTP port"))
-        executor = get_node_executor()
-        await executor.run_command(["/usr/sbin/ufw", "allow", f"{body.port}/tcp"])
-
-    await record_audit_event(
-        db, actor=actor, request=request, permission="ftp:write", action="change_ftp_port", target_resource=f"ftp:port:{body.port}"
+    await record_audit_event(        db, actor=actor, request=request, permission="ftp:write", action="change_ftp_port", target_resource=f"ftp:port:{body.port}"
     )
     await db.commit()
-    return {"port": body.port, "updated": True}
+    return {"port": body.port, "updated": True, "redirect": state.get("redirected", False)}
+
+
+@router.put("/passive-range")
+async def update_ftp_passive_range(
+    body: FtpPassiveRangeUpdate,
+    request: Request,
+    actor: User = Depends(require_permission("ftp:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """The passive port range of the FTP daemon.
+
+    The data connection of a transfer uses a port of this range, so the range
+    has to be open in the firewall.  The panel writes the range to the
+    configuration of the daemon and opens it in the firewall.
+    """
+    try:
+        passive = PassiveRange(body.minimum, body.maximum).validate()
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    executor = get_node_executor()
+    try:
+        await ftp_accounts.apply_configuration(
+            executor, passive=passive, no_anonymous=None, open_firewall=True
+        )
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    await _set_setting(db, "ftp_passive_range", passive.label)
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ftp:write",
+        action="change_ftp_passive_range",
+        target_resource=f"ftp:passive:{passive.label}",
+    )
+    await db.commit()
+    return {"passive_range": passive.label, "updated": True}
 
 
 @router.put("/security")
@@ -595,6 +815,16 @@ async def update_ftp_security(
         await _set_setting(db, "ftp_no_anonymous", "true" if body.no_anonymous else "false")
     if body.forbid_root is not None:
         await _set_setting(db, "ftp_forbid_root", "true" if body.forbid_root else "false")
+    # The anonymous access is an option of the daemon, so the setting only
+    # counts when it is written to the configuration of the host.
+    executor = get_node_executor()
+    no_anonymous = body.no_anonymous
+    try:
+        await ftp_accounts.apply_configuration(
+            executor, passive=None, no_anonymous=no_anonymous, open_firewall=False
+        )
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await record_audit_event(
         db,
         actor=actor,
@@ -609,6 +839,38 @@ async def update_ftp_security(
         "no_anonymous": (await _get_setting(db, "ftp_no_anonymous", "true")) == "true",
         "forbid_root": (await _get_setting(db, "ftp_forbid_root", "true")) == "true",
     }
+
+
+@router.post("/{ftp_id}/sync")
+async def sync_ftp_account(
+    ftp_id: int,
+    request: Request,
+    actor: User = Depends(require_permission("ftp:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Prepare the account of an FTP account on the host again.
+
+    The account may be missing on the host - for example when it was removed
+    outside of the panel.  This action creates it again, with the password
+    and the document root of the panel.
+    """
+    acct = (await db.execute(select(FtpAccount).where(FtpAccount.id == ftp_id))).scalar_one_or_none()
+    if not acct:
+        raise HTTPException(status_code=404, detail="FTP account not found")
+    try:
+        state = await _sync_account_to_host(acct)
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ftp:write",
+        action="sync_ftp_account",
+        target_resource=f"ftp:{acct.username}",
+    )
+    await db.commit()
+    return {"id": acct.id, "username": acct.username, "host_state": "ready", "state": state}
 
 
 @router.post("/service/{action}")

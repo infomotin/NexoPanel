@@ -70,6 +70,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │   │   ├── packages.py         the APT policy: the validation and the command construction
 │   │   │   ├── apt_index.py        what the repositories of the host really offer
 │   │   │   ├── php_runtime.py      the PHP versions of the host: repositories, pins and installation
+│   │   │   ├── ftp_accounts.py      the FTP accounts of the host: the Unix accounts, pure-ftpd
 │   │   │   ├── databases.py        the database service
 │   │   │   ├── rust.py             the Rust runtime components
 │   │   │   ├── cron.py             the scheduler of the cron jobs
@@ -94,7 +95,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │           └── panel_acme_dns_hook.py
 │   ├── daemon/
 │   │   └── nexopanel_daemon.py     the only component that may change the host
-│   └── tests/                      the test suite (32 modules, see section 9)
+│   └── tests/                      the test suite (34 modules, see section 10)
 │
 ├── frontend/                        the Nuxt 3 application
 │   ├── nuxt.config.ts               the configuration (SPA mode, Pinia, Tailwind)
@@ -115,7 +116,8 @@ prerendered bundle of the frontend live on the same origin.
 │   ├── build-package.sh             the self-contained release tarball
 │   ├── install-llm.sh               the installer of the local inference engine
 │   ├── install-agent.sh             the installer of the OpenCode agent service
-│   └── verify-hosting.sh            the check suite of the hosting plane
+│   ├── verify-hosting.sh            the check suite of the hosting plane
+│   └── verify-ftp.sh                the check suite of the FTP module
 │
 ├── docs/                            the documentation (this directory)
 │   ├── user-manual.md               the operator guide
@@ -230,7 +232,7 @@ prefix `/api/v1`.
 | `/websites` | `websites.py` | `websites:read|write|delete`, `ssl:issue`, `ssl:revoke`, `databases:write|delete` | **the application hosting plane** |
 | `/apps` | `apps.py` | `apps:read`, `apps:deploy` | the one-click applications |
 | `/files` | `files.py` | `files:read|write|delete` | the file manager |
-| `/ftp` | `ftp.py` | `ftp:read|write|delete` | the FTP accounts |
+| `/ftp` | `ftp.py` | `ftp:read|write|delete` | the FTP accounts and the FTP daemon |
 | `/dns` | `dns.py` | `dns:read|write|delete` | the zones and the records |
 | `/mail` | `mail.py` | `mail:read|write|delete` | the domains, the accounts, the inbox, the routing |
 | `/ssl` | `ssl.py` | `ssl:read`, `ssl:issue`, `ssl:revoke` | the certificates |
@@ -293,15 +295,18 @@ newline-delimited JSON. It enforces:
 
 * the write prefixes (`/etc/nginx/`, `/etc/bind/`, `/etc/postfix/`,
   `/etc/dovecot/`, `/etc/opendkim/`, `/etc/letsencrypt/`,
-  `/etc/systemd/system/`, `/etc/php/`, `/srv/apps/`, `/var/log/panel/`,
-  `/usr/lib/nexopanel/`, `/var/www/`, `/var/backups/nexopanel/`) and the
-  read prefixes of the hosting configuration roots;
+  `/etc/systemd/system/`, `/etc/php/`, `/etc/pure-ftpd/`, `/etc/shells`,
+  `/srv/apps/`, `/var/log/panel/`, `/usr/lib/nexopanel/`, `/var/www/`,
+  `/var/backups/nexopanel/`) and the read prefixes of the hosting
+  configuration roots;
 * a per-binary allowlist (nginx, systemctl, apt-get, certbot, the database
   clients, the mail tools, the firewall tools, docker, git, curl, tar, the
   PHP-FPM binaries, …) with a strict argument grammar per binary;
 * the creation of the Linux accounts of the applications (`panel-<slug>`) and
   the POSIX ACLs that let the coding agent edit the sources of an
-  application.
+  application;
+* the accounts of the FTP module (`ensure_ftp_user`, `remove_ftp_user`,
+  `ftp_accounts_state`, `write_ftp_config`, `ftp_port_redirect`).
 
 The write prefixes of the daemon and the validators of the services are two
 independent sets: a change must pass both.
@@ -522,7 +527,70 @@ The details are in
 
 ---
 
-## 9. The test suite
+## 9. The FTP module
+
+The panel keeps the FTP accounts in its own database, but the FTP daemon of
+the host (pure-ftpd) authenticates the accounts of the system through PAM.
+An FTP account therefore needs **two** things: a row in `ftp_accounts` and a
+Unix account with a password on the host. A row without the Unix account
+shows up in the panel and refuses every login with
+`530 Login authentication failed`.
+
+`backend/app/services/ftp_accounts.py` owns that part of the module. It is
+free of FastAPI and of the database: it takes a `NodeExecutor` and returns
+plain data.
+
+| Function | Responsibility |
+|---|---|
+| `validate_username()` / `validate_home()` | the name and the document root of an account — the roots of the panel decide |
+| `ensure_account()` | creates the Unix account, sets the password, gives it the document root, locks a deactivated account |
+| `remove_account()` | removes the Unix account again |
+| `account_states()` | the state of the accounts of the host: exists, locked, uid, home |
+| `read_configuration()` | the options of pure-ftpd as the host really has them |
+| `apply_configuration()` | writes the options of pure-ftpd and opens the ports in the firewall |
+| `set_port()` | points the port the panel advertises to the daemon |
+
+### The rules of the host
+
+* **The account may not open a session.** It carries the shell
+  `/usr/sbin/nologin`, and the PAM configuration of the daemon only accepts
+  an account whose shell is listed in `/etc/shells` — the daemon adds it
+  idempotently.
+* **The account is a normal user.** pure-ftpd only accepts a UID of at least
+  1000 (`MinUID`), so the daemon creates the account without `--system`.
+* **The daemon always answers on port 21.** pure-ftpd has no option for
+  another port, so every other port is reached through a redirect of the
+  firewall (`iptables -t nat`), and the panel opens the port as well.
+* **The passive range has to be reachable.** The data connection of a
+  transfer uses a port of the range, so the panel writes the range to
+  `/etc/pure-ftpd/conf/PassivePortRange` and opens it in the firewall.
+* **The options live in one file per option.** The wrapper of the daemon
+  reads `/etc/pure-ftpd/conf/<Option>`; `/etc/pure-ftpd/pure-ftpd.conf` is
+  only a reference. The wrapper dies on an unknown option file, so the panel
+  never writes a `Port` file.
+
+### The endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/ftp` | the accounts, with the state of the host |
+| `GET` | `/ftp/overview` | the page: the accounts, the port, the passive range, the state of the daemon, the security |
+| `POST` | `/ftp` | creates the row of the panel and the account of the host |
+| `PUT` / `POST` | `/ftp/{id}/password` | rotates the password of the panel and of the host |
+| `POST` | `/ftp/{id}/toggle`, `PUT` / `POST` `/ftp/{id}/status` | activates or deactivates the account — a deactivated account is locked |
+| `PUT` | `/ftp/{id}/home` | moves the document root of the account of the host |
+| `POST` | `/ftp/{id}/sync` | creates the account of the host again |
+| `DELETE` | `/ftp/{id}`, `POST` `/ftp/batch-delete` | removes the account of the host and the row |
+| `PUT` | `/ftp/port` | the port the panel advertises — a redirect of the firewall |
+| `PUT` | `/ftp/passive-range` | the passive range of the daemon and the firewall |
+| `PUT` | `/ftp/security` | the anonymous access of the daemon |
+
+A mutation of the host runs **before** the commit of the row: when the host
+refuses, the API answers `502` and the database keeps the old state.
+
+---
+
+## 10. The test suite
 
 ```bash
 cd backend && ../venv/bin/pytest -q -p no:cacheprovider
@@ -557,6 +625,7 @@ replace the model of the running agent with a model of the test.
 | `test_packages.py` | the APT policy |
 | `test_packages_availability.py` | what the repositories of the host really offer |
 | `test_php_runtime.py` | the PHP versions of the host: the repositories, the pins, the installation and the removal |
+| `test_ftp_accounts.py` | the FTP accounts of the host: the Unix accounts, pure-ftpd, the passive range and the firewall |
 | `test_cron_module.py` | the scheduler |
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |
@@ -570,9 +639,19 @@ The live check of the hosting plane is a shell script, not a pytest file:
 sudo bash scripts/verify-hosting.sh
 ```
 
+The live check of the FTP module is a shell script as well. It reads the
+accounts of the panel, decrypts their passwords with the master key of the
+installation and logs in over the public address - a passive transfer and
+all, because the data connection is the part that the firewall and the
+passive range decide:
+
+```bash
+sudo bash scripts/verify-ftp.sh [the public address of the host]
+```
+
 ---
 
-## 10. The configuration
+## 11. The configuration
 
 Every knob is a field of the `Settings` class in `backend/app/core/config.py`.
 The environment variable of a field is its name in upper case with the
@@ -612,7 +691,7 @@ processes: `NEXOPANEL_DAEMON_SOCKET_PATH`, `NEXOPANEL_HOSTING_APP_ROOT`,
 
 ---
 
-## 11. The development workflow
+## 12. The development workflow
 
 ### The backend
 
@@ -655,7 +734,7 @@ bundle ships the old interface.
 
 ---
 
-## 12. Writing a new module
+## 13. Writing a new module
 
 The checklist of a new area of the panel:
 
@@ -684,7 +763,7 @@ The checklist of a new area of the panel:
 
 ---
 
-## 13. The conventions of the code
+## 14. The conventions of the code
 
 * **Type hints everywhere.** The functions are annotated; the models are
   Pydantic v2.
@@ -700,7 +779,7 @@ The checklist of a new area of the panel:
 
 ---
 
-## 14. The documentation map
+## 15. The documentation map
 
 | Document | Answers |
 |---|---|

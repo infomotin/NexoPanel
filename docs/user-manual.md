@@ -444,6 +444,57 @@ The FTP accounts of the host: the user name, the password (masked, changeable
 and rotatable), the status, the document root, the quota and the note. The
 address of the service is shown in the banner of the page.
 
+### The account of the host
+
+The panel keeps the FTP accounts in its own database, but the FTP daemon of
+the host (pure-ftpd) authenticates the accounts of the system through PAM.
+Every FTP account therefore also exists as an account of the host, with its
+password and its document root. The column **Host Account** shows the state
+of that account:
+
+| State | Meaning |
+|---|---|
+| **Ready** | the account exists on the host and may log in |
+| **Locked** | the account exists, but its password is locked (the account is deactivated) |
+| **Missing — repair** | the account does not exist on the host — a login would be refused; the button creates it again |
+| **Unknown** | the host did not answer, so the state of the account could not be read |
+
+The button **repair** in the banner of the page repairs every account that
+is missing at once. It is useful after the accounts of the host were changed
+outside of the panel.
+
+An account of the host may not open a session on the host: it carries the
+shell that refuses every login (`/usr/sbin/nologin`). The shell is listed in
+`/etc/shells`, because the PAM configuration of the FTP daemon only accepts
+an account whose shell is listed there.
+
+The account of the host follows the panel: a new password, a new document
+root and a new activation state are applied to the account of the host as
+well, and the account is removed from the host when it is deleted in the
+panel.
+
+### The ports of the FTP daemon
+
+* **The control port** (`ftp://<host>:21`) — pure-ftpd always answers on
+  port 21, so every other port is reached through a redirect of the firewall.
+  The panel creates the redirect and opens the port when the port is
+  changed.
+* **The passive port range** — the data connection of a transfer uses a port
+  of this range (39000–40000 by default). The panel writes the range to the
+  configuration of the daemon and opens it in the firewall, so a transfer
+  works from the outside. Without the range, the client connects and every
+  transfer fails. The banner of the page shows the range the daemon of the
+  host really uses.
+
+### The security of the daemon
+
+* **Disable Anonymous Login** — the anonymous access is an option of the
+  daemon (`NoAnonymous`), and the panel writes it to the configuration of
+  the host.
+* **Forbid Root Login** — the panel refuses to create an account for a name
+  that belongs to the system (`root`, `www-data`, …), and the daemon only
+  accepts accounts with a UID of at least 1000.
+
 ---
 
 ## 11. Terminal (`/terminal`)

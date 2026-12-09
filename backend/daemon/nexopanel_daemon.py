@@ -27,6 +27,7 @@ import pwd
 import re
 import resource
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -172,6 +173,11 @@ ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     "/etc/apt/sources.list.d/",
     "/etc/apt/preferences.d/",
     "/etc/apt/trusted.gpg.d/",
+    # The FTP daemon: the panel writes the configuration of pure-ftpd (the
+    # passive port range, the anonymous access) and keeps the login shell of
+    # the FTP accounts in the list of the shells PAM accepts.
+    "/etc/pure-ftpd/",
+    "/etc/shells",
     "/var/www/",
     "/var/mail/vhosts/",
     "/var/backups/nexopanel/",
@@ -180,6 +186,8 @@ ALLOWED_WRITE_PREFIXES: tuple[str, ...] = (
     # application units.
     "/etc/php/",
     "/srv/apps/",
+    # The document root of an FTP account may live in the home of a user.
+    "/home/",
     "/var/log/panel/",
     "/usr/lib/nexopanel/",
 )
@@ -2469,6 +2477,34 @@ def _quote_env_value(value: str) -> str:
 # The accounts and groups the hosting plane may create.
 APP_ACCOUNT_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 
+# The names of the FTP accounts.  They are the names of the Unix accounts of
+# the host, so they are stricter than the names of the panel users.
+FTP_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_]{3,32}$")
+
+# The roots an FTP account may live in.
+FTP_HOME_PREFIXES: tuple[str, ...] = (
+    "/var/www",
+    "/srv/apps",
+    "/home",
+)
+
+# The shell of an FTP account.  The account may not open a session on the
+# host, but pure-ftpd authenticates it through PAM, and PAM only accepts an
+# account whose shell is listed in /etc/shells.
+FTP_LOGIN_SHELL = "/usr/sbin/nologin"
+
+# The configuration files of pure-ftpd.  The wrapper of the daemon reads one
+# file per option, so the panel writes the options it manages here.
+FTP_CONF_DIRECTORY = "/etc/pure-ftpd/conf"
+FTP_PASSIVE_RANGE_FILE = f"{FTP_CONF_DIRECTORY}/PassivePortRange"
+FTP_NO_ANONYMOUS_FILE = f"{FTP_CONF_DIRECTORY}/NoAnonymous"
+FTP_MIN_UID_FILE = f"{FTP_CONF_DIRECTORY}/MinUID"
+FTP_SHELLS_FILE = "/etc/shells"
+
+# The port pure-ftpd answers on.  The daemon has no option for another port,
+# so every other port is reached through a redirect of the firewall.
+FTP_CONTROL_PORT = 21
+
 # The credentials of the DNS provider the ACME hook uses.
 ACME_CREDENTIALS_FILE = os.environ.get(
     "NEXOPANEL_ACME_CREDENTIALS_FILE", "/etc/nexopanel/acme/dns-credentials.json"
@@ -2592,17 +2628,20 @@ def _validate_composer_command(args: list[str]) -> str | None:
     return None
 
 
-async def _run_account_tool(argv: list[str]) -> tuple[int, str, str]:
+async def _run_account_tool(
+    argv: list[str], *, stdin: str | None = None
+) -> tuple[int, str, str]:
     """Run one of the account management tools of the system."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
     except (FileNotFoundError, PermissionError):
         return 127, "", "The account management tool is not available"
-    out_b, err_b = await proc.communicate()
+    out_b, err_b = await proc.communicate(stdin.encode("utf-8") if stdin is not None else None)
     return (
         proc.returncode or 0,
         out_b.decode("utf-8", errors="replace"),
@@ -2690,6 +2729,344 @@ async def _ensure_group_members(group: str, members: list[str]) -> list[str]:
             )
         added.append(member)
     return added
+
+
+def _ftp_home_is_allowed(home: str) -> bool:
+    """May an FTP account live in this directory?"""
+    if not home.startswith("/") or ".." in Path(home).parts:
+        return False
+    return any(
+        home == prefix or home.startswith(prefix + "/") for prefix in FTP_HOME_PREFIXES
+    )
+
+
+def _ensure_login_shell_accepted() -> bool:
+    """Make sure PAM accepts the login shell of the FTP accounts.
+
+    ``/etc/pam.d/pure-ftpd`` requires ``pam_shells.so``, and ``pam_shells``
+    only accepts an account whose shell is listed in ``/etc/shells``.  The
+    FTP accounts carry the shell that refuses every session, so the shell
+    has to be listed - otherwise the daemon refuses every login with
+    ``User has an invalid shell``.
+    """
+    path = Path(FTP_SHELLS_FILE)
+    try:
+        current = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        current = ""
+    if FTP_LOGIN_SHELL in current.split():
+        return False
+    content = current.rstrip("\n")
+    line = f"{FTP_LOGIN_SHELL}\n"
+    new_content = f"{content}\n{line}" if content else line
+    fd = _open_regular_file_for_write(path, 0o644)
+    try:
+        _write_all(fd, new_content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+async def _ensure_ftp_user(
+    username: str,
+    password: str,
+    home: str,
+    *,
+    active: bool = True,
+) -> dict[str, Any]:
+    """Create the Unix account of an FTP account and set its password.
+
+    pure-ftpd authenticates the accounts through PAM, so an FTP account needs
+    a real Unix account with a password.  The account carries a shell that
+    refuses every session, so it may not be used to open a session on the
+    host.
+    """
+    created = False
+    try:
+        pwd.getpwnam(username)
+    except KeyError:
+        created = True
+
+    if created:
+        tool = _account_tool("useradd")
+        if tool is None:
+            raise _AccountError("The account management tool is not available")
+        code, _out, err = await _run_account_tool(
+            [
+                tool,
+                "--home-dir",
+                home,
+                "--shell",
+                FTP_LOGIN_SHELL,
+                "--no-create-home",
+                username,
+            ]
+        )
+        if code != 0:
+            raise _AccountError(f"The account {username} could not be created: {err.strip()}")
+
+    # The home of the account belongs to the account, so the user may write
+    # into it.  The contents of the directory keep their owner: a home below
+    # the root of an application may hold the files of the application.
+    try:
+        account = pwd.getpwnam(username)
+    except KeyError as exc:
+        raise _AccountError(f"The account {username} does not exist") from exc
+
+    # The daemon changes into the home of the account, so a stale entry would
+    # send every client into the old directory.  The account follows the
+    # document root of the panel.
+    if account.pw_dir != home:
+        tool = _account_tool("usermod")
+        if tool is None:
+            raise _AccountError("The account management tool is not available")
+        code, _out, err = await _run_account_tool([tool, "--home", home, username])
+        if code != 0:
+            raise _AccountError(
+                f"The home of {username} could not be changed: {err.strip()}"
+            )
+        try:
+            account = pwd.getpwnam(username)
+        except KeyError as exc:
+            raise _AccountError(f"The account {username} does not exist") from exc
+
+    home_path = Path(home)
+    if home_path.is_dir():
+        try:
+            os.chown(home_path, account.pw_uid, account.pw_gid)
+            os.chmod(home_path, 0o755)
+        except OSError as exc:
+            raise _AccountError(
+                f"The home of {username} could not be prepared: {exc.strerror or exc}"
+            ) from exc
+
+    _ensure_login_shell_accepted()
+
+    if active:
+        tool = _account_tool("chpasswd")
+        if tool is None:
+            raise _AccountError("The account management tool is not available")
+        code, _out, err = await _run_account_tool(
+            [tool], stdin=f"{username}:{password}\n"
+        )
+        if code != 0:
+            raise _AccountError(f"The password of {username} could not be set: {err.strip()}")
+    else:
+        tool = _account_tool("usermod")
+        if tool is None:
+            raise _AccountError("The account management tool is not available")
+        code, _out, err = await _run_account_tool([tool, "--lock", username])
+        if code != 0:
+            raise _AccountError(f"The account {username} could not be locked: {err.strip()}")
+
+    return {
+        "user": username,
+        "uid": account.pw_uid,
+        "gid": account.pw_gid,
+        "home": home,
+        "created": created,
+        "active": active,
+    }
+
+
+def _process_real_uids(pid: int) -> set[int]:
+    """The user ids of a process."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return set()
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            uids: set[int] = set()
+            for value in line.split()[1:]:
+                try:
+                    uids.add(int(value))
+                except ValueError:
+                    continue
+            return uids
+    return set()
+
+
+async def _terminate_account_sessions(uid: int) -> int:
+    """End the sessions of an account.
+
+    pure-ftpd runs a process per session, and ``userdel`` refuses to remove
+    an account that still owns a running process.  The account is removed by
+    the panel, so its sessions have to end with it.
+    """
+    ended = 0
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        if uid not in _process_real_uids(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            ended += 1
+        except (ProcessLookupError, PermissionError):
+            continue
+    if ended:
+        await asyncio.sleep(0.5)
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == os.getpid():
+                continue
+            if uid not in _process_real_uids(pid):
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                continue
+    return ended
+
+
+async def _remove_ftp_user(username: str, *, remove_home: bool = False) -> dict[str, Any]:
+    """Remove the Unix account of an FTP account."""
+    try:
+        account = pwd.getpwnam(username)
+    except KeyError:
+        return {"user": username, "removed": False, "home_removed": False}
+
+    tool = _account_tool("userdel")
+    if tool is None:
+        raise _AccountError("The account management tool is not available")
+    argv = [tool]
+    home = account.pw_dir
+    if remove_home and _ftp_home_is_allowed(home):
+        argv.append("--remove")
+    argv.append(username)
+    code, _out, err = await _run_account_tool(argv)
+    if code != 0:
+        # A session of the account is still running.  The panel removes the
+        # account, so its sessions end with it.
+        ended = await _terminate_account_sessions(account.pw_uid)
+        if ended:
+            code, _out, err = await _run_account_tool(argv)
+    if code != 0:
+        raise _AccountError(f"The account {username} could not be removed: {err.strip()}")
+    return {"user": username, "removed": True, "home_removed": remove_home}
+
+
+def _ftp_account_state(username: str) -> dict[str, Any]:
+    """The state of the Unix account of an FTP account."""
+    try:
+        account = pwd.getpwnam(username)
+    except KeyError:
+        return {"username": username, "exists": False}
+    locked = False
+    try:
+        with open("/etc/shadow", "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                parts = line.split(":")
+                if parts and parts[0] == username:
+                    locked = parts[1].startswith("!") or parts[1].startswith("*")
+                    break
+    except OSError:
+        locked = False
+    return {
+        "username": username,
+        "exists": True,
+        "uid": account.pw_uid,
+        "gid": account.pw_gid,
+        "home": account.pw_dir,
+        "shell": account.pw_shell,
+        "locked": locked,
+    }
+
+
+def _write_ftp_option(path: Path, content: str) -> None:
+    """Write one option file of pure-ftpd."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = _open_regular_file_for_write(path, 0o644)
+    try:
+        _write_all(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+async def _run_iptables(argv: list[str]) -> tuple[int, str, str]:
+    """Run one of the firewall commands of the host."""
+    tool = _account_tool("iptables")
+    if tool is None:
+        return 127, "", "The firewall tool is not available"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            tool,
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except (FileNotFoundError, PermissionError):
+        return 127, "", "The firewall tool is not available"
+    out_b, err_b = await proc.communicate()
+    return (
+        proc.returncode or 0,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+async def _set_ftp_port_redirect(port: int, previous: int = 0) -> dict[str, Any]:
+    """Point a port of the host to the FTP daemon.
+
+    pure-ftpd always answers on port 21 - the daemon has no option for
+    another port.  A port the panel advertises therefore needs a redirect
+    of the firewall, so a client that connects to it reaches the daemon.
+    """
+    chains = ("PREROUTING", "OUTPUT")
+    changed: list[str] = []
+
+    for old in (previous,):
+        if not old or old == port or old == FTP_CONTROL_PORT:
+            continue
+        for chain in chains:
+            await _run_iptables(
+                [
+                    "-t",
+                    "nat",
+                    "-D",
+                    chain,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    str(old),
+                    "-j",
+                    "REDIRECT",
+                    "--to-ports",
+                    str(FTP_CONTROL_PORT),
+                ]
+            )
+
+    if port != FTP_CONTROL_PORT:
+        for chain in chains:
+            rule = [
+                "-p",
+                "tcp",
+                "--dport",
+                str(port),
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                str(FTP_CONTROL_PORT),
+            ]
+            code, _out, _err = await _run_iptables(["-t", "nat", "-C", chain, *rule])
+            if code == 0:
+                continue
+            code, _out, err = await _run_iptables(["-t", "nat", "-A", chain, *rule])
+            if code != 0:
+                raise _AccountError(
+                    f"The redirect of the port {port} could not be created: {err.strip()}"
+                )
+            changed.append(chain)
+
+    return {"port": port, "redirected": port != FTP_CONTROL_PORT, "chains": changed}
 
 
 def _account_permission_bits(info: os.stat_result, uid: int, gids: set[int]) -> int:
@@ -3869,6 +4246,118 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 "stderr": f"Write failed: {exc.strerror or exc}",
             }
         return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "ensure_ftp_user":
+        # Create the Unix account of an FTP account.  pure-ftpd authenticates
+        # the accounts through PAM, so an FTP account needs a real account
+        # with a password - without it every login is refused.
+        username = str(payload.get("username", ""))
+        password = str(payload.get("password", ""))
+        home = str(payload.get("home", ""))
+        active = bool(payload.get("active", True))
+        if not FTP_ACCOUNT_RE.match(username):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid account name: {username}"}
+        if username.lower() in {"root", "nobody", "ftp", "daemon"}:
+            return {"returncode": 126, "stdout": "", "stderr": f"Account name not permitted: {username}"}
+        if not password or "\n" in password or "\r" in password:
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid password"}
+        if not _ftp_home_is_allowed(home):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid home directory: {home}"}
+        try:
+            state = await _ensure_ftp_user(username, password, home, active=active)
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
+        return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
+
+    if op == "remove_ftp_user":
+        # Remove the Unix account of an FTP account.
+        username = str(payload.get("username", ""))
+        remove_home = bool(payload.get("remove_home", False))
+        if not FTP_ACCOUNT_RE.match(username):
+            return {"returncode": 126, "stdout": "", "stderr": f"Invalid account name: {username}"}
+        try:
+            state = await _remove_ftp_user(username, remove_home=remove_home)
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
+        return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
+
+    if op == "ftp_accounts_state":
+        # The state of the Unix accounts of the FTP accounts of the panel.
+        usernames = payload.get("usernames")
+        if not isinstance(usernames, list):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid account list"}
+        states = []
+        for name in usernames:
+            username = str(name)
+            if not FTP_ACCOUNT_RE.match(username):
+                continue
+            states.append(_ftp_account_state(username))
+        return {"returncode": 0, "stdout": json.dumps(states), "stderr": ""}
+
+    if op == "ftp_config_state":
+        # The options of pure-ftpd that the panel manages.  The wrapper of
+        # the daemon reads one file per option, so the state of the daemon is
+        # the content of those files.
+        state: dict[str, Any] = {}
+        for name, path in (
+            ("passive_range", FTP_PASSIVE_RANGE_FILE),
+            ("no_anonymous", FTP_NO_ANONYMOUS_FILE),
+        ):
+            try:
+                content = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                content = ""
+            state[name] = content
+        return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
+
+    if op == "write_ftp_config":
+        # Write the options of pure-ftpd that the panel manages.  The
+        # wrapper of the daemon reads one file per option, so the passive
+        # port range and the anonymous access are written as files.
+        passive_min = int(payload.get("passive_min", 0))
+        passive_max = int(payload.get("passive_max", 0))
+        no_anonymous = bool(payload.get("no_anonymous", True))
+        write_passive = bool(payload.get("write_passive", True))
+        write_anonymous = bool(payload.get("write_anonymous", True))
+        if write_passive:
+            if not (1024 <= passive_min <= passive_max <= 65535):
+                return {
+                    "returncode": 126,
+                    "stdout": "",
+                    "stderr": "Invalid passive port range",
+                }
+        try:
+            if write_passive:
+                _write_ftp_option(
+                    Path(FTP_PASSIVE_RANGE_FILE), f"{passive_min} {passive_max}\n"
+                )
+            if write_anonymous:
+                _write_ftp_option(
+                    Path(FTP_NO_ANONYMOUS_FILE), "yes\n" if no_anonymous else "no\n"
+                )
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"The configuration of pure-ftpd could not be written: {exc.strerror or exc}",
+            }
+        return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "ftp_port_redirect":
+        # Point the port the panel advertises to the FTP daemon.  pure-ftpd
+        # always answers on port 21, so every other port needs a redirect.
+        try:
+            port = int(payload.get("port", FTP_CONTROL_PORT))
+            previous = int(payload.get("previous", 0))
+        except (TypeError, ValueError):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid port"}
+        if not (1 <= port <= 65535) or not (0 <= previous <= 65535):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid port"}
+        try:
+            state = await _set_ftp_port_redirect(port, previous)
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
+        return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
 
     if op == "ensure_app_user":
         # Create the Linux account of a hosted application.  The account is a
