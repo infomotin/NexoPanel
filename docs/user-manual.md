@@ -300,6 +300,14 @@ container as a secret file — its value is never returned by the API. The
 migrations of the framework run with `php artisan migrate --force` before the
 release serves traffic, when the plan has a database.
 
+When the deployment is installed for the first time, the seeders of the
+framework run as well (`php artisan db:seed --force`), right after the
+migrations: they create the accounts of the application, without which nobody
+could log in to it. The seeders run only while the deployment has never
+completed — a later release of the same application keeps the data of the
+first one and never runs them again. An application without seeders is not an
+error: the console of the deployment reports it and the release starts anyway.
+
 The container runs as `www-data`, its root filesystem is read-only, and only
 the loopback interface of the host publishes its port. The application is
 reachable under the route of the deployment, and the framework builds its own

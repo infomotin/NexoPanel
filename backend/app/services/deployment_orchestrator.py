@@ -1180,6 +1180,17 @@ def _system_owned_environment(compose: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _escape_compose_interpolation(value: str) -> str:
+    """Escape the interpolation markers of a value in a compose file.
+
+    Docker Compose expands ``$VAR`` and ``${VAR}`` in every value of a
+    compose file, not only in the environment of a service.  Escaping each
+    dollar as ``$$`` preserves the literal value: Compose resolves the
+    doubled dollar sign to a single one.
+    """
+    return str(value).replace("$", "$$")
+
+
 def _compose_environment_value(value: str) -> str:
     """Escape Compose interpolation markers in an environment value.
 
@@ -1187,7 +1198,7 @@ def _compose_environment_value(value: str) -> str:
     Escaping each dollar as ``$$`` preserves the reviewed literal value and
     prevents a plan value from consulting the worker's environment.
     """
-    return str(value).replace("$", "$$")
+    return _escape_compose_interpolation(value)
 
 
 def _laravel_deploy_commands(plan: DeploymentPlan) -> list[str]:
@@ -1338,7 +1349,14 @@ def _compose_document(
                 "environment": compose_environment,
                 "command": ["/app/nexopanel-entrypoint.sh", *command],
                 "healthcheck": {
-                    "test": _healthcheck(plan),
+                    # The health check of a PHP release is a script with
+                    # variables.  Compose would expand the dollar signs of
+                    # the script and leave a broken program behind, so they
+                    # are escaped the same way as the environment values are.
+                    "test": [
+                        _escape_compose_interpolation(value)
+                        for value in _healthcheck(plan)
+                    ],
                     "interval": "15s",
                     "timeout": "5s",
                     "retries": 4,
@@ -2367,6 +2385,46 @@ async def run_deployment(
                     )
         else:
             await safe_emit("stdout", "[6/9] No deploy commands were approved.")
+
+        # A Laravel application that is installed for the first time needs the
+        # accounts of its seeders: without them the login of the application
+        # has nothing to check against.  The seeders run only while the
+        # deployment has never completed, so the data of a running
+        # application is never touched again.
+        if previous_job_id is None and plan.runtime == "laravel" and plan.database.enabled:
+            await safe_emit(
+                "stdout",
+                "Seeding the fresh database of the application...",
+            )
+            compose_run_attempted = True
+            seed_result = await runtime.compose(
+                str(compose_path),
+                [
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "app",
+                    "/app/nexopanel-entrypoint.sh",
+                    "php",
+                    "artisan",
+                    "db:seed",
+                    "--force",
+                ],
+                project_name=project_name,
+                cwd=str(release_dir),
+                timeout=settings.DEPLOYMENT_COMPOSE_TIMEOUT_SECONDS,
+                on_output=safe_emit,
+            )
+            if seed_result.ok:
+                await safe_emit("stdout", "✓ The seeders of the application have run.")
+            else:
+                # An application without seeders is not an error: the panel
+                # reports it and starts the release.
+                await safe_emit(
+                    "stdout",
+                    "! The seeders of the application did not run: "
+                    + (seed_result.stderr or seed_result.stdout or "unknown error"),
+                )
 
         await safe_emit("stdout", "[7/9] Starting the application container...")
         # The loopback port was reserved before the build, which can take
