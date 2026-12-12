@@ -7,7 +7,8 @@
 > **Companion documents.** The architecture of the modules behind the pages
 > lives in [`hosting-plane.md`](./hosting-plane.md),
 > [`automated-deployment-architecture.md`](./automated-deployment-architecture.md),
-> [`ai-opencode-cli.md`](./ai-opencode-cli.md) and
+> [`ai-opencode-cli.md`](./ai-opencode-cli.md),
+> [`docker-module.md`](./docker-module.md) and
 > [`package-manager-module.md`](./package-manager-module.md). The code layout,
 > the request path and the extension points live in
 > [`developer-guide.md`](./developer-guide.md).
@@ -521,13 +522,119 @@ application and the list of the installed ones.
 
 ## 14. Docker (`/docker`)
 
-* **Containers** — the containers of the host: the state, the ports and the
-  actions (start, stop, restart, logs, remove).
-* **Images** — the local image registry.
-* **Volumes** — the persistent storage.
-* **Networks** — the virtual networks.
-* **Templates** — the one-click stacks.
-* **Compose** — the Compose stacks of the host.
+The container manager of the host. The page carries the badge of the edition,
+the version of the module (`8.0.8`) and the button **Upgrade now**; the ten
+tabs of the top of the page are:
+
+| Tab | What it shows |
+|---|---|
+| **Overview** | the resource cards of the host and the state of the engine |
+| **Container** | the containers of the host |
+| **One-Click Install** | the store of the applications |
+| **Cloud image** | the catalogue of the images of the cloud |
+| **Local image** | the images the daemon has on its disk |
+| **Docker Compose** | the Compose projects of the host |
+| **Network** | the virtual networks |
+| **Volume** | the persistent storage |
+| **Repository** | the registries the panel knows |
+| **Settings** | the defaults of the module and the cleanup of the host |
+
+The **Overview** tab answers at a glance what the daemon holds: the number of
+containers and how many of them run, the space the containers, the images and
+the volumes use, the number of Compose projects, the networks, the volumes and
+the configured repositories. The engine box below reports the version of the
+daemon, its storage driver, the root of its data and the number of processors;
+the box next to it shows the log of the daemon.
+
+### 14.1 The container tab
+
+The table of the containers carries the name, the ID, the state, the image,
+the IPv4 and the IPv6 address, the published ports (**host → container**), the
+moment of the creation, the note of the container and the actions:
+
+* **Start / Stop / Restart** — the state of the container.
+* **Log manage** — the log of the container in a window, with the choice of
+  the number of lines, the copy and the clearing.
+* **Clear container** — empties the log file of the container **without**
+  restarting it.
+* **Inspect** — the whole inspection of the daemon in JSON.
+* **Delete** — removes the container; the volumes of it are kept.
+
+The search filters on the name, the image and the ID; the list beside it
+filters on the state. The check boxes of the first column select several
+containers, and **Batch delete** removes the selected ones — one by one, so a
+container that refuses to go does not stop the others.
+
+The note of a container is stored by the panel itself: writing it neither
+recreates nor restarts the container.
+
+**Create Container** opens the dialog of the creation. It has two modes:
+
+* **Manual create** — the image, the name, the ports, the environment, the
+  volumes, the reboot rule and the network of the container, and a
+  **More configuration** block with the entrypoint, the working directory,
+  the user, the host name, the memory limit, the number of processors, the
+  log driver and the size of the log files.
+* **Command create** — a command of the Docker daemon is pasted into the
+  field; the panel reads the image, the name, the ports, the environment,
+  the volumes and the reboot rule out of it and builds the container from
+  them. The command is **never** handed to a shell.
+
+### 14.2 The One-Click Install tab
+
+The store of the applications. The categories are `BuildWebsite`, `Database`,
+`Storage`, `AI`, `Tools`, `NAS`, `Middleware`, `DevOps`, `Media` and `Email`.
+The search is fuzzy: it matches the name of the application, its category and
+the words of its description. **Update app list** reads the catalogue again.
+
+The applications of the store are WordPress, MySQL, ALLinSSL, AingDesk,
+BillionMail, DeepSeek-R1, HertzBeat and NextCloud. **Install** opens a dialog
+with the name of the container, the ports, the environment and the volumes;
+the named volumes of the application are created before the container starts.
+
+### 14.3 The image tabs
+
+**Cloud image** lists the images of the catalogue with their number of stars,
+their source and their description. Each row offers **Create Container**
+(which opens the dialog of the creation with the image already filled in) and
+**Pull** (which downloads the image onto the host).
+
+**Local image** lists the images of the daemon: the ID, the name, the size,
+the moment of the creation and the number of containers that use the image.
+The buttons of the tab pull an image, build one from a `Dockerfile`, import
+one from a tar archive and delete the selected images in a batch. The context
+of a build and the archive of an import have to live inside the roots of the
+panel (`/var/www`, `/home`, `/srv/apps`).
+
+### 14.4 The Docker Compose tab
+
+The projects of the host, read from the labels of the containers, with their
+services, their containers and how many of them run. The **Tear down** button
+stops a project and removes its containers; the named volumes are only removed
+when the box is ticked. The form below the table writes the file of the
+project and deploys it; two samples (nginx + Redis and WordPress + MySQL)
+fill the form.
+
+### 14.5 The network, the volume, the repository and the settings tabs
+
+* **Network** — the name, the driver, the IPv4 and the IPv6 address, their
+  gateways, the tag and the moment of the creation of every network. The
+  addresses come from the inspection of the network. A network of the system
+  (`bridge`, `host`, `none`) may not be deleted.
+* **Volume** — the name, the driver, the scope, the mount point and the
+  moment of the creation of every volume.
+* **Repository** — the registries the panel knows: the name, the address, the
+  user and whether a password is stored. The password is encrypted and is
+  **never** sent back to the browser; the panel signs in with
+  `docker login --password-stdin`.
+* **Settings** — the default repository, the mirror, the size and the number
+  of the log files and the reboot rule the panel uses for every container it
+  creates, and the cleanup of the host (the stopped containers, the unused
+  images and the unused volumes).
+
+> **The daemon may be unreachable.** The rootless daemon of the `nexopanel`
+> user is not always running. The page then shows an empty list and an error
+> instead of failing; the engine may be started from the header of the page.
 
 ---
 
@@ -767,6 +874,10 @@ curl -s http://127.0.0.1:8443/health
 | The **Enable TLS** checkbox of a deployment is greyed out | the route is published under an address or on a port of its own, so it cannot receive a certificate |
 | A deployment is not listed in **Websites** | only a name on the standard web ports becomes a site of the hosting plane. The other routes are recorded as installed applications |
 | A site answers `502` | the runtime of the site is not running. The **Health** action of the site names the failing check |
+| The **Docker** page is empty and the banner reports an error | the Docker daemon is not reachable. The **Overview** tab shows the state of the engine; the header of the page starts it when it is installed but stopped |
+| **Clear container** refuses the log of a container | the daemon of the container writes no log file (the log driver is `none` or `journald`) |
+| A build or an import is refused | the context or the archive has to live in `/var/www`, `/home` or `/srv/apps` — a build never reads the whole host |
+| A repository of the **Repository** tab shows no password | the password is stored encrypted and is never sent back to the browser; the column shows only whether one is stored |
 | The deployment is stuck in *deploying* | the release was interrupted. The job may be reset through the database; the deletion of the deployment then performs the cleanup |
 | The default server of the host answers *not found* | no site owns the catch-all role. Assign it in **Websites → Catch-all** |
 
@@ -781,5 +892,6 @@ curl -s http://127.0.0.1:8443/health
 | [`hosting-plane-upgrade.md`](./hosting-plane-upgrade.md) | the control document of the hosting plane |
 | [`automated-deployment-architecture.md`](./automated-deployment-architecture.md) | how a deployment is detected, approved and released |
 | [`ai-opencode-cli.md`](./ai-opencode-cli.md) | how the assistant and the coding agent are wired |
+| [`docker-module.md`](./docker-module.md) | how the Docker module decides, executes and stores |
 | [`package-manager-module.md`](./package-manager-module.md) | how the APT manager decides and executes |
 | [`../README.md`](../README.md) | what the panel is, how it is installed and how it is updated |

@@ -7,7 +7,8 @@
 > **Companion documents.** The behaviour of the modules is described in
 > [`hosting-plane.md`](./hosting-plane.md),
 > [`automated-deployment-architecture.md`](./automated-deployment-architecture.md),
-> [`ai-opencode-cli.md`](./ai-opencode-cli.md) and
+> [`ai-opencode-cli.md`](./ai-opencode-cli.md),
+> [`docker-module.md`](./docker-module.md) and
 > [`package-manager-module.md`](./package-manager-module.md). The operator
 > view is in [`user-manual.md`](./user-manual.md).
 
@@ -44,7 +45,7 @@ prerendered bundle of the frontend live on the same origin.
 │   ├── app/
 │   │   ├── main.py                 the ASGI application: lifespan, middleware, the static SPA
 │   │   ├── api/
-│   │   │   └── v1/                 one module per API area (23 routers, see section 5)
+│   │   │   └── v1/                 one module per API area (24 routers, 23 prefixes — see section 5)
 │   │   ├── core/                   the cross-cutting concerns
 │   │   │   ├── config.py           the Settings class — every knob of the panel
 │   │   │   ├── security.py         the tokens, the Fernet helpers, the password hashing
@@ -53,7 +54,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │   │   ├── validators.py       the shared validators (domains, addresses, nginx values)
 │   │   │   └── os_gate.py          the distribution gate of the startup
 │   │   ├── db/
-│   │   │   ├── models.py           the SQLAlchemy models — the whole data model (40 tables)
+│   │   │   ├── models.py           the SQLAlchemy models — the whole data model (42 tables)
 │   │   │   ├── session.py          the async engine and the session factory
 │   │   │   └── bootstrap.py        the additive schema migration and the seed data
 │   │   ├── drivers/                the adapters of the host (no business logic)
@@ -71,6 +72,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │   │   ├── apt_index.py        what the repositories of the host really offer
 │   │   │   ├── php_runtime.py      the PHP versions of the host: repositories, pins and installation
 │   │   │   ├── ftp_accounts.py      the FTP accounts of the host: the Unix accounts, pure-ftpd
+│   │   │   ├── docker_manager.py    the Docker module: the parsers, the specification of a container, the catalogues
 │   │   │   ├── databases.py        the database service
 │   │   │   ├── rust.py             the Rust runtime components
 │   │   │   ├── cron.py             the scheduler of the cron jobs
@@ -95,7 +97,7 @@ prerendered bundle of the frontend live on the same origin.
 │   │           └── panel_acme_dns_hook.py
 │   ├── daemon/
 │   │   └── nexopanel_daemon.py     the only component that may change the host
-│   └── tests/                      the test suite (34 modules, see section 10)
+│   └── tests/                      the test suite (35 modules, see section 11)
 │
 ├── frontend/                        the Nuxt 3 application
 │   ├── nuxt.config.ts               the configuration (SPA mode, Pinia, Tailwind)
@@ -126,6 +128,7 @@ prerendered bundle of the frontend live on the same origin.
 │   ├── hosting-plane-upgrade.md     the control document of the hosting plane
 │   ├── automated-deployment-architecture.md
 │   ├── ai-opencode-cli.md
+│   ├── docker-module.md             the behaviour of the Docker module
 │   └── package-manager-module.md
 │
 ├── client/                          the LEGACY prototype (React + Vite) — not shipped
@@ -246,7 +249,8 @@ prefix `/api/v1`.
 | `/processes` | `processes.py` | `processes:read|write` | the task and process manager |
 | `/rust` | `rust.py` | `rust:read|write|delete` | the Rust runtime components |
 | `/deployments` | `deployments.py` | `deployments:read|write|delete` | **the automated application deployment** |
-| `/docker` | `docker.py` | `docker:read|write` | the container manager |
+| `/deployments` | `deployment_sources.py` | `deployments:read` | the published source of a deployment (same prefix as the deployments above) |
+| `/docker` | `docker.py` | `docker:read|write` | **the container manager** — 44 routes, see section 10 |
 | `/security` | `security.py` | `security:read|write` | the SSH settings, the two-factor authentication, the audit trail |
 | `/ai` | `ai.py` | `ai:read|write` | the assistant, the providers, the agent |
 
@@ -282,6 +286,7 @@ no `versions/` directory yet — the bootstrap is the migration of record.
 | Name services | `DnsZone`, `DnsRecord`, `DnsProviderCredential`, `SslCertificate` |
 | Mail | `MailDomain`, `Mailbox`, `MailAlias` |
 | Host | `RustComponent`, `FirewallRule`, `CountryBlock`, `TrustedIp`, `CronJob`, `CronScript`, `CronLog`, `PackageOperation`, `BackupJob`, `BackupManifest`, `FileTrashItem`, `FtpAccount`, `FtpLogEntry` |
+| Docker | `DockerRegistry`, `DockerContainerNote` |
 | AI | `AIProvider`, `AIConversation`, `AIMessage`, `AISkill`, `AISettings` |
 
 Every model carries `node_id`, so the move to a real multi-node deployment
@@ -590,7 +595,78 @@ refuses, the API answers `502` and the database keeps the old state.
 
 ---
 
-## 10. The test suite
+## 10. The Docker module
+
+The page `/docker` manages the containers of the host: the overview of the
+resources, the containers, the store of the applications, the images, the
+compose projects, the networks, the volumes, the repositories and the
+settings.
+
+`backend/app/services/docker_manager.py` owns the policy of the module. It is
+free of FastAPI and of the database: it parses the answers of the daemon,
+validates the specification of a container and holds the catalogues of the
+page.
+
+| Function | Responsibility |
+|---|---|
+| `validate_name()` / `validate_image()` | the name and the image of a container |
+| `validate_volume_spec()` / `validate_env_key()` | the volume and the environment variable |
+| `parse_port_spec()` / `parse_container_ports()` | the published ports (`8088:80/tcp`) |
+| `build_run_args()` | the argument vector of `docker run` — the only place that knows its grammar |
+| `parse_container_rows()` / `apply_inspection()` | the containers of the host and their addresses |
+| `parse_image_rows()` / `parse_network_rows()` / `parse_volume_rows()` | the images, the networks and the volumes |
+| `parse_size()` / `parse_system_df()` | the space the objects of the daemon use |
+| `search_one_click()` / `search_cloud_images()` | the fuzzy search of the store and of the catalogue |
+
+### The trust boundary
+
+The Docker daemon is the most privileged program of the host, so **the panel
+never runs a `docker` command of its own**. Every command goes through the
+privileged daemon, which validates it:
+
+* `DOCKER_ACTIONS` lists the subcommands the daemon accepts;
+  `DOCKER_VALUE_FLAGS` and `DOCKER_FLAGS` list the flags that carry a value
+  and the flags that carry none. `_validate_docker()` accepts both forms of
+  a flag (`--name web` and `--name=web`) and refuses everything else.
+* `docker_build` and `docker_load` only read the roots of the panel
+  (`DOCKER_BUILD_PREFIXES`: `/var/www/`, `/home/`, `/srv/apps/`,
+  `/var/backups/nexopanel/`).
+* `truncate_container_log` only accepts a path below
+  `/var/lib/docker/containers/` — it empties the log file of a container
+  **without** restarting the container.
+
+The API applies the same rules before it calls the daemon, so a path outside
+the roots is refused with `400` before anything runs.
+
+### What the panel keeps
+
+The daemon is the state of the containers; the panel keeps only what the
+daemon cannot know:
+
+* `docker_container_notes` — the note of a container. A label of a container
+  cannot be changed without recreating it, and a container may not be
+  restarted because a note was written; the label is only the fallback for a
+  container the panel did not create.
+* `docker_registries` — the repositories of the panel. The password is
+  encrypted with `secret_manager.encrypt()` and is **never** returned by the
+  API (`has_password` only); the login uses `docker login --password-stdin`.
+
+### The routes of the page
+
+The ten tabs of the page are `Overview`, `Container`, `One-Click Install`,
+`Cloud image`, `Local image`, `Docker Compose`, `Network`, `Volume`,
+`Repository` and `Settings`. The endpoints behind them are listed in
+[`docker-module.md`](./docker-module.md), together with the parsers, the
+failure modes and the tests.
+
+> **The order of the routes matters.** The generic route
+> `/containers/{id}/{action}` would swallow `/containers/{id}/clear-logs`,
+> so the route of the clearing is registered **before** it. A route that is
+> registered later is never reached.
+
+---
+
+## 11. The test suite
 
 ```bash
 cd backend && ../venv/bin/pytest -q -p no:cacheprovider
@@ -626,6 +702,7 @@ replace the model of the running agent with a model of the test.
 | `test_packages_availability.py` | what the repositories of the host really offer |
 | `test_php_runtime.py` | the PHP versions of the host: the repositories, the pins, the installation and the removal |
 | `test_ftp_accounts.py` | the FTP accounts of the host: the Unix accounts, pure-ftpd, the passive range and the firewall |
+| `test_docker_module.py` | the Docker module: the parsers, the specification of a container, the catalogues and the endpoints |
 | `test_cron_module.py` | the scheduler |
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |
@@ -651,7 +728,7 @@ sudo bash scripts/verify-ftp.sh [the public address of the host]
 
 ---
 
-## 11. The configuration
+## 12. The configuration
 
 Every knob is a field of the `Settings` class in `backend/app/core/config.py`.
 The environment variable of a field is its name in upper case with the
@@ -691,7 +768,7 @@ processes: `NEXOPANEL_DAEMON_SOCKET_PATH`, `NEXOPANEL_HOSTING_APP_ROOT`,
 
 ---
 
-## 12. The development workflow
+## 13. The development workflow
 
 ### The backend
 
@@ -734,7 +811,7 @@ bundle ships the old interface.
 
 ---
 
-## 13. Writing a new module
+## 14. Writing a new module
 
 The checklist of a new area of the panel:
 
@@ -763,7 +840,7 @@ The checklist of a new area of the panel:
 
 ---
 
-## 14. The conventions of the code
+## 15. The conventions of the code
 
 * **Type hints everywhere.** The functions are annotated; the models are
   Pydantic v2.
@@ -779,7 +856,7 @@ The checklist of a new area of the panel:
 
 ---
 
-## 15. The documentation map
+## 16. The documentation map
 
 | Document | Answers |
 |---|---|
@@ -790,4 +867,5 @@ The checklist of a new area of the panel:
 | `docs/hosting-plane-upgrade.md` | the control document of the hosting plane |
 | `docs/automated-deployment-architecture.md` | how a deployment is detected, approved and released |
 | `docs/ai-opencode-cli.md` | how the assistant and the coding agent are wired |
+| `docs/docker-module.md` | how the Docker module decides, executes and stores |
 | `docs/package-manager-module.md` | how the APT manager decides and executes |

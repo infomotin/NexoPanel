@@ -17,6 +17,7 @@
 | [`docs/hosting-plane-upgrade.md`](docs/hosting-plane-upgrade.md) | the control document of the hosting plane (the design it was built from) |
 | [`docs/automated-deployment-architecture.md`](docs/automated-deployment-architecture.md) | how an application deployment is detected, approved and released |
 | [`docs/ai-opencode-cli.md`](docs/ai-opencode-cli.md) | how the assistant and the coding agent are wired |
+| [`docs/docker-module.md`](docs/docker-module.md) | how the Docker module decides, executes and stores |
 | [`docs/package-manager-module.md`](docs/package-manager-module.md) | how the APT manager decides and executes |
 | [`architecture_spec.md`](architecture_spec.md) | the UI/feature blueprint the clean-room implementation follows |
 
@@ -189,6 +190,41 @@ route by a hash.
 
 The details are in
 [`docs/automated-deployment-architecture.md`](docs/automated-deployment-architecture.md).
+
+---
+
+## Docker Module
+
+The **Docker** page (`/docker`) manages the containers of the host. Its ten
+tabs are **Overview**, **Container**, **One-Click Install**, **Cloud image**,
+**Local image**, **Docker Compose**, **Network**, **Volume**, **Repository**
+and **Settings**.
+
+* **The overview** answers at a glance what the daemon holds: the containers
+  and how many of them run, the space the containers, the images and the
+  volumes use, the compose projects, the networks and the repositories.
+* **The containers** carry their name, ID, state, image, addresses, published
+  ports (**host → container**), creation time and note; they may be started,
+  stopped, restarted, inspected, logged, emptied and removed — one by one or
+  in a batch. The **note** of a container lives in the database of the panel,
+  so writing it never recreates or restarts the container.
+* **The creation** has two modes: a **manual** form (image, name, ports,
+  environment, volumes, reboot rule, network and the more configuration) and
+  a **command** mode, which parses a command of the Docker daemon — the
+  command is never handed to a shell.
+* **The store** of the one-click applications and the **catalogue of the cloud
+  images** are part of the code, so the page works without a network
+  connection.
+* **The repositories** are stored with an encrypted password that is never
+  returned by the API; the panel signs in with `docker login
+  --password-stdin`.
+* **The trust boundary.** The panel never runs a `docker` command of its
+  own: every command goes through the privileged daemon, which accepts only
+  the allowlisted subcommands and flags, reads only the roots of the panel
+  (`/var/www/`, `/home/`, `/srv/apps/`, `/var/backups/nexopanel/`) for a
+  build or an import, and empties only the log file of a container.
+
+The details are in [`docs/docker-module.md`](docs/docker-module.md).
 
 ---
 
