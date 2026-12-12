@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
-from app.services import ai_skills
+from app.services import ai_agent, ai_skills
 from app.services.ai_agent import (
     COMPACT_SYSTEM_PROMPT,
     DEFAULT_SYSTEM_PROMPT,
@@ -30,11 +30,13 @@ class _RecordingClient:
     def __init__(self, provider, api_key):  # noqa: ANN001 - the signature is fixed
         self.tools: list[dict] = []
         self.systems: list[str] = []
+        self.messages: list[dict] = []
         _RecordingClient.instances.append(self)
 
     async def complete(self, *, model, system, messages, tools, temperature):  # noqa: ANN001
         self.tools = list(tools or [])
         self.systems.append(system)
+        self.messages = list(messages or [])
         return ProviderResponse(content="done", model=model)
 
 
@@ -1615,3 +1617,231 @@ async def test_settings_default_provider_must_exist(client: AsyncClient, admin_h
         "/api/v1/ai/settings", headers=admin_headers, json={"default_provider_id": 99999}
     )
     assert resp.status_code == 404
+
+
+# --------------------------------------------------------------------------
+# Attachments
+# --------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_an_uploaded_text_file_is_stored_and_served(client: AsyncClient, admin_headers):
+    uploaded = await client.post(
+        "/api/v1/ai/attachments",
+        headers=admin_headers,
+        files={"file": ("notes.txt", b"the deploy log says hello\n", "text/plain")},
+    )
+    assert uploaded.status_code == 200
+    body = uploaded.json()
+    assert body["kind"] == "text"
+    assert body["name"] == "notes.txt"
+    assert body["size_bytes"] == len(b"the deploy log says hello\n")
+    assert body["size_text"] == "26B"
+
+    downloaded = await client.get(
+        f"/api/v1/ai/attachments/{body['id']}/download", headers=admin_headers
+    )
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"the deploy log says hello\n"
+
+    removed = await client.delete(
+        f"/api/v1/ai/attachments/{body['id']}", headers=admin_headers
+    )
+    assert removed.status_code == 200
+    assert removed.json()["deleted"] is True
+
+    gone = await client.get(
+        f"/api/v1/ai/attachments/{body['id']}/download", headers=admin_headers
+    )
+    assert gone.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_fake_pdf_is_rejected(client: AsyncClient, admin_headers):
+    uploaded = await client.post(
+        "/api/v1/ai/attachments",
+        headers=admin_headers,
+        files={"file": ("report.pdf", b"this is not a pdf", "application/pdf")},
+    )
+    assert uploaded.status_code == 422
+    assert "not a PDF" in uploaded.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_binary_file_with_a_text_extension_is_rejected(
+    client: AsyncClient, admin_headers
+):
+    uploaded = await client.post(
+        "/api/v1/ai/attachments",
+        headers=admin_headers,
+        files={"file": ("payload.txt", b"\x00\x01\x02\x03", "text/plain")},
+    )
+    assert uploaded.status_code == 422
+    assert "not a UTF-8 text file" in uploaded.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_the_chat_receives_the_text_of_an_attachment(
+    client: AsyncClient, admin_headers, monkeypatch
+):
+    _RecordingClient.instances.clear()
+    monkeypatch.setattr(ai_agent, "ProviderClient", _RecordingClient)
+    monkeypatch.setattr(ai_agent, "decrypt_provider_key", lambda provider: "sk-test")
+
+    await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Attachment cloud",
+            "kind": "openai",
+            "api_key": "sk-test",
+            "default_model": "gpt-4o",
+            "is_default": True,
+        },
+    )
+    uploaded = await client.post(
+        "/api/v1/ai/attachments",
+        headers=admin_headers,
+        files={"file": ("error.log", b"connection refused on port 5432", "text/plain")},
+    )
+    attachment_id = uploaded.json()["id"]
+
+    reply = await client.post(
+        "/api/v1/ai/chat",
+        headers=admin_headers,
+        json={
+            "message": "What does this log mean?",
+            "attachment_ids": [attachment_id],
+        },
+    )
+    assert reply.status_code == 200
+    payload = reply.json()
+    assert payload["user_message"]["attachments"][0]["name"] == "error.log"
+    assert payload["message"]["content"] == "done"
+
+    client_messages = _RecordingClient.instances[-1].messages
+    last_user = [m for m in client_messages if m.get("role") == "user"][-1]
+    assert "connection refused on port 5432" in last_user["content"]
+    assert "error.log" in last_user["content"]
+
+
+@pytest.mark.asyncio
+async def test_the_chat_rejects_a_missing_attachment(client: AsyncClient, admin_headers):
+    await client.post(
+        "/api/v1/ai/providers",
+        headers=admin_headers,
+        json={
+            "name": "Attachment cloud 2",
+            "kind": "openai",
+            "api_key": "sk-test",
+            "default_model": "gpt-4o",
+            "is_default": True,
+        },
+    )
+    reply = await client.post(
+        "/api/v1/ai/chat",
+        headers=admin_headers,
+        json={"message": "hello", "attachment_ids": [999999]},
+    )
+    assert reply.status_code == 404
+    assert "not found" in reply.json()["detail"].lower()
+
+
+def test_cli_argv_passes_attached_files():
+    argv = ai_opencode.cli_argv(
+        "run",
+        model="nvidia/model",
+        agent="build",
+        session_id="ses_123",
+        files=["/var/lib/nexopanel/ai-attachments/a.txt"],
+    )
+    assert "--file" in argv
+    index = argv.index("--file")
+    assert argv[index + 1] == "/var/lib/nexopanel/ai-attachments/a.txt"
+
+
+def test_attachments_are_staged_in_the_workspace_and_cleaned(tmp_path):
+    from app.services import ai_attachments
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "evidence.log"
+    source.write_text("the port is closed\n")
+
+    staging, staged = ai_attachments.stage_paths(
+        [(str(source), "evidence.log")], workspace
+    )
+    assert staging is not None
+    assert len(staged) == 1
+    assert staged[0].startswith(".nexopanel/attachments/")
+    # The staged copy keeps the name the operator chose, not the random token.
+    assert staged[0].endswith("/evidence.log")
+    assert (workspace / staged[0]).read_text() == "the port is closed\n"
+    assert (workspace / staged[0]).stat().st_mode & 0o777 == 0o600
+    # A web server of the site must not be able to walk into the staging tree.
+    assert (workspace / ".nexopanel").stat().st_mode & 0o777 == 0o700
+    assert staging.stat().st_mode & 0o777 == 0o700
+
+    ai_attachments.cleanup_staging(staging)
+    assert not staging.exists()
+    assert not (workspace / ".nexopanel").exists()
+    assert workspace.is_dir()
+
+
+def test_two_attachments_with_the_same_name_are_kept_apart(tmp_path):
+    from app.services import ai_attachments
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    first = tmp_path / "one" / "report.log"
+    second = tmp_path / "two" / "report.log"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_text("first\n")
+    second.write_text("second\n")
+
+    staging, staged = ai_attachments.stage_paths(
+        [(str(first), "report.log"), (str(second), "report.log")], workspace
+    )
+    assert [path.rsplit("/", 1)[-1] for path in staged] == [
+        "report.log",
+        "report-2.log",
+    ]
+    assert (workspace / staged[1]).read_text() == "second\n"
+    ai_attachments.cleanup_staging(staging)
+
+
+def test_an_image_is_inlined_for_a_vision_provider(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.services import ai_attachments
+
+    monkeypatch.setattr(settings, "AI_ATTACHMENT_DIR", tmp_path)
+    # A 1x1 PNG.
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+        "890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082"
+    )
+    kind, suffix = ai_attachments.validate_upload("pixel.png", "image/png", png)
+    assert kind == "image"
+    path = tmp_path / f"token{suffix}"
+    path.write_bytes(png)
+    attachment = ai_attachments.StoredAttachment(
+        id=1,
+        token="token",
+        filename="pixel.png",
+        stored_name=path.name,
+        content_type="image/png",
+        kind="image",
+        size_bytes=len(png),
+        sha256="",
+    )
+
+    text, images = ai_attachments.augment_message(
+        "What is in this image?", [attachment], provider_kind="openai"
+    )
+    assert "pixel.png" in text
+    assert len(images) == 1
+    assert images[0]["data"]
+
+    _, not_inlined = ai_attachments.augment_message(
+        "What is in this image?", [attachment], provider_kind="local"
+    )
+    assert not_inlined == []

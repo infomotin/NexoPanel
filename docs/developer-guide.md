@@ -181,6 +181,7 @@ prerendered bundle of the frontend live on the same origin.
 | `/var/mail/vhosts/` | root — the mailboxes | `services/maildir.py` |
 | `/etc/bind/zones/` | `bind` — the zone files | `drivers/distro/__init__.py` |
 | `/var/lib/nexopanel/agent/` | the agent — its home and its workspace | `services/ai_opencode.py` |
+| `/var/lib/nexopanel/ai-attachments/` | the panel — the private bytes of a prompt attachment | `Settings.AI_ATTACHMENT_DIR` |
 | `/opt/opencode/bin/opencode` | root — the binary of the coding agent | `services/ai_opencode.py` |
 
 The daemon enforces a **second, independent allowlist**: the prefixes it may
@@ -266,6 +267,13 @@ Two details of the catalogue are worth knowing:
   wildcard `*` of the *Administrator* satisfies every one of them, so a
   permission that is missing from the catalogue is still reachable by an
   administrator.
+* `/ai` also carries the attachment endpoints: `POST /ai/attachments` (one
+  multipart upload), `GET /ai/attachments/{id}/download` and
+  `DELETE /ai/attachments/{id}`. A chat turn and a CLI run receive the ids in
+  `attachment_ids`; the service in `backend/app/services/ai_attachments.py`
+  validates the magic bytes, extracts the text of a PDF and stages the image
+  parts. The bytes live in `settings.AI_ATTACHMENT_DIR`
+  (`/var/lib/nexopanel/ai-attachments`), never in the database.
 
 ---
 
@@ -287,7 +295,7 @@ no `versions/` directory yet — the bootstrap is the migration of record.
 | Mail | `MailDomain`, `Mailbox`, `MailAlias` |
 | Host | `RustComponent`, `FirewallRule`, `CountryBlock`, `TrustedIp`, `CronJob`, `CronScript`, `CronLog`, `PackageOperation`, `BackupJob`, `BackupManifest`, `FileTrashItem`, `FtpAccount`, `FtpLogEntry` |
 | Docker | `DockerRegistry`, `DockerContainerNote` |
-| AI | `AIProvider`, `AIConversation`, `AIMessage`, `AISkill`, `AISettings` |
+| AI | `AIProvider`, `AIConversation`, `AIMessage`, `AIAttachment`, `AISkill`, `AISettings` |
 
 Every model carries `node_id`, so the move to a real multi-node deployment
 does not touch the domain logic.
@@ -706,7 +714,7 @@ replace the model of the running agent with a model of the test.
 | `test_cron_module.py` | the scheduler |
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |
-| `test_ai_module.py`, `test_ai_agent_providers.py` | the assistant and the agent |
+| `test_ai_module.py`, `test_ai_agent_providers.py` | the assistant, the attachments of a prompt (upload, validation, extraction, the CLI `--file`) and the agent |
 | `test_features_completion.py` | the backup restore round trips and the safe extraction of a backup archive |
 | `test_docker.py`, `test_mail_inbox.py`, `test_settings.py`, `test_jwt_key_consistency.py` | the remaining areas |
 

@@ -14,11 +14,13 @@ Security notes:
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +33,7 @@ from app.db.session import get_db
 from app.services import (
     ai_agent,
     ai_agent_providers,
+    ai_attachments,
     ai_chatops,
     ai_local,
     ai_models,
@@ -109,10 +112,12 @@ class ConversationCreate(BaseModel):
 
 class ChatRequest(BaseModel):
     conversation_id: int | None = None
-    message: str = Field(min_length=1, max_length=32000)
+    message: str = Field(default="", max_length=32000)
     provider_id: int | None = None
     model: str = Field(default="", max_length=128)
     chat_type: str = Field(default="general", max_length=32)
+    # The files uploaded through /ai/attachments for this turn.
+    attachment_ids: list[int] = Field(default_factory=list, max_length=8)
 
 
 class SkillImportRequest(BaseModel):
@@ -187,6 +192,9 @@ class CliRunRequest(BaseModel):
     working_dir: str = Field(default="", max_length=512)
     timeout: int = Field(default=300, ge=10, le=600)
     session_id: str = Field(default="", max_length=80)
+    # The files uploaded through /ai/attachments, passed to the CLI as
+    # ``--file`` attachments of the run.
+    attachment_ids: list[int] = Field(default_factory=list, max_length=8)
 
 
 # --------------------------------------------------------------------------
@@ -227,6 +235,7 @@ def _message_payload(message: AIMessage) -> dict[str, Any]:
         "input_tokens": message.input_tokens,
         "output_tokens": message.output_tokens,
         "tool_calls": message.tool_calls or [],
+        "attachments": message.attachments or [],
         "created_at": message.created_at.isoformat() if message.created_at else None,
     }
 
@@ -1071,6 +1080,113 @@ async def delete_conversation(
 
 
 # --------------------------------------------------------------------------
+# Attachments
+# --------------------------------------------------------------------------
+@router.post("/attachments")
+async def upload_attachment(
+    request: Request,
+    file: UploadFile = File(...),
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Upload one image, PDF or text file for a prompt.
+
+    The file is validated by its magic bytes, stored under a private random
+    name and returned as a chip the composer can show.  The id is what
+    ``POST /ai/chat`` and ``POST /ai/agent/cli/run`` receive.
+    """
+    chunk_size = 1024 * 1024
+    data = bytearray()
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > ai_attachments.MAX_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "The file is larger than "
+                    f"{ai_attachments.format_size(ai_attachments.MAX_FILE_BYTES)}."
+                ),
+            )
+    try:
+        attachment = await ai_attachments.save_upload(
+            db,
+            filename=file.filename or "attachment",
+            content_type=file.content_type or "",
+            data=bytes(data),
+            created_by=actor.username if actor else "",
+        )
+    except ai_attachments.AttachmentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.attachment.upload",
+        target_resource=f"ai-attachment:{attachment.id}",
+        after_state={
+            "filename": attachment.filename,
+            "kind": attachment.kind,
+            "size_bytes": attachment.size_bytes,
+        },
+    )
+    await db.commit()
+    return attachment.to_payload()
+
+
+@router.get("/attachments/{attachment_id}/download")
+async def download_attachment(
+    attachment_id: int,
+    _: User = Depends(require_permission("ai:read")),
+    db: AsyncSession = Depends(get_db),
+) -> FileResponse:
+    """Serve the bytes of an attachment to the authenticated page."""
+    try:
+        attachments = await ai_attachments.load_many(db, [attachment_id])
+    except ai_attachments.AttachmentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    attachment = attachments[0]
+    if not attachment.path.is_file():
+        raise HTTPException(status_code=404, detail="The attachment is no longer available.")
+    return FileResponse(
+        attachment.path,
+        media_type=attachment.content_type,
+        filename=attachment.filename,
+    )
+
+
+@router.delete("/attachments/{attachment_id}")
+async def delete_attachment(
+    attachment_id: int,
+    request: Request,
+    actor: User = Depends(require_permission("ai:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Remove an attachment the operator no longer wants to send."""
+    try:
+        attachments = await ai_attachments.load_many(db, [attachment_id])
+    except ai_attachments.AttachmentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    attachment = attachments[0]
+    await ai_attachments.delete_attachment(db, attachment)
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ai:write",
+        action="ai.attachment.delete",
+        target_resource=f"ai-attachment:{attachment_id}",
+        before_state={"filename": attachment.filename},
+    )
+    await db.commit()
+    return {"deleted": True, "id": attachment_id}
+
+
+# --------------------------------------------------------------------------
 # Chat
 # --------------------------------------------------------------------------
 @router.post("/chat")
@@ -1164,6 +1280,25 @@ async def chat(
             detail="No model is configured for this provider. Pick one in the Models tab.",
         )
 
+    # The files of this turn.  They are validated by the upload, so a failure
+    # here is a missing or deleted attachment rather than a bad payload.
+    try:
+        attachments = await ai_attachments.load_many(db, body.attachment_ids)
+    except ai_attachments.AttachmentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    attachments = ai_attachments.cleanup_missing_files(attachments)
+    if not body.message.strip() and not attachments:
+        raise HTTPException(
+            status_code=422,
+            detail="Write a message or attach a file.",
+        )
+    user_text, images = await asyncio.to_thread(
+        ai_attachments.augment_message,
+        body.message.strip(),
+        attachments,
+        provider_kind=provider.kind,
+    )
+
     conversation: AIConversation | None = None
     if body.conversation_id:
         conversation = await db.get(AIConversation, body.conversation_id)
@@ -1171,7 +1306,7 @@ async def chat(
             raise HTTPException(status_code=404, detail="Conversation not found")
 
     if conversation is None:
-        title = body.message.strip().splitlines()[0][:80] or "New Chat"
+        title = (body.message.strip().splitlines() or [""])[0][:80] or "New Chat"
         conversation = AIConversation(
             title=title,
             provider_id=provider.id,
@@ -1193,6 +1328,7 @@ async def chat(
         content=body.message.strip(),
         provider_id=provider.id,
         model=model,
+        attachments=[attachment.to_payload() for attachment in attachments],
     )
 
     # The history is collected *before* the new turn is stored so the current
@@ -1216,7 +1352,7 @@ async def chat(
             db=db,
             provider=provider,
             model=model,
-            user_message=body.message.strip(),
+            user_message=user_text,
             history=history,
             settings_row=settings_row,
             matched_skills=matched,
@@ -1224,6 +1360,8 @@ async def chat(
             executor=get_node_executor(),
             agent_session_id=conversation.agent_session_id or None,
             conversation_title=conversation.title,
+            images=images,
+            attachment_paths=ai_attachments.cli_sources(attachments),
         )
     except ai_agent.ProviderError as exc:
         await db.rollback()
@@ -2287,6 +2425,17 @@ async def run_agent_cli(
     model = body.model.strip()
     session_id = body.session_id.strip()
     try:
+        cli_attachments = await ai_attachments.load_many(db, body.attachment_ids)
+    except ai_attachments.AttachmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if cli_attachments and body.command != "run":
+        raise HTTPException(
+            status_code=400,
+            detail="Files can only be attached to the run command.",
+        )
+    cli_attachments = ai_attachments.cleanup_missing_files(cli_attachments)
+    attachment_paths = ai_attachments.cli_sources(cli_attachments)
+    try:
         validation_path = requested_directory
         if body.command != "run" and not validation_path:
             # Listing models and reading help do not depend on an application
@@ -2308,14 +2457,18 @@ async def run_agent_cli(
             # server-generated id makes the first run addressable as well.
             session_id = ai_opencode.new_session_id()
         session_id = ai_opencode.validate_session_id(session_id)
+        run_prompt = body.prompt
+        if body.command == "run" and not run_prompt.strip() and attachment_paths:
+            run_prompt = "Review the attached file(s) and continue with the task."
         result = await ai_opencode.run_cli(
             command=body.command,
-            prompt=body.prompt,
+            prompt=run_prompt,
             model=model,
             agent=agent,
             working_dir=str(directory),
             timeout=body.timeout,
             session_id=session_id,
+            files=attachment_paths,
         )
     except ai_agent_providers.AgentProviderError as exc:
         await record_audit_event(
@@ -2368,6 +2521,7 @@ async def run_agent_cli(
             "model": model,
             "agent": agent,
             "session_id": result.get("session_id") or "",
+            "attached_files": [attachment.filename for attachment in cli_attachments],
             "returncode": result["returncode"],
             "elapsed_seconds": result["elapsed_seconds"],
         },

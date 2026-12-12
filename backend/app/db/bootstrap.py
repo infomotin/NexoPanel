@@ -33,6 +33,8 @@ async def init_db_schema() -> None:
             "ALTER TABLE ai_settings ADD COLUMN agent_timeout INTEGER NOT NULL DEFAULT 900",
             # The id of the OpenCode agent session behind a conversation.
             "ALTER TABLE ai_conversations ADD COLUMN agent_session_id VARCHAR(128) NOT NULL DEFAULT ''",
+            # The files attached to a user message (name, kind and size).
+            "ALTER TABLE ai_messages ADD COLUMN attachments JSON NOT NULL DEFAULT '[]'",
             # The Cron module gained the aaPanel-style task editor (execute
             # cycle builder, execute user, script body) after the first
             # release that carried the table.

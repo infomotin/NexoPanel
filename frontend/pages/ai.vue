@@ -222,7 +222,21 @@
                   :class="m.role === 'user'
                     ? 'bg-emerald-600 text-white'
                     : 'bg-slate-50 border border-slate-200 text-slate-800'"
-                >{{ m.content }}</div>
+                >
+                  <div class="whitespace-pre-wrap break-words">{{ m.content }}</div>
+                  <div v-if="m.attachments && m.attachments.length" class="flex flex-wrap gap-1.5 mt-2">
+                    <span
+                      v-for="att in m.attachments"
+                      :key="att.id"
+                      class="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[10px] font-medium"
+                    >
+                      <Image v-if="att.kind === 'image'" class="w-3 h-3" />
+                      <FileText v-else class="w-3 h-3" />
+                      <span class="max-w-[160px] truncate">{{ att.name }}</span>
+                      <span class="opacity-70">{{ att.size_text }}</span>
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <div v-if="sending" class="flex gap-2.5 items-center text-slate-400 text-[11px]">
@@ -236,15 +250,54 @@
 
           <!-- Composer -->
           <div class="border-t border-slate-200 p-3 space-y-2">
+            <!-- Attached files -->
+            <div v-if="chatAttachments.length" class="flex flex-wrap gap-1.5">
+              <span
+                v-for="att in chatAttachments"
+                :key="att.id"
+                class="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] text-emerald-800"
+              >
+                <Image v-if="att.kind === 'image'" class="w-3 h-3" />
+                <FileText v-else class="w-3 h-3" />
+                <span class="max-w-[180px] truncate font-medium">{{ att.name }}</span>
+                <span class="text-emerald-600">{{ att.size_text }}</span>
+                <button type="button" class="text-emerald-600 hover:text-rose-600" title="Remove" @click="removeChatAttachment(att)">
+                  <X class="w-3 h-3" />
+                </button>
+              </span>
+            </div>
             <div class="flex items-end gap-2">
+              <input
+                ref="chatFileInput"
+                type="file"
+                multiple
+                class="hidden"
+                :accept="attachmentAccept"
+                @change="onChatFiles"
+              />
+              <button
+                type="button"
+                class="np-btn-secondary h-auto py-2.5"
+                title="Attach an image, a PDF or a text file"
+                :disabled="uploadingChat || sending || chatAttachments.length >= maxAttachments"
+                @click="chatFileInput?.click()"
+              >
+                <Loader2 v-if="uploadingChat" class="w-3.5 h-3.5 animate-spin" />
+                <Paperclip v-else class="w-3.5 h-3.5" />
+              </button>
               <textarea
                 v-model="chatInput"
                 @keydown.enter.exact.prevent="sendMessage"
+                @paste="onChatPaste"
                 rows="2"
                 placeholder="Ask the AI Assistant about your server… (Enter to send)"
                 class="np-input resize-none leading-relaxed"
               ></textarea>
-              <button @click="sendMessage" :disabled="sending || !chatInput.trim()" class="np-btn-primary h-auto py-2.5">
+              <button
+                @click="sendMessage"
+                :disabled="sending || uploadingChat || (!chatInput.trim() && !chatAttachments.length)"
+                class="np-btn-primary h-auto py-2.5"
+              >
                 <Loader2 v-if="sending" class="w-3.5 h-3.5 animate-spin" />
                 <Send v-else class="w-3.5 h-3.5" />
                 <span>Send</span>
@@ -897,19 +950,65 @@
             </div>
 
             <div>
-              <label class="block text-[11px] font-semibold text-slate-700 mb-1">Prompt</label>
+              <div class="flex items-center justify-between mb-1">
+                <label class="block text-[11px] font-semibold text-slate-700">Prompt</label>
+                <span class="text-[10px] text-slate-400">
+                  Attach a file, image, PDF or JPEG below
+                </span>
+              </div>
               <textarea
                 v-model="cliForm.prompt"
                 rows="4"
+                @paste="onCliPaste"
                 placeholder="e.g. Fix the failing health check in the deployment and explain the change."
                 class="np-input resize-y leading-relaxed font-mono text-[11px]"
               ></textarea>
+              <!-- Attached files -->
+              <div v-if="cliAttachments.length" class="flex flex-wrap gap-1.5 mt-2">
+                <span
+                  v-for="att in cliAttachments"
+                  :key="att.id"
+                  class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] text-slate-700"
+                >
+                  <Image v-if="att.kind === 'image'" class="w-3 h-3" />
+                  <FileText v-else class="w-3 h-3" />
+                  <span class="max-w-[180px] truncate font-medium">{{ att.name }}</span>
+                  <span class="text-slate-400">{{ att.size_text }}</span>
+                  <button type="button" class="text-slate-400 hover:text-rose-600" title="Remove" @click="removeCliAttachment(att)">
+                    <X class="w-3 h-3" />
+                  </button>
+                </span>
+              </div>
+              <div class="flex items-center gap-2 mt-2">
+                <input
+                  ref="cliFileInput"
+                  type="file"
+                  multiple
+                  class="hidden"
+                  :accept="attachmentAccept"
+                  @change="onCliFiles"
+                />
+                <button
+                  type="button"
+                  class="np-btn-secondary"
+                  :disabled="busy === 'cli' || uploadingCli || cliAttachments.length >= maxAttachments"
+                  title="Attach an image, a PDF or a text file"
+                  @click="cliFileInput?.click()"
+                >
+                  <Loader2 v-if="uploadingCli" class="w-3.5 h-3.5 animate-spin" />
+                  <Paperclip v-else class="w-3.5 h-3.5" />
+                  <span>Attach file</span>
+                </button>
+                <span class="text-[10px] text-slate-400">
+                  Images, PDF and JPEG are passed to the CLI with --file.
+                </span>
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2">
               <button
                 @click="runCli('run')"
-                :disabled="busy === 'cli' || !cliInfo.installed || !cliForm.prompt.trim() || !selectedWorkPath || !selectedWorkPath.exists"
+                :disabled="busy === 'cli' || uploadingCli || !cliInfo.installed || (!cliForm.prompt.trim() && !cliAttachments.length) || !selectedWorkPath || !selectedWorkPath.exists"
                 class="np-btn-primary"
               >
                 <Loader2 v-if="busy === 'cli'" class="w-3.5 h-3.5 animate-spin" />
@@ -1554,10 +1653,13 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileText,
   Gauge,
+  Image,
   Loader2,
   MessageSquare,
   Package,
+  Paperclip,
   Plug,
   Plus,
   Power,
@@ -1589,6 +1691,26 @@ const messages = ref<any[]>([])
 const chatInput = ref('')
 const sending = ref(false)
 const selectedProviderId = ref<number | null>(null)
+
+// Files attached to a prompt. The upload happens before the message is sent;
+// only the id of the stored attachment travels with the chat request.
+const maxAttachments = 8
+const attachmentAccept = [
+  'image/*',
+  '.pdf',
+  '.txt', '.md', '.markdown', '.rst', '.csv', '.tsv', '.log',
+  '.json', '.jsonl', '.yaml', '.yml', '.xml', '.html', '.htm',
+  '.css', '.scss', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue',
+  '.py', '.php', '.rb', '.go', '.rs', '.java', '.kt', '.c', '.h', '.cpp',
+  '.hpp', '.cs', '.sh', '.bash', '.zsh', '.sql', '.ini', '.conf', '.cfg',
+  '.env', '.toml', '.properties', '.service', '.nginx',
+].join(',')
+const chatAttachments = ref<any[]>([])
+const cliAttachments = ref<any[]>([])
+const uploadingChat = ref(false)
+const uploadingCli = ref(false)
+const chatFileInput = ref<HTMLInputElement | null>(null)
+const cliFileInput = ref<HTMLInputElement | null>(null)
 const selectedModel = ref('')
 const chatType = ref<'general' | 'website'>('general')
 
@@ -1832,6 +1954,79 @@ function notify(msg: string) {
 
 function fail(e: any) {
   error.value = e?.message || String(e)
+}
+
+// ----------------------------------------------------------- Attachments
+async function uploadAttachmentFiles(files: File[], target: 'chat' | 'cli') {
+  if (!files.length) return
+  const list = target === 'chat' ? chatAttachments : cliAttachments
+  const uploading = target === 'chat' ? uploadingChat : uploadingCli
+  uploading.value = true
+  error.value = ''
+  try {
+    for (const file of files) {
+      if (list.value.length >= maxAttachments) {
+        notify(`At most ${maxAttachments} files may be attached to one message`)
+        break
+      }
+      const form = new FormData()
+      form.append('file', file)
+      const uploaded = await apiFetch<any>('/ai/attachments', { method: 'POST', body: form })
+      list.value.push(uploaded)
+    }
+  } catch (e: any) {
+    fail(e)
+  } finally {
+    uploading.value = false
+  }
+}
+
+function onChatFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  uploadAttachmentFiles(files, 'chat')
+}
+
+function onCliFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  uploadAttachmentFiles(files, 'cli')
+}
+
+// A screenshot pasted into the composer is uploaded the same way as a file
+// chosen in the picker.
+function onChatPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files || [])
+  if (!files.length) return
+  event.preventDefault()
+  uploadAttachmentFiles(files, 'chat')
+}
+
+function onCliPaste(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files || [])
+  if (!files.length) return
+  event.preventDefault()
+  uploadAttachmentFiles(files, 'cli')
+}
+
+async function removeChatAttachment(att: any) {
+  chatAttachments.value = chatAttachments.value.filter((item) => item.id !== att.id)
+  try {
+    await apiFetch(`/ai/attachments/${att.id}`, { method: 'DELETE' })
+  } catch (e: any) {
+    // The file is gone from the composer either way; a stale row is harmless.
+  }
+}
+
+async function removeCliAttachment(att: any) {
+  cliAttachments.value = cliAttachments.value.filter((item) => item.id !== att.id)
+  try {
+    await apiFetch(`/ai/attachments/${att.id}`, { method: 'DELETE' })
+  } catch (e: any) {
+    // Same as above: the chip is already removed.
+  }
 }
 
 function switchSection(key: Section) {
@@ -2088,6 +2283,7 @@ async function disconnectAgentProvider(entry: any) {
 }
 
 async function runCli(command: 'models' | 'run') {
+  const attachments = command === 'run' ? [...cliAttachments.value] : []
   busy.value = 'cli'
   error.value = ''
   try {
@@ -2100,6 +2296,7 @@ async function runCli(command: 'models' | 'run') {
         agent: cliForm.agent,
         working_dir: command === 'models' ? '' : cliForm.working_dir,
         session_id: cliForm.session_id,
+        attachment_ids: attachments.map((att) => att.id),
       },
     })
     cliResult.value = {
@@ -2109,6 +2306,7 @@ async function runCli(command: 'models' | 'run') {
     }
     cliOutput.value = res.output || '(no output)'
     if (res.session_id) cliForm.session_id = res.session_id
+    if (command === 'run') cliAttachments.value = []
     await loadAgentWorkPaths()
   } catch (e: any) {
     fail(e)
@@ -2241,12 +2439,18 @@ async function deleteConversation(id: number) {
 
 async function sendMessage() {
   const text = chatInput.value.trim()
-  if (!text || sending.value) return
+  const attachments = [...chatAttachments.value]
+  if ((!text && !attachments.length) || sending.value || uploadingChat.value) return
 
   sending.value = true
   error.value = ''
   chatInput.value = ''
-  messages.value.push({ id: `local-${Date.now()}`, role: 'user', content: text })
+  messages.value.push({
+    id: `local-${Date.now()}`,
+    role: 'user',
+    content: text || `(${attachments.length} attached file${attachments.length === 1 ? '' : 's'})`,
+    attachments,
+  })
 
   try {
     const res = await apiFetch<any>('/ai/chat', {
@@ -2257,9 +2461,11 @@ async function sendMessage() {
         provider_id: selectedProviderId.value,
         model: selectedModel.value || '',
         chat_type: chatType.value,
+        attachment_ids: attachments.map((att) => att.id),
       },
     })
     currentConversationId.value = res.conversation_id
+    chatAttachments.value = []
     messages.value.push(res.message)
     await loadConversations()
   } catch (e: any) {

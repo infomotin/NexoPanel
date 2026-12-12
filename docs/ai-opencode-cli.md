@@ -124,7 +124,7 @@ prompt is passed through stdin and the command is restricted to an allowlist:
 | `version` | `--version` |
 | `help` | `--help` |
 | `models` | `models --standalone` |
-| `run` | `run --standalone [--session ses_…] [--model provider/model] [--agent build]` |
+| `run` | `run --standalone [--session ses_…] [--model provider/model] [--agent build] [--file path]…` |
 
 `--standalone` gives the invocation its own private server, so a panel run
 never collides with the background service of another user. The primary agent
@@ -269,6 +269,32 @@ code and the duration. Rejected request fields, paths, models and sessions,
 timeouts and other runtime failures are recorded with the status `failed`. The
 prompt and the output itself are not stored in the audit trail.
 
+### 3.6 Attachments
+
+`POST /ai/agent/cli/run` accepts `attachment_ids` — the ids returned by
+`POST /ai/attachments`. Only the `run` command takes them (a read-only
+`models`/`help`/`version` request that carries files is refused with `400`).
+
+The agent's own tools are bounded by its working directory, so the panel
+cannot hand the CLI a path in the private attachment store. Instead the run
+stages a copy:
+
+1. a random directory below `<working-dir>/.nexopanel/attachments/` is
+   created with mode `0700`, and the copies are written with mode `0600`
+   under their original, sanitised names;
+2. the CLI receives each staged path relative to the working directory via
+   `--file`, and the prompt lists the same paths, so the agent can read them
+   with its own tools;
+3. the staging tree is removed when the run ends (also on a timeout or an
+   error), and the empty `.nexopanel` parents are removed only if the panel
+   created them.
+
+The mode `0700` matters because the working directory may be the web root of
+a site: the web server cannot walk into the staging tree while the agent
+reads the upload. A prompt may consist of attachments only; the API then
+substitutes "Review the attached file(s) and continue with the task."
+
+
 ## 4. The lifecycle of the agent
 
 The agent is a service that belongs to a request. It is **not** running while
@@ -325,7 +351,10 @@ error, so the installation never ends with a silently stopped panel.
 | `POST` | `/ai/providers/{id}/agent/disconnect` | `ai:write` | Remove a gateway from the agent |
 | `GET` | `/ai/agent/cli` | `ai:read` | The CLI state, the service state, the workspaces and the models |
 | `GET` | `/ai/agent/workspaces` | `ai:read` | The directories the agent may work in |
-| `POST` | `/ai/agent/cli/run` | `ai:write` | Run the CLI directly (with an optional session) |
+| `POST` | `/ai/agent/cli/run` | `ai:write` | Run the CLI directly (with an optional session and `attachment_ids` for `run`) |
+| `POST` | `/ai/attachments` | `ai:write` | Upload one image, PDF or text file for a prompt |
+| `GET` | `/ai/attachments/{id}/download` | `ai:read` | The bytes of an attachment |
+| `DELETE` | `/ai/attachments/{id}` | `ai:write` | Delete an attachment |
 | `GET` | `/ai/agent` | `ai:read` | The state of the agent service |
 | `POST` | `/ai/agent/control?action=start\|stop\|restart` | `ai:write` | The lifecycle of the agent service |
 | `POST` | `/ai/agent/self-test` | `ai:read` | A tiny agentic task (starts the agent on demand) |

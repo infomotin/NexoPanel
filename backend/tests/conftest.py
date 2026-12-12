@@ -101,6 +101,7 @@ async def test_app(tmp_path: Path):
     settings.DEPLOYMENT_WORKSPACE_DIR = tmp_path / "deployments"
     settings.DEPLOYMENT_LOG_DIR = tmp_path / "deployment-logs"
     settings.HOSTING_SITE_STAGING_DIR = tmp_path / "site-staging"
+    settings.AI_ATTACHMENT_DIR = tmp_path / "ai-attachments"
     settings.ALLOWED_FILE_ROOTS = [str(tmp_path / "www"), str(tmp_path / "backups")]
     settings.WEB_ROOT_BASE.mkdir(parents=True, exist_ok=True)
     settings.BACKUP_DIR.mkdir(parents=True, exist_ok=True)

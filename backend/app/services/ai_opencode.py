@@ -36,6 +36,8 @@ from app.db.models import AIProvider
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services import ai_attachments
+
 # ---------------------------------------------------------------------------
 # Paths and constants
 # ---------------------------------------------------------------------------
@@ -653,13 +655,16 @@ def cli_argv(
     model: str = "",
     agent: str = "",
     session_id: str = "",
+    files: list[str] | None = None,
 ) -> list[str]:
     """The argument vector of an allowlisted CLI command.
 
     The CLI runs in its own private server (``--standalone``) so a panel
     invocation never collides with the background service of another user.
     A session id turns the one-shot invocation into a conversation: the
-    agent continues the session with its context.
+    agent continues the session with its context.  A file is attached to the
+    message with ``--file``, which is how the CLI receives the images, PDFs
+    and text documents of the composer.
     """
     name = (command or "").strip().lower()
     if name not in CLI_COMMANDS:
@@ -679,6 +684,8 @@ def cli_argv(
         argv.extend(["--model", model])
     if agent:
         argv.extend(["--agent", agent])
+    for path in files or []:
+        argv.extend(["--file", path])
     return argv
 
 
@@ -691,6 +698,7 @@ async def run_cli(
     working_dir: str = DEFAULT_WORKING_DIR,
     timeout: int = CLI_TIMEOUT_SECONDS,
     session_id: str = "",
+    files: list[str | tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run the OpenCode CLI directly.
 
@@ -706,54 +714,91 @@ async def run_cli(
     if not agent_installed():
         raise AgentError("The OpenCode CLI is not installed on this host.")
     session = validate_session_id(session_id)
-    argv = cli_argv(command, model=model, agent=agent, session_id=session)
+    attachment_files: list[tuple[str, str]] = []
+    for item in files or []:
+        if isinstance(item, tuple):
+            raw_path, label = item
+        else:
+            raw_path, label = item, ""
+        path = Path(str(raw_path))
+        if not path.is_absolute() or not path.is_file():
+            raise AgentError("An attached file is no longer available.")
+        attachment_files.append((str(path), str(label)))
     directory = Path(working_dir or DEFAULT_WORKING_DIR)
     if not directory.is_dir():
         raise AgentError(f"The working directory does not exist: {directory}")
 
-    stdin_data = ""
-    if argv[0] == "run":
-        raw_prompt = (prompt or "").strip()
-        if not raw_prompt:
-            raise AgentError("A prompt is required for the run command.")
-        stdin_data = prepare_cli_prompt(raw_prompt, model)
-
-    started = time.monotonic()
+    # The agent's own tools are bounded by its working directory, so the
+    # attachments are staged inside it for the duration of the run.
     try:
-        process = await asyncio.create_subprocess_exec(
-            str(AGENT_BINARY),
-            *argv,
-            cwd=str(directory),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=cli_environment(),
+        staging_dir, staged_files = ai_attachments.stage_paths(
+            attachment_files, directory
         )
-    except (OSError, ValueError) as exc:
-        raise AgentError(f"The OpenCode CLI could not be started: {exc}") from exc
+    except ai_attachments.AttachmentError as exc:
+        raise AgentError(str(exc)) from exc
 
     try:
-        stdout, _ = await asyncio.wait_for(
-            process.communicate(stdin_data.encode("utf-8") if stdin_data else None),
-            timeout=max(10, min(int(timeout or CLI_TIMEOUT_SECONDS), CLI_TIMEOUT_SECONDS)),
+        argv = cli_argv(
+            command,
+            model=model,
+            agent=agent,
+            session_id=session,
+            files=staged_files,
         )
-    except TimeoutError:
-        process.kill()
-        await process.wait()
-        raise AgentError("The OpenCode CLI did not finish within the time limit.")
 
-    output = strip_ansi((stdout or b"").decode("utf-8", errors="replace"))
-    if len(output) > CLI_OUTPUT_MAX_BYTES:
-        output = output[-CLI_OUTPUT_MAX_BYTES:]
-    return {
-        "command": command,
-        "argv": argv,
-        "working_dir": str(directory),
-        "session_id": session,
-        "returncode": process.returncode or 0,
-        "output": output,
-        "elapsed_seconds": round(time.monotonic() - started, 3),
-    }
+        stdin_data = ""
+        if argv[0] == "run":
+            raw_prompt = (prompt or "").strip()
+            if not raw_prompt:
+                raise AgentError("A prompt is required for the run command.")
+            if staged_files:
+                listed = "\n".join(f"- {path}" for path in staged_files)
+                raw_prompt = (
+                    f"{raw_prompt}\n\n"
+                    "The attached files are in the working directory:\n"
+                    f"{listed}"
+                )
+            stdin_data = prepare_cli_prompt(raw_prompt, model)
+
+        started = time.monotonic()
+        try:
+            process = await asyncio.create_subprocess_exec(
+                str(AGENT_BINARY),
+                *argv,
+                cwd=str(directory),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=cli_environment(),
+            )
+        except (OSError, ValueError) as exc:
+            raise AgentError(f"The OpenCode CLI could not be started: {exc}") from exc
+
+        try:
+            stdout, _ = await asyncio.wait_for(
+                process.communicate(stdin_data.encode("utf-8") if stdin_data else None),
+                timeout=max(10, min(int(timeout or CLI_TIMEOUT_SECONDS), CLI_TIMEOUT_SECONDS)),
+            )
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise AgentError("The OpenCode CLI did not finish within the time limit.")
+
+        output = strip_ansi((stdout or b"").decode("utf-8", errors="replace"))
+        if len(output) > CLI_OUTPUT_MAX_BYTES:
+            output = output[-CLI_OUTPUT_MAX_BYTES:]
+        return {
+            "command": command,
+            "argv": argv,
+            "working_dir": str(directory),
+            "session_id": session,
+            "attachments": staged_files,
+            "returncode": process.returncode or 0,
+            "output": output,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+    finally:
+        ai_attachments.cleanup_staging(staging_dir)
 
 
 def _session_signing_key() -> bytes:

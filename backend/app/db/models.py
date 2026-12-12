@@ -913,9 +913,38 @@ class AIMessage(Base):
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tool_calls: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    # The snapshot of the files the operator attached to a user message. The
+    # files themselves live on disk; this list keeps the name, kind and size
+    # so the thread can render the chips after a reload.
+    attachments: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     conversation: Mapped[AIConversation] = relationship(back_populates="messages")
+
+
+class AIAttachment(Base):
+    """A file uploaded for a prompt (image, PDF, text document).
+
+    The row is the metadata of the file; the bytes live in
+    ``settings.AI_ATTACHMENT_DIR`` under a private name.  Nothing of the
+    original name is used as a path, so a crafted name can never escape the
+    directory.
+    """
+
+    __tablename__ = "ai_attachments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False)
+    token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    stored_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    content_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream", nullable=False)
+    # image | pdf | text | binary
+    kind: Mapped[str] = mapped_column(String(16), default="binary", nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class AISkill(Base):

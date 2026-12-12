@@ -54,7 +54,10 @@ applications of this panel.
   it shows the installed binary, the configuration and the connected gateways,
   and runs the CLI directly inside the panel — in the workspace of the agent,
   in the source tree of a deployment or in the root of a hosted application.
-  A *session* keeps the context of the agent between two runs.
+  A *session* keeps the context of the agent between two runs. The prompt
+  accepts **attachments**: an image, a PDF or a text file is uploaded through
+  the panel and passed to the CLI with `--file` (the chat composer inlines the
+  text and the image parts for a vision provider).
 * **On demand:** the agent service (`nexopanel-opencode.service`) is **stopped
   while nothing needs it**. A request that needs it — a chat in Full Agentic
   Mode or the self-test — starts the service and waits until it answers; when

@@ -609,8 +609,14 @@ async def run_chat(
     executor: Any = None,
     agent_session_id: str | None = None,
     conversation_title: str = "",
+    images: list[dict[str, str]] | None = None,
+    attachment_paths: list[str | tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run the assistant turn.
+
+    ``images`` carries the attachments that were converted into base64
+    content parts for a vision-capable provider.  The text and PDF
+    attachments are already part of ``user_message``.
 
     Returns a dictionary with the assistant's final text, the tools it used and
     the token counters.
@@ -643,14 +649,34 @@ async def run_chat(
             )
         except AgentProviderError as exc:
             raise ProviderError(str(exc)) from exc
-        return await run_agent_chat(
-            user_message=user_message,
-            model=model,
-            settings_row=settings_row,
-            working_dir=str(working_dir),
-            agent_session_id=agent_session_id,
-            conversation_title=conversation_title,
-        )
+
+        # The agent's tools are bounded by its working directory, so the
+        # attachments are staged inside it for the duration of the turn.
+        from app.services import ai_attachments
+
+        try:
+            staging_dir, staged_files = ai_attachments.stage_paths(
+                list(attachment_paths or []), working_dir
+            )
+        except ai_attachments.AttachmentError as exc:
+            raise ProviderError(str(exc)) from exc
+        staged_note = ""
+        if staged_files:
+            listed = "\n".join(f"- {path}" for path in staged_files)
+            staged_note = (
+                "\n\nThe attached files are in the working directory:\n" f"{listed}"
+            )
+        try:
+            return await run_agent_chat(
+                user_message=f"{user_message}{staged_note}",
+                model=model,
+                settings_row=settings_row,
+                working_dir=str(working_dir),
+                agent_session_id=agent_session_id,
+                conversation_title=conversation_title,
+            )
+        finally:
+            ai_attachments.cleanup_staging(staging_dir)
 
     allow_destructive = bool(settings_row.destructive_allowed)
     # The "Enable ChatOps tools" switch has to be honoured: with the tools
@@ -697,7 +723,36 @@ async def run_chat(
     max_iterations = max(1, min(int(settings_row.max_iterations or 8), 24))
 
     messages: list[dict[str, Any]] = list(history)
-    messages.append({"role": "user", "content": user_message})
+    user_content: Any = user_message
+    inline_images = [image for image in (images or []) if image.get("data")]
+    if inline_images and (provider.kind or "").lower() == "anthropic":
+        user_content = [{"type": "text", "text": user_message}]
+        user_content.extend(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.get("media_type") or "image/jpeg",
+                    "data": image["data"],
+                },
+            }
+            for image in inline_images
+        )
+    elif inline_images and (provider.kind or "").lower() == "openai":
+        user_content = [{"type": "text", "text": user_message}]
+        user_content.extend(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": (
+                        f"data:{image.get('media_type') or 'image/jpeg'};"
+                        f"base64,{image['data']}"
+                    )
+                },
+            }
+            for image in inline_images
+        )
+    messages.append({"role": "user", "content": user_content})
 
     tool_log: list[dict[str, Any]] = []
     total_input = 0
@@ -706,13 +761,35 @@ async def run_chat(
     started = time.monotonic()
 
     for iteration in range(max_iterations):
-        response = await client.complete(
-            model=model,
-            system=system,
-            messages=messages,
-            tools=schemas,
-            temperature=float(settings_row.temperature or 0.2),
-        )
+        try:
+            response = await client.complete(
+                model=model,
+                system=system,
+                messages=messages,
+                tools=schemas,
+                temperature=float(settings_row.temperature or 0.2),
+            )
+        except ProviderError:
+            if not inline_images or iteration != 0:
+                raise
+            # The selected model does not accept image content parts. Retry
+            # the same turn once without them; the operator still gets an
+            # answer about the text of the prompt.
+            messages[-1] = {
+                "role": "user",
+                "content": (
+                    f"{user_message}\n\n[The attached image was not sent: "
+                    "the selected model cannot read images.]"
+                ),
+            }
+            inline_images = []
+            response = await client.complete(
+                model=model,
+                system=system,
+                messages=messages,
+                tools=schemas,
+                temperature=float(settings_row.temperature or 0.2),
+            )
         total_input += response.input_tokens
         total_output += response.output_tokens
         final_text = response.content or final_text

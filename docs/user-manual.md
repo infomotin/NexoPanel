@@ -741,6 +741,9 @@ The details are in [`package-manager-module.md`](./package-manager-module.md).
   the agent; it is never returned by the API.
 * **Models & skills** — the local models and the installed skill packs.
 * **ChatOps** — the operational tools of the assistant.
+* **Attachments** — the composer of the chat and the prompt of the OpenCode
+  CLI accept a file: an image (JPEG, PNG, GIF, WebP, BMP, TIFF), a PDF or a
+  text document (log, CSV, JSON, YAML, source code, …).
 
 The service of the agent is **stopped while nothing needs it** and started
 again by the request that needs it. The details are in
@@ -794,6 +797,39 @@ used.
 * A container of a deployment needs the secret files of its release. The
   panel writes them back from its own encrypted store before the container is
   started again, so a restart does not break the application.
+
+### 21.3 Files in a prompt
+
+The paper-clip button of the chat composer — and the **Attach file** button of
+the OpenCode CLI prompt — opens the file picker. A screenshot pasted into the
+text area is uploaded as well. Up to **8 files** may be attached to one
+message; one file may be at most **25 MB**. The supported material is:
+
+| Kind | Extensions | What the assistant receives |
+|---|---|---|
+| Image | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff` | an image content part for a vision-capable provider (OpenAI, Anthropic); otherwise the file name and its private path |
+| PDF | `.pdf` | the text layer of the PDF, extracted when the turn runs |
+| Text | `.txt`, `.md`, `.csv`, `.log`, `.json`, `.yaml`, `.xml`, `.html`, `.css`, `.js`, `.ts`, `.py`, `.php`, `.rs`, `.go`, `.sql`, `.sh`, `.ini`, `.conf`, `.env`, `.toml`, source code, … | the content of the file, cut to the context of the model |
+
+* The extension and the **magic bytes** of the upload are both checked. A
+  `report.pdf` that is not a PDF, or a text file that contains binary data, is
+  rejected with a readable error.
+* The chips above the textarea show the name and the size. The `×` removes the
+  file from the message and deletes the upload; the files are removed from the
+  composer after a successful send.
+* A chat turn inlines the text (and a PDF's text layer) into the prompt. An
+  image is sent as an image part to a vision-capable provider; the local
+  engine and a text-only gateway receive the file name and its path instead.
+* The OpenCode CLI receives every attachment with `--file`, so the coding
+  agent can read the screenshot, the PDF and the log with its own tools. The
+  file is staged in a private `0700` directory inside the selected source for
+  the duration of the run — the web server of the site cannot serve it — and
+  removed when the run ends. A prompt that contains only attachments is
+  allowed; the panel adds a short "review the attached file(s)" instruction.
+* The bytes are stored in the private directory
+  `/var/lib/nexopanel/ai-attachments`, under a random name with mode `0600`.
+  The original name is only a label: it is never used as a path. Every upload
+  and every deletion is written to the audit trail.
 
 ---
 

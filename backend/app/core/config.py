@@ -113,6 +113,11 @@ class Settings(BaseSettings):
     # operator-selected account (root / www-data / nexopanel).
     CRON_SCRIPT_DIR: Path = Path("/var/lib/nexopanel/cron/scripts")
 
+    # Material the operator attaches to an AI prompt (images, PDFs and text
+    # files). The directory is private to the panel: the chat turn reads it
+    # and the coding agent receives the absolute paths it may read.
+    AI_ATTACHMENT_DIR: Path = Path("/var/lib/nexopanel/ai-attachments")
+
     # Timezone used to interpret cron schedules. An empty value means "follow
     # the host's local timezone", which is what an operator expects when they
     # pick "Daily at 01:30".
