@@ -39,6 +39,11 @@ ALIAS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # The maximum size of a model the panel will download (8 GiB).
 MAX_MODEL_BYTES = 8 * 1024 * 1024 * 1024
 
+# How long a freshly started engine gets to load its model before the switch
+# is treated as failed and rolled back.
+ENGINE_START_TIMEOUT_SECONDS = 90.0
+ENGINE_ROLLBACK_TIMEOUT_SECONDS = 120.0
+
 # The download jobs, keyed by their id. The jobs live in the memory of the
 # API process; a restart simply forgets the progress of a running download.
 _JOBS: dict[str, dict[str, Any]] = {}
@@ -129,12 +134,43 @@ def delete_model(name: str) -> None:
         raise ModelError(f"The model could not be deleted: {exc.strerror or exc}") from exc
 
 
+async def _wait_for_engine(alias: str, timeout: float | None = None) -> bool:
+    """Wait until the engine serves *alias*.
+
+    A GGUF model may take a while to load (a large one on CPU takes minutes).
+    ``/health`` answers with 503 while the model is loading, so
+    :func:`ai_local.probe_engine` reports ``running`` only once the engine is
+    ready to serve a request.
+    """
+    if timeout is None:
+        timeout = ENGINE_START_TIMEOUT_SECONDS
+    started = time.monotonic()
+    while True:
+        status = await ai_local.probe_engine(timeout=3.0)
+        if status.get("running"):
+            models = status.get("models") or []
+            if not alias or str(status.get("alias") or "") == alias or alias in models:
+                return True
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(2.0, remaining))
+
+
 async def activate_model(name: str, executor: Any) -> dict[str, Any]:
-    """Switch the engine (and the OpenCode agent) over to another model."""
+    """Switch the engine (and the OpenCode agent) over to another model.
+
+    The switch is verified before it is kept: a model whose architecture the
+    installed llama.cpp build cannot load would otherwise leave every AI
+    feature answering "ECONNREFUSED" until an operator noticed.  When the
+    engine does not come up, the previous model is restored and the caller
+    gets a readable error.
+    """
     path = find_local_model(name)
     if path is None:
         raise ModelError(f"Unknown model: {name}")
 
+    previous = ai_local.read_engine_env()
     alias = model_alias_for(path.name)
     result = await executor.set_llm_model(str(path), alias)
     if not result.ok:
@@ -146,6 +182,32 @@ async def activate_model(name: str, executor: Any) -> dict[str, Any]:
     )
     if not restart.ok:
         raise ModelError(restart.stderr or "The inference engine could not be restarted.")
+
+    if not await _wait_for_engine(alias):
+        # The new model did not load.  Put the previous one back so the panel
+        # does not stay without a local model.
+        previous_path = str(previous.get("LLM_MODEL") or "")
+        previous_alias = str(previous.get("LLM_ALIAS") or "")
+        restored = False
+        if previous_path and previous_alias and previous_path != str(path):
+            rollback = await executor.set_llm_model(previous_path, previous_alias)
+            if rollback.ok:
+                await executor.run_command(
+                    ["/bin/systemctl", "restart", ai_local.LLM_SERVICE_UNIT], timeout=120
+                )
+                await _wait_for_engine(previous_alias, timeout=ENGINE_ROLLBACK_TIMEOUT_SECONDS)
+                restored = True
+        message = (
+            f"The inference engine could not load '{path.name}'. The installed "
+            "llama.cpp build may not support this model architecture, or the "
+            "file is damaged."
+        )
+        message += (
+            " The previous model was restored."
+            if restored
+            else " Choose another model."
+        )
+        raise ModelError(message)
 
     # The OpenCode agent keeps its own provider configuration: rewrite it so
     # the agent talks to the same model as the panel.
@@ -172,6 +234,12 @@ def sync_agent_config() -> bool:
     model_name = Path(model_path).name if model_path else alias
     base_url = ai_local.engine_base_url()
     context = ai_local.engine_context_size() or 16384
+    # A local default follows the active model.  When the local model is
+    # replaced, an old "nexopanel-local/<previous>" reference would point at
+    # a model the engine no longer serves; let the builder use the new one.
+    configured = ai_opencode.configured_agent_model()
+    if ai_opencode.model_uses_provider(configured, ai_opencode.LOCAL_PROVIDER_ID):
+        configured = ""
     config = ai_opencode.build_agent_config(
         model_id=alias,
         model_name=model_name,
@@ -179,7 +247,7 @@ def sync_agent_config() -> bool:
         context_size=context,
         output_tokens=4096,
         extra_providers=ai_opencode.current_extra_providers(),
-        model=ai_opencode.configured_agent_model(),
+        model=configured,
     )
     return ai_opencode.write_agent_config(config)
 

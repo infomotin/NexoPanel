@@ -383,6 +383,8 @@ next request starts the service from the already synchronized configuration.
 | The session id is malformed or was not issued by the panel | `400` - the id must match `ses_[A-Za-z0-9_-]{1,64}` and carry a valid server signature |
 | The daemon refuses the environment write | `422` or `502` - the error of the daemon; a failed compensation is reported for manual reconciliation |
 | The CLI runs longer than the timeout | `400` - "The OpenCode CLI did not finish within the time limit." |
+| The local model of the agent's model is not running | Chat `502` / CLI `400` - the message names the local engine and points at AI → Settings / AI → Models; the agent is not called |
+| A local model cannot be loaded when it is activated | `400` - the engine is restarted with the previous model and the failure is reported; nothing is left half-switched |
 | The CLI writes more than 512 KiB | The output is truncated to the newest bytes |
 | The agent is stopped and the automatic start is disabled | The chat reports "The OpenCode agent is stopped. Start it in AI → Settings." |
 | The agent does not answer within `AI_AGENT_START_TIMEOUT` | The request fails with the reason - the agent is never left half-started |

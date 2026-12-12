@@ -831,6 +831,26 @@ message; one file may be at most **25 MB**. The supported material is:
   The original name is only a label: it is never used as a path. Every upload
   and every deletion is written to the audit trail.
 
+### 21.4 The local models
+
+The **Models** tab lists the GGUF files installed in
+`/var/lib/nexopanel/llm/models` and the models a connected gateway offers.
+
+* **Use** hands the file to the engine, restarts
+  `nexopanel-llm.service` and waits until the engine answers with the new
+  alias.
+* If the engine does not come up — an architecture the installed llama.cpp
+  does not know, or a damaged file — the panel puts the **previous model
+  back** and reports the reason. A switch that leaves every AI feature broken
+  is never kept.
+* The switch also follows the model of the agent and of the local provider:
+  the configuration of the agent, the provider row and the settings are
+  updated together, so the chat and the CLI keep using the model that runs.
+* An agentic chat and a CLI run that use the local model check the engine
+  before the request. A stopped or failed engine is reported with the reason
+  and the next step (start it in **AI → Settings**, or pick a gateway model
+  in **AI → Models**) instead of a bare connection error.
+
 ---
 
 ## 22. RBAC & Users (`/rbac`)

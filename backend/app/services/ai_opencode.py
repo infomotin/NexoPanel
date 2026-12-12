@@ -489,6 +489,33 @@ def model_uses_provider(model: str, provider_id: str) -> bool:
     return reference.partition("/")[0] == expected
 
 
+async def require_local_engine(model: str = "") -> None:
+    """Fail early when a turn targets the local engine and it is not up.
+
+    The OpenCode agent talks to the local model over the loopback port.  If
+    the engine could not load its GGUF, the agent reports a bare
+    "ECONNREFUSED" that says nothing about the cause.  Checking before the
+    request turns that into an actionable message.
+    """
+    reference = (model or "").strip()
+    if reference and not model_uses_provider(reference, LOCAL_PROVIDER_ID):
+        return
+    from app.services import ai_local
+
+    status = await ai_local.probe_engine()
+    if status.get("running"):
+        return
+    detail = str(status.get("detail") or "").strip()
+    message = (
+        "The local model engine (llama.cpp) is not running, so this request "
+        "cannot be answered. Start it in AI → Settings, or choose a model of "
+        "a connected gateway in AI → Models."
+    )
+    if detail:
+        message = f"{message} ({detail})"
+    raise AgentError(message)
+
+
 # ---------------------------------------------------------------------------
 # The API-key based providers of the agent
 # ---------------------------------------------------------------------------
@@ -713,6 +740,10 @@ async def run_cli(
     """
     if not agent_installed():
         raise AgentError("The OpenCode CLI is not installed on this host.")
+    if command == "run" and model_uses_provider(model, LOCAL_PROVIDER_ID):
+        # A run on the local model needs the engine; without this check the
+        # operator only sees the agent's bare ECONNREFUSED.
+        await require_local_engine(model)
     session = validate_session_id(session_id)
     attachment_files: list[tuple[str, str]] = []
     for item in files or []:

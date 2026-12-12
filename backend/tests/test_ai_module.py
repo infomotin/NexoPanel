@@ -642,6 +642,115 @@ async def test_activate_model_rejects_unknown_models(client: AsyncClient, admin_
 
 
 @pytest.mark.asyncio
+async def test_activate_model_rolls_back_a_model_the_engine_cannot_load(tmp_path, monkeypatch):
+    """A GGUF the installed llama.cpp cannot load must not break the panel."""
+    from app.services.executor import ExecutionResult
+
+    (tmp_path / "good.gguf").write_bytes(b"good")
+    (tmp_path / "broken.gguf").write_bytes(b"broken")
+    monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(
+        ai_models, "find_local_model", lambda name: tmp_path / name if (tmp_path / name).is_file() else None
+    )
+    monkeypatch.setattr(
+        ai_local,
+        "read_engine_env",
+        lambda: {"LLM_MODEL": str(tmp_path / "good.gguf"), "LLM_ALIAS": "good"},
+    )
+    monkeypatch.setattr(ai_models, "ENGINE_START_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(ai_models, "ENGINE_ROLLBACK_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(
+        ai_local,
+        "probe_engine",
+        lambda timeout=3.0: _never_running(),  # noqa: ARG005 - the fake ignores it
+    )
+
+    calls: list[tuple] = []
+
+    class FakeExecutor:
+        async def set_llm_model(self, path, alias):  # noqa: ANN001
+            calls.append(("set", path, alias))
+            return ExecutionResult(returncode=0, stdout="", stderr="")
+
+        async def run_command(self, command, timeout=0):  # noqa: ANN001, ARG002
+            calls.append(("run", tuple(command)))
+            return ExecutionResult(returncode=0, stdout="", stderr="")
+
+    with pytest.raises(ai_models.ModelError) as raised:
+        await ai_models.activate_model("broken.gguf", FakeExecutor())
+
+    assert "could not load 'broken.gguf'" in str(raised.value)
+    assert "previous model was restored" in str(raised.value)
+    assert calls[0] == ("set", str(tmp_path / "broken.gguf"), "broken")
+    assert calls[1][0] == "run"
+    assert calls[2] == ("set", str(tmp_path / "good.gguf"), "good")
+    assert calls[3][0] == "run"
+
+
+async def _never_running():
+    return {"running": False, "detail": "The local engine is not reachable."}
+
+
+@pytest.mark.asyncio
+async def test_a_dead_local_engine_is_reported_before_the_agent_call(monkeypatch):
+    async def down():
+        return {"running": False, "detail": "The local engine is not reachable: refused"}
+
+    monkeypatch.setattr(ai_local, "probe_engine", down)
+
+    with pytest.raises(ai_opencode.AgentError) as raised:
+        await ai_opencode.require_local_engine("nexopanel-local/Qwen")
+    message = str(raised.value)
+    assert "local model engine" in message
+    assert "AI → Settings" in message
+
+    # A model of a cloud gateway does not need the local engine.
+    await ai_opencode.require_local_engine("nvidia/nemotron")
+
+
+def test_sync_agent_config_remaps_a_stale_local_reference(monkeypatch):
+    monkeypatch.setattr(ai_local, "engine_alias", lambda: "fresh-model")
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: "/models/fresh-model.gguf")
+    monkeypatch.setattr(ai_local, "engine_base_url", lambda: "http://127.0.0.1:8091")
+    monkeypatch.setattr(ai_local, "engine_context_size", lambda: 8192)
+    monkeypatch.setattr(
+        ai_opencode, "configured_agent_model", lambda: "nexopanel-local/old-model"
+    )
+    monkeypatch.setattr(ai_opencode, "current_extra_providers", lambda: {})
+    captured: dict = {}
+    monkeypatch.setattr(
+        ai_opencode,
+        "write_agent_config",
+        lambda config: captured.update(config) or True,
+    )
+
+    ai_models.sync_agent_config()
+
+    assert captured["model"] == "nexopanel-local/fresh-model"
+
+
+def test_sync_agent_config_keeps_a_cloud_model(monkeypatch):
+    monkeypatch.setattr(ai_local, "engine_alias", lambda: "fresh-model")
+    monkeypatch.setattr(ai_local, "engine_model_path", lambda: "/models/fresh-model.gguf")
+    monkeypatch.setattr(ai_local, "engine_base_url", lambda: "http://127.0.0.1:8091")
+    monkeypatch.setattr(ai_local, "engine_context_size", lambda: 8192)
+    monkeypatch.setattr(
+        ai_opencode, "configured_agent_model", lambda: "nvidia/nemotron-3.5"
+    )
+    monkeypatch.setattr(ai_opencode, "current_extra_providers", lambda: {})
+    captured: dict = {}
+    monkeypatch.setattr(
+        ai_opencode,
+        "write_agent_config",
+        lambda config: captured.update(config) or True,
+    )
+
+    ai_models.sync_agent_config()
+
+    assert captured["model"] == "nvidia/nemotron-3.5"
+
+
+@pytest.mark.asyncio
 async def test_delete_model_endpoint(client: AsyncClient, admin_headers, tmp_path, monkeypatch):
     monkeypatch.setattr(ai_models, "MODELS_DIR", tmp_path)
     (tmp_path / "old.gguf").write_bytes(b"x")

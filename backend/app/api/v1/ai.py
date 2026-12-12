@@ -1825,6 +1825,18 @@ async def activate_local_model(
             local_provider.default_model = alias
             local_provider.models = [alias]
             local_provider.base_url = ai_local.engine_base_url()
+        # The agent follows the active local model when it was configured to
+        # use the local provider. A cloud model the operator chose is kept.
+        settings_row = await ai_agent.get_settings_row(db)
+        current = (settings_row.agent_model or "").strip()
+        if not current or ai_opencode.model_uses_provider(
+            current, ai_opencode.LOCAL_PROVIDER_ID
+        ):
+            reference = f"{ai_opencode.LOCAL_PROVIDER_ID}/{alias}"
+            try:
+                await ai_agent_providers.apply_agent_model(db, reference)
+            except ai_agent_providers.AgentProviderError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     await record_audit_event(
         db,

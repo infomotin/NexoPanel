@@ -561,7 +561,13 @@ async def run_agent_chat(
     timeout = max(60, min(int(settings_row.agent_timeout or 900), 3600))
 
     # The agent runs on demand: a chat that needs it starts the service
-    # first, so the operator does not have to start it by hand.
+    # first, so the operator does not have to start it by hand.  A local
+    # model needs the local engine as well; check it before the agent makes
+    # a request that can only fail with a bare connection error.
+    try:
+        await ai_opencode.require_local_engine(model)
+    except ai_opencode.AgentError as exc:
+        raise ProviderError(str(exc)) from exc
     started, detail = await ai_opencode.ensure_running()
     if not started:
         raise ProviderError(detail or "The OpenCode agent is not available.")

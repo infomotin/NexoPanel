@@ -714,7 +714,7 @@ replace the model of the running agent with a model of the test.
 | `test_cron_module.py` | the scheduler |
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |
-| `test_ai_module.py`, `test_ai_agent_providers.py` | the assistant, the attachments of a prompt (upload, validation, extraction, the CLI `--file`) and the agent |
+| `test_ai_module.py`, `test_ai_agent_providers.py` | the assistant, the attachments of a prompt (upload, validation, extraction, the CLI `--file`), the activation rollback and the local-engine pre-flight, and the agent |
 | `test_features_completion.py` | the backup restore round trips and the safe extraction of a backup archive |
 | `test_docker.py`, `test_mail_inbox.py`, `test_settings.py`, `test_jwt_key_consistency.py` | the remaining areas |
 
