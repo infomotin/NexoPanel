@@ -394,6 +394,36 @@ class NodeExecutor(ABC):
             stderr="Reading the FTP configuration requires the privileged daemon",
         )
 
+    async def truncate_container_log(self, path: str) -> ExecutionResult:
+        """Empty the log file of a container."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Clearing the log of a container requires the privileged daemon",
+        )
+
+    async def docker_build(
+        self,
+        context_path: str,
+        dockerfile: str,
+        tag: str,
+        build_args: dict[str, str] | None = None,
+    ) -> ExecutionResult:
+        """Build an image from a Dockerfile of the host."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Building an image requires the privileged daemon",
+        )
+
+    async def docker_load(self, archive_path: str) -> ExecutionResult:
+        """Load an image from a tar archive of the host."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Importing an image requires the privileged daemon",
+        )
+
     async def ftp_port_redirect(self, port: int, *, previous: int = 0) -> ExecutionResult:
         """Point the port the panel advertises to the FTP daemon."""
         return ExecutionResult(
@@ -1115,6 +1145,40 @@ class LocalNodeExecutor(NodeExecutor):
         if self.use_mock:
             return ExecutionResult(returncode=0, stdout="{}", stderr="")
         return await self._send_daemon_request({"op": "ftp_config_state"}, timeout=30)
+
+    async def truncate_container_log(self, path: str) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="cleared", stderr="")
+        return await self._send_daemon_request(
+            {"op": "truncate_container_log", "path": path}, timeout=30
+        )
+
+    async def docker_build(
+        self,
+        context_path: str,
+        dockerfile: str,
+        tag: str,
+        build_args: dict[str, str] | None = None,
+    ) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout=f"Successfully built {tag}", stderr="")
+        return await self._send_daemon_request(
+            {
+                "op": "docker_build",
+                "context_path": context_path,
+                "dockerfile": dockerfile,
+                "tag": tag,
+                "build_args": build_args or {},
+            },
+            timeout=1800,
+        )
+
+    async def docker_load(self, archive_path: str) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(returncode=0, stdout="Loaded image", stderr="")
+        return await self._send_daemon_request(
+            {"op": "docker_load", "archive_path": archive_path}, timeout=900
+        )
 
     async def ftp_port_redirect(self, port: int, *, previous: int = 0) -> ExecutionResult:
         if self.use_mock:

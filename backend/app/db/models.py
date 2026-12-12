@@ -430,6 +430,49 @@ class DeploymentCredential(Base):
     )
 
 
+class DockerRegistry(Base):
+    """A registry the daemon may pull an image from.
+
+    The password is encrypted with the panel master key and is never returned
+    by the API - the page only learns whether a password is stored.
+    """
+
+    __tablename__ = "docker_registries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    url: Mapped[str] = mapped_column(String(255), nullable=False)
+    username: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    password_encrypted: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class DockerContainerNote(Base):
+    """The note of a container.
+
+    The note belongs to the container and not to a deployment of it, so it is
+    kept in the panel and merged over the label of the container - a label
+    cannot be changed without recreating the container.
+    """
+
+    __tablename__ = "docker_container_notes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    node_id: Mapped[str] = mapped_column(String(64), default="local-node-01", nullable=False, index=True)
+    container_id: Mapped[str] = mapped_column(String(64), default="", nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    note: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class Deployment(Base):
     """A reviewed and approved application deployment."""
 

@@ -746,6 +746,7 @@ DB_CLIENT_FLAGS = {
 DOCKER_ACTIONS = {
     "ps",
     "images",
+    "image",
     "pull",
     "start",
     "stop",
@@ -764,8 +765,29 @@ DOCKER_ACTIONS = {
     "network",
     "system",
     "run",
+    "create",
     "compose",
     "exec",
+    "login",
+    "logout",
+    "build",
+    "save",
+    "load",
+    "tag",
+    "rename",
+    "update",
+    "search",
+    "history",
+    "top",
+    "port",
+    "wait",
+    "import",
+    "export",
+    "commit",
+    "diff",
+    "cp",
+    "events",
+    "manifest",
 }
 DOCKER_FLAGS = {
     "-a",
@@ -784,6 +806,13 @@ DOCKER_FLAGS = {
     "--volumes",
     "-v",
     "-i",
+    "--interactive",
+    "--rm",
+    "--privileged",
+    "--init",
+    "--read-only",
+    "--password-stdin",
+    "--no-cache",
 }
 DOCKER_VALUE_FLAGS = {
     "--format",
@@ -796,15 +825,64 @@ DOCKER_VALUE_FLAGS = {
     "--volume",
     "-e",
     "--env",
+    "--env-file",
     "--restart",
     "--memory",
+    "-m",
     "--cpus",
     "--network",
+    "--network-alias",
     "-f",
     "--file",
     "--project-name",
-    "-d",
+    "-p",
     "--driver",
+    "--label",
+    "-l",
+    "--workdir",
+    "-w",
+    "--user",
+    "-u",
+    "--entrypoint",
+    "--hostname",
+    "-h",
+    "--log-driver",
+    "--log-opt",
+    "--stop-signal",
+    "--stop-timeout",
+    "--health-cmd",
+    "--health-interval",
+    "--health-retries",
+    "--memory-swap",
+    "--memory-reservation",
+    "--shm-size",
+    "--cap-add",
+    "--cap-drop",
+    "--add-host",
+    "--dns",
+    "--ip",
+    "--ip6",
+    "--device",
+    "--ulimit",
+    "--sysctl",
+    "--gpus",
+    "--runtime",
+    "--security-opt",
+    "--tmpfs",
+    "--volumes-from",
+    "--platform",
+    "--build-arg",
+    "--tag",
+    "--change",
+    "--cache-from",
+    "--label-file",
+    "--secret",
+    "--ssh",
+    "--mount",
+    "--output",
+    "--progress",
+    "--since",
+    "--until",
 }
 
 # `ss` is used read-only to attribute listening sockets to their owning
@@ -1390,6 +1468,14 @@ def _validate_fail2ban(args: list[str]) -> str | None:
 
 
 def _validate_docker(args: list[str]) -> str | None:
+    """Check the argument vector of a call of the Docker daemon.
+
+    The action and the flags of the call have to be known - every other
+    argument is a value the daemon itself understands (the name of an image,
+    the identifier of a container, the path of a build context, ...).  A
+    flag may carry its value with an equal sign; such a flag is known as
+    well.
+    """
     if not args or args[0] not in DOCKER_ACTIONS:
         return "Unsupported docker action"
     expect_value = False
@@ -1397,12 +1483,13 @@ def _validate_docker(args: list[str]) -> str | None:
         if expect_value:
             expect_value = False
             continue
+        name, sep, _value = arg.partition("=")
+        if sep and name in DOCKER_VALUE_FLAGS:
+            continue
         if arg in DOCKER_VALUE_FLAGS:
             expect_value = True
             continue
-        if arg in DOCKER_FLAGS:
-            continue
-        if any(arg.startswith(f"{vf}=") for vf in DOCKER_VALUE_FLAGS):
+        if name in DOCKER_FLAGS:
             continue
         if _is_flag(arg):
             return f"Unsupported docker flag: {arg}"
@@ -2505,6 +2592,10 @@ FTP_SHELLS_FILE = "/etc/shells"
 # so every other port is reached through a redirect of the firewall.
 FTP_CONTROL_PORT = 21
 
+# The store of the containers of the Docker daemon.  The daemon writes the
+# log of a container into a file of its own below this root.
+DOCKER_LOG_PREFIX = "/var/lib/docker/containers/"
+
 # The credentials of the DNS provider the ACME hook uses.
 ACME_CREDENTIALS_FILE = os.environ.get(
     "NEXOPANEL_ACME_CREDENTIALS_FILE", "/etc/nexopanel/acme/dns-credentials.json"
@@ -2729,6 +2820,76 @@ async def _ensure_group_members(group: str, members: list[str]) -> list[str]:
             )
         added.append(member)
     return added
+
+
+def _is_container_log_path(path_str: str) -> bool:
+    """May this path be emptied as the log file of a container?
+
+    The daemon writes the log of a container into a file of its own below the
+    store of the containers.  Only those files may be emptied - the rest of
+    the host is not the business of the panel.
+    """
+    if not path_str or not path_str.startswith(DOCKER_LOG_PREFIX):
+        return False
+    if ".." in Path(path_str).parts:
+        return False
+    name = Path(path_str).name
+    return name.endswith("-json.log") or name.endswith(".log")
+
+
+#: The roots a build context or an archive of an image may live in.  A build
+#: reads the files of its context as root, so the context may never be the
+#: whole host.
+DOCKER_BUILD_PREFIXES: tuple[str, ...] = (
+    "/var/www/",
+    "/home/",
+    "/srv/apps/",
+    "/var/backups/nexopanel/",
+)
+
+
+def _is_docker_build_path(path_str: str) -> bool:
+    """May this path be used as the context of a build or as an archive?"""
+    if not path_str or not path_str.startswith("/"):
+        return False
+    try:
+        resolved = Path(os.path.realpath(path_str))
+    except OSError:
+        return False
+    for prefix in DOCKER_BUILD_PREFIXES:
+        root = Path(os.path.realpath(prefix.rstrip("/")))
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+async def _run_docker_command(
+    command: list[str], *, timeout: int = 300
+) -> dict[str, Any]:
+    """Run a command of the Docker daemon and report its result."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except (FileNotFoundError, PermissionError):
+        return {
+            "returncode": 127,
+            "stdout": "",
+            "stderr": "The Docker daemon is not available",
+        }
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {"returncode": 124, "stdout": "", "stderr": "The command timed out"}
+    return {
+        "returncode": proc.returncode or 0,
+        "stdout": out_b.decode("utf-8", errors="replace"),
+        "stderr": err_b.decode("utf-8", errors="replace"),
+    }
 
 
 def _ftp_home_is_allowed(home: str) -> bool:
@@ -4673,6 +4834,85 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
             link.unlink()
         link.symlink_to(target_str)
         return {"returncode": 0, "stdout": "linked", "stderr": ""}
+
+    if op == "docker_build":
+        # Build an image from a Dockerfile of the host.  The context of the
+        # build has to live inside the roots of the panel, so a build may
+        # never read the whole host.
+        context = str(payload.get("context_path", ""))
+        dockerfile = str(payload.get("dockerfile", "Dockerfile"))
+        tag = str(payload.get("tag", ""))
+        if not _is_docker_build_path(context):
+            return {
+                "returncode": 126,
+                "stdout": "",
+                "stderr": f"Path not permitted: {context}",
+            }
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{1,254}$", tag):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid name of the image"}
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$", dockerfile):
+            return {"returncode": 126, "stdout": "", "stderr": "Invalid name of the Dockerfile"}
+        build_args = payload.get("build_args")
+        arguments: list[str] = []
+        if isinstance(build_args, dict):
+            for key, value in build_args.items():
+                name = str(key)
+                if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", name):
+                    continue
+                arguments.extend(["--build-arg", f"{name}={str(value)[:1024]}"])
+        command = [
+            "/usr/bin/docker",
+            "build",
+            "-t",
+            tag,
+            "-f",
+            str(Path(context) / dockerfile),
+            *arguments,
+            context,
+        ]
+        return await _run_docker_command(command, timeout=1800)
+
+    if op == "docker_load":
+        # Load an image from a tar archive of the host.  The archive has to
+        # live inside the roots of the panel.
+        archive = str(payload.get("archive_path", ""))
+        if not _is_docker_build_path(archive):
+            return {
+                "returncode": 126,
+                "stdout": "",
+                "stderr": f"Path not permitted: {archive}",
+            }
+        target = Path(archive)
+        if not target.is_file() or target.is_symlink():
+            return {"returncode": 1, "stdout": "", "stderr": "The archive does not exist"}
+        return await _run_docker_command(
+            ["/usr/bin/docker", "load", "-i", archive], timeout=900
+        )
+
+    if op == "truncate_container_log":
+        # Empty the log file of a container.  The daemon writes the log of a
+        # container into a file of its own below the root of the container
+        # store, so only those files may be emptied.
+        path_str = str(payload.get("path", ""))
+        if not _is_container_log_path(path_str):
+            return {
+                "returncode": 126,
+                "stdout": "",
+                "stderr": f"Path not permitted: {path_str}",
+            }
+        target = Path(path_str)
+        try:
+            if not target.is_file() or target.is_symlink():
+                return {"returncode": 0, "stdout": "cleared", "stderr": ""}
+            with target.open("r+b") as handle:
+                handle.truncate(0)
+        except OSError as exc:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Truncate failed: {exc.strerror or exc}",
+            }
+        return {"returncode": 0, "stdout": "cleared", "stderr": ""}
 
     if op == "remove_file":
         path_str = str(payload.get("path", ""))

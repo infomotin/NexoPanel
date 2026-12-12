@@ -1,1173 +1,1227 @@
 <template>
-  <div class="bg-white rounded-lg border border-slate-200 shadow-sm flex min-h-[calc(100vh-7.5rem)] overflow-hidden text-xs">
-    <!-- Left Navigation Sidebar -->
-    <aside class="w-52 shrink-0 border-r border-slate-200 bg-slate-50/70 py-3 flex flex-col justify-between">
-      <div>
-        <div class="px-4 pb-3 mb-2 border-b border-slate-200">
-          <div class="flex items-center gap-2 font-bold text-slate-900 text-sm">
-            <Box class="w-4 h-4 text-blue-600" />
-            <span>Docker Manager</span>
-          </div>
-          <p class="text-[10px] text-slate-500 mt-0.5 font-medium">Containers · Images · Volumes · Stacks</p>
-        </div>
-
-        <nav class="space-y-0.5">
-          <button
-            v-for="item in navSections"
-            :key="item.key"
-            @click="activeSection = item.key"
-            :class="activeSection === item.key ? 'text-blue-700 bg-blue-50/80 border-r-2 border-blue-600 font-semibold' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'"
-            class="w-full flex items-center gap-2 text-left px-4 py-2.5 transition-colors"
-          >
-            <component :is="item.icon" class="w-3.5 h-3.5" />
-            <span class="truncate">{{ item.label }}</span>
-            <span v-if="item.key === 'containers' && containers.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-slate-200/80 text-slate-700 text-[10px] font-medium">{{ containers.length }}</span>
-            <span v-else-if="item.key === 'images' && images.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-700 text-[10px] font-semibold">{{ images.length }}</span>
-            <span v-else-if="item.key === 'volumes' && volumes.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-semibold">{{ volumes.length }}</span>
-            <span v-else-if="item.key === 'networks' && networks.length" class="ml-auto px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[10px] font-semibold">{{ networks.length }}</span>
-            <span v-else-if="item.key === 'templates'" class="ml-auto px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 text-[10px] font-semibold">1-Click</span>
-          </button>
-        </nav>
+  <div class="space-y-4">
+    <!-- ===================== Header ===================== -->
+    <div class="flex items-start justify-between gap-4 flex-wrap">
+      <div class="flex items-center gap-2.5">
+        <h1 class="text-base font-bold text-slate-900">Docker</h1>
+        <span class="px-1.5 py-0.5 rounded bg-slate-800 text-white text-[9px] font-bold">PRO</span>
+        <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-bold">FREE</span>
+        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9px] font-mono">8.0.8</span>
+        <button class="text-[10px] font-semibold text-emerald-600 hover:text-emerald-800 underline underline-offset-2">
+          Upgrade now
+        </button>
       </div>
-
-      <!-- Quick Docker Engine Health & Service Controls Widget -->
-      <div class="mx-3 mt-4 space-y-2">
-        <div class="rounded border border-slate-200 bg-white p-2.5 space-y-1.5 shadow-2xs">
-          <div class="flex items-center justify-between">
-            <span class="text-[10px] font-medium text-slate-500">Docker Engine</span>
-            <span class="inline-flex items-center gap-1 text-[10px] font-semibold" :class="dockerStatus.active ? 'text-emerald-600' : (dockerStatus.installed ? 'text-rose-600' : 'text-amber-600')">
-              <span class="w-2 h-2 rounded-full" :class="dockerStatus.active ? 'bg-emerald-500' : (dockerStatus.installed ? 'bg-rose-500' : 'bg-amber-500')"></span>
-              {{ dockerStatus.active ? 'Running' : (dockerStatus.installed ? 'Stopped' : 'Not Installed') }}
-            </span>
-          </div>
-          <div v-if="serverVersion" class="text-[10px] text-slate-600 flex justify-between">
-            <span>Version:</span>
-            <span class="font-mono font-semibold text-slate-800">{{ serverVersion }}</span>
-          </div>
-          <div class="text-[10px] text-slate-600 flex justify-between">
-            <span>Containers:</span>
-            <span class="font-semibold text-slate-800">{{ runningCount }} running / {{ containers.length }} total</span>
-          </div>
-        </div>
-
+      <div class="flex items-center gap-2">
+        <span
+          v-if="dockerStatus.installed"
+          class="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[10px] font-semibold"
+          :class="dockerStatus.active ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'"
+        >
+          <span class="w-1.5 h-1.5 rounded-full" :class="dockerStatus.active ? 'bg-emerald-500' : 'bg-rose-500'"></span>
+          {{ dockerStatus.active ? `Engine ${serverVersion || 'active'}` : 'Engine stopped' }}
+        </span>
+        <button class="np-btn-secondary" @click="refreshAll" :disabled="loading">
+          <RefreshCw :class="{ 'animate-spin': loading }" class="w-3.5 h-3.5" /> Refresh
+        </button>
         <button
           v-if="!dockerStatus.installed"
+          class="np-btn-primary"
           @click="installDocker"
-          :disabled="busy === 'install_docker'"
-          class="w-full flex items-center justify-center gap-1.5 rounded border border-blue-600 bg-blue-600 hover:bg-blue-700 text-white py-1.5 px-2 text-[11px] font-medium transition-colors shadow-2xs disabled:opacity-50"
+          :disabled="busy === 'install'"
         >
-          <RotateCw :class="{ 'animate-spin': busy === 'install_docker' }" class="w-3 h-3" />
-          <span>{{ busy === 'install_docker' ? 'Installing...' : 'Install Docker (1-Click)' }}</span>
+          <RotateCw :class="{ 'animate-spin': busy === 'install' }" class="w-3.5 h-3.5" /> Install Docker
         </button>
         <button
-          v-else
-          @click="controlService(dockerStatus.active ? 'restart' : 'start')"
-          :disabled="busy === 'service'"
-          :class="dockerStatus.active ? 'text-slate-700 border-slate-200 hover:bg-slate-100' : 'text-emerald-700 border-emerald-300 hover:bg-emerald-50'"
-          class="w-full flex items-center justify-center gap-1.5 rounded border bg-white py-1.5 px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
-        >
-          <Power class="w-3 h-3" />
-          <span>{{ dockerStatus.active ? 'Restart Engine' : 'Start Engine' }}</span>
-        </button>
-      </div>
-    </aside>
-
-    <!-- Main Content Area -->
-    <div class="flex-1 p-5 flex flex-col min-w-0 overflow-y-auto">
-      <!-- Top Action Bar -->
-      <div class="flex flex-wrap items-start justify-between gap-3 pb-3 mb-4 border-b border-slate-200">
-        <div>
-          <div class="flex items-center gap-2">
-            <h1 class="text-sm font-bold text-slate-900">{{ sectionTitle }}</h1>
-            <span v-if="dockerStatus.active" class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold flex items-center gap-1">
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Engine Active
-            </span>
-            <span v-else-if="dockerStatus.installed" class="px-2 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-semibold flex items-center gap-1">
-              <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Service Inactive
-            </span>
-            <span v-else class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold flex items-center gap-1">
-              <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Engine Not Installed
-            </span>
-          </div>
-          <p class="text-[11px] text-slate-500 mt-0.5">{{ sectionSubtitle }}</p>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <button @click="refreshAll" :disabled="loading" class="np-btn-secondary" title="Refresh all Docker data">
-            <RefreshCw :class="{ 'animate-spin': loading }" class="w-3.5 h-3.5" />
-            <span>Refresh</span>
-          </button>
-
-          <!-- Contextual Action Buttons -->
-          <button @click="showDeployModal = true" class="np-btn-primary">
-            <Plus class="w-3.5 h-3.5" />
-            <span>Deploy Container</span>
-          </button>
-          <button @click="showPullModal = true" class="np-btn-secondary">
-            <Download class="w-3.5 h-3.5" />
-            <span>Pull Image</span>
-          </button>
-          <button @click="activeSection = 'prune'" class="np-btn-secondary text-slate-700">
-            <Trash2 class="w-3.5 h-3.5 text-slate-500" />
-            <span>Prune</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Alerts / Feedback Notification -->
-      <div v-if="noticeMessage" class="mb-4 p-3 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <CheckCircle2 class="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{{ noticeMessage }}</span>
-        </div>
-        <button @click="noticeMessage = ''" class="text-emerald-600 hover:text-emerald-800"><X class="w-3.5 h-3.5" /></button>
-      </div>
-
-      <div v-if="errorMessage" class="mb-4 p-3 rounded-md bg-rose-50 border border-rose-200 text-rose-800 text-[11px] flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <AlertCircle class="w-4 h-4 text-rose-600 shrink-0" />
-          <span>{{ errorMessage }}</span>
-        </div>
-        <button @click="errorMessage = ''" class="text-rose-600 hover:text-rose-800"><X class="w-3.5 h-3.5" /></button>
-      </div>
-
-      <!-- Inactive / Not Installed Warning Banner -->
-      <div v-if="!dockerStatus.active" class="mb-4 rounded-lg border p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-3" :class="dockerStatus.installed ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-blue-50 border-blue-200 text-blue-900'">
-        <div class="flex items-center gap-3">
-          <div class="w-9 h-9 rounded-full flex items-center justify-center shrink-0" :class="dockerStatus.installed ? 'bg-amber-100 text-amber-700' : 'bg-blue-100 text-blue-700'">
-            <AlertTriangle class="w-5 h-5" />
-          </div>
-          <div>
-            <h3 class="font-bold text-xs">{{ dockerStatus.installed ? 'Docker Service is Stopped' : 'Docker Engine is Not Installed' }}</h3>
-            <p class="text-[11px] opacity-80 mt-0.5">
-              {{ dockerStatus.installed ? 'Start the Docker daemon to manage running containers and compose stacks.' : 'Install Docker Engine and Docker Compose with 1-click to enable containerized apps.' }}
-            </p>
-          </div>
-        </div>
-        <button
-          v-if="!dockerStatus.installed"
-          @click="installDocker"
-          :disabled="busy === 'install_docker'"
-          class="shrink-0 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs transition-colors flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
-        >
-          <RotateCw :class="{ 'animate-spin': busy === 'install_docker' }" class="w-3.5 h-3.5" />
-          <span>{{ busy === 'install_docker' ? 'Installing Engine...' : 'Install Docker Now' }}</span>
-        </button>
-        <button
-          v-else
+          v-else-if="!dockerStatus.active"
+          class="np-btn-primary"
           @click="controlService('start')"
           :disabled="busy === 'service'"
-          class="shrink-0 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition-colors flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
         >
-          <Play class="w-3.5 h-3.5" />
-          <span>Start Docker Service</span>
+          <Play class="w-3.5 h-3.5" /> Start Engine
         </button>
       </div>
+    </div>
 
-      <!-- Metric Cards Banner -->
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-        <div class="rounded border border-slate-200 bg-slate-50/50 p-3">
-          <div class="flex items-center justify-between text-slate-500 mb-1">
-            <span class="text-[11px] font-medium">Containers</span>
-            <Box class="w-4 h-4 text-blue-500" />
-          </div>
-          <div class="text-base font-bold text-slate-900">{{ runningCount }} <span class="text-xs font-normal text-slate-500">/ {{ containers.length }}</span></div>
-          <div class="text-[10px] text-slate-500 mt-1 flex items-center gap-1.5">
-            <span class="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500"></span> {{ runningCount }} Running
-            <span class="inline-block w-1.5 h-1.5 rounded-full bg-slate-400 ml-1"></span> {{ containers.length - runningCount }} Stopped
-          </div>
+    <!-- ===================== Top tabs ===================== -->
+    <div class="flex items-center gap-1 border-b border-slate-200 overflow-x-auto">
+      <button
+        v-for="tab in tabs"
+        :key="tab.key"
+        @click="activeTab = tab.key"
+        :class="activeTab === tab.key
+          ? 'border-emerald-600 text-emerald-700 bg-emerald-50/50'
+          : 'border-transparent text-slate-500 hover:text-slate-800'"
+        class="px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors flex items-center gap-1.5 whitespace-nowrap"
+      >
+        <component :is="tab.icon" class="w-3.5 h-3.5" />
+        {{ tab.label }}
+        <span
+          v-if="tab.count !== undefined && tab.count !== null"
+          class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]"
+        >{{ tab.count }}</span>
+      </button>
+    </div>
+
+    <div v-if="notice" class="px-3 py-2 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs flex items-start gap-2">
+      <CheckCircle2 class="w-4 h-4 shrink-0 mt-px" />
+      <span class="flex-1">{{ notice }}</span>
+      <button @click="notice = ''" class="text-emerald-600 hover:text-emerald-800"><X class="w-3.5 h-3.5" /></button>
+    </div>
+    <div v-if="error" class="px-3 py-2 rounded bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2">
+      <AlertTriangle class="w-4 h-4 shrink-0 mt-px" />
+      <span class="flex-1 whitespace-pre-wrap">{{ error }}</span>
+      <button @click="error = ''" class="text-rose-500 hover:text-rose-700"><X class="w-3.5 h-3.5" /></button>
+    </div>
+
+    <!-- ===================== OVERVIEW ===================== -->
+    <div v-if="activeTab === 'overview'" class="space-y-4">
+      <div class="np-card overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between">
+          <h2 class="text-xs font-bold text-slate-800">Resource Overview</h2>
+          <span class="text-[10px] text-slate-500">{{ dockerStatus.active ? 'Live state of the host' : 'The Docker daemon is not running' }}</span>
         </div>
-
-        <div class="rounded border border-slate-200 bg-slate-50/50 p-3">
-          <div class="flex items-center justify-between text-slate-500 mb-1">
-            <span class="text-[11px] font-medium">Images Cached</span>
-            <Layers class="w-4 h-4 text-indigo-500" />
-          </div>
-          <div class="text-base font-bold text-slate-900">{{ images.length }} <span class="text-xs font-normal text-slate-500">Images</span></div>
-          <div class="text-[10px] text-slate-500 mt-1 truncate">
-            {{ totalImageSizeFormatted }} Total Size
-          </div>
-        </div>
-
-        <div class="rounded border border-slate-200 bg-slate-50/50 p-3">
-          <div class="flex items-center justify-between text-slate-500 mb-1">
-            <span class="text-[11px] font-medium">Storage Volumes</span>
-            <HardDrive class="w-4 h-4 text-emerald-500" />
-          </div>
-          <div class="text-base font-bold text-slate-900">{{ volumes.length }} <span class="text-xs font-normal text-slate-500">Volumes</span></div>
-          <div class="text-[10px] text-slate-500 mt-1 truncate">
-            {{ networks.length }} Virtual Networks
-          </div>
-        </div>
-
-        <div class="rounded border border-slate-200 bg-slate-50/50 p-3">
-          <div class="flex items-center justify-between text-slate-500 mb-1">
-            <span class="text-[11px] font-medium">Host Engine</span>
-            <Cpu class="w-4 h-4 text-purple-500" />
-          </div>
-          <div class="text-base font-bold text-slate-900 truncate">{{ hostInfoText }}</div>
-          <div class="text-[10px] text-slate-500 mt-1 font-mono truncate">
-            {{ dockerStatus.info?.DockerRootDir || '/var/lib/docker' }}
+        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-px bg-slate-200">
+          <div
+            v-for="card in overviewCards"
+            :key="card.label"
+            class="bg-white p-3.5 flex items-start gap-3"
+          >
+            <div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border" :class="card.tone">
+              <component :is="card.icon" class="w-4 h-4" />
+            </div>
+            <div class="min-w-0">
+              <div class="text-[10px] font-medium text-slate-500 uppercase tracking-wide">{{ card.label }}</div>
+              <div class="text-base font-bold text-slate-900 truncate">{{ card.value }}</div>
+              <div class="text-[10px] text-slate-400 truncate">{{ card.hint }}</div>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- SECTION: CONTAINERS -->
-      <div v-if="activeSection === 'containers'" class="space-y-3">
-        <!-- Subheader with Filters & Search -->
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded border border-slate-200">
-            <button
-              v-for="f in containerFilters"
-              :key="f.key"
-              @click="containerFilter = f.key"
-              :class="containerFilter === f.key ? 'bg-white text-slate-900 font-semibold shadow-2xs' : 'text-slate-600 hover:text-slate-900'"
-              class="px-2.5 py-1 rounded text-[11px] transition-colors"
-            >
-              {{ f.label }} ({{ f.count }})
-            </button>
+      <div class="grid grid-cols-1 xl:grid-cols-3 gap-4">
+        <div class="np-card overflow-hidden xl:col-span-2">
+          <div class="px-4 py-3 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between">
+            <h2 class="text-xs font-bold text-slate-800">Engine</h2>
+            <button class="text-[11px] text-emerald-600 hover:text-emerald-800" @click="activeTab = 'settings'">Settings</button>
           </div>
-
-          <div class="flex items-center gap-2">
-            <div class="relative w-48 sm:w-64">
-              <Search class="w-3.5 h-3.5 absolute left-2.5 top-2 text-slate-400" />
-              <input
-                v-model="containerSearch"
-                type="text"
-                placeholder="Search container or image..."
-                class="np-input pl-8 py-1 text-xs w-full"
-              />
+          <div class="p-4 grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div v-for="item in engineFacts" :key="item.label" class="rounded border border-slate-200 bg-slate-50/50 p-2.5">
+              <div class="text-[10px] text-slate-500">{{ item.label }}</div>
+              <div class="text-xs font-bold text-slate-800 truncate font-mono">{{ item.value }}</div>
             </div>
-            <button @click="showDeployModal = true" class="np-btn-primary py-1">
-              <Plus class="w-3.5 h-3.5" />
-              <span>New</span>
+          </div>
+        </div>
+
+        <div class="np-card overflow-hidden">
+          <div class="px-4 py-3 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between">
+            <h2 class="text-xs font-bold text-slate-800">Daemon log</h2>
+            <button class="text-[11px] text-emerald-600 hover:text-emerald-800" @click="loadDaemonLogs">Refresh</button>
+          </div>
+          <pre class="p-3 text-[10px] font-mono text-slate-600 bg-slate-950 text-slate-300 h-56 overflow-auto whitespace-pre-wrap">{{ daemonLogs || 'The log of the daemon is empty.' }}</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== CONTAINER ===================== -->
+    <div v-else-if="activeTab === 'container'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">Container List</h2>
+            <span class="text-[10px] text-slate-500">{{ containers.length }} container{{ containers.length === 1 ? '' : 's' }}</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select v-model="containerFilter" class="np-input w-32 !py-1">
+              <option value="all">All</option>
+              <option value="running">Running</option>
+              <option value="stopped">Stopped</option>
+              <option value="paused">Paused</option>
+            </select>
+            <div class="relative">
+              <Search class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input v-model="containerSearch" placeholder="Name, image or ID" class="np-input w-52 !py-1 pl-7" />
+            </div>
+            <button
+              class="np-btn-secondary text-rose-700 hover:bg-rose-50"
+              :disabled="!selectedContainers.length || busy === 'batch_delete'"
+              @click="batchDeleteContainers"
+            >
+              <Trash2 class="w-3.5 h-3.5" /> Batch delete ({{ selectedContainers.length }})
+            </button>
+            <button class="np-btn-primary" @click="openCreateContainer()">
+              <Plus class="w-3.5 h-3.5" /> Create Container
             </button>
           </div>
         </div>
 
-        <!-- Containers Table -->
-        <div class="rounded border border-slate-200 overflow-hidden">
-          <table class="np-table">
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[1100px]">
             <thead>
               <tr>
-                <th class="w-12 text-center">Status</th>
-                <th>Name / ID</th>
+                <th class="w-8"><input type="checkbox" :checked="allSelected" @change="toggleAllContainers" /></th>
+                <th>Name</th>
+                <th>ID</th>
+                <th>Status</th>
                 <th>Image</th>
-                <th>Ports</th>
-                <th class="w-36">Resource Usage</th>
-                <th>Created / Uptime</th>
-                <th class="text-right">Actions</th>
+                <th>IP</th>
+                <th>IPv6</th>
+                <th>Port (Host → Container)</th>
+                <th>Create time</th>
+                <th>Note</th>
+                <th class="text-right">Operate</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="c in filteredContainers" :key="c.ID" class="hover:bg-slate-50/80 transition-colors">
-                <!-- Status Dot -->
-                <td class="text-center">
+              <tr v-for="c in filteredContainers" :key="c.id" class="hover:bg-slate-50/80">
+                <td><input v-model="selectedContainers" type="checkbox" :value="c.id" /></td>
+                <td class="font-semibold text-slate-900">{{ c.name || 'unnamed' }}</td>
+                <td class="font-mono text-[10px] text-slate-500">
+                  <button class="hover:text-emerald-700 inline-flex items-center gap-1" @click="copyText(c.id)">
+                    {{ (c.id || '').slice(0, 12) }} <Copy class="w-2.5 h-2.5" />
+                  </button>
+                </td>
+                <td>
                   <span
-                    class="inline-block w-2.5 h-2.5 rounded-full"
-                    :class="c.State === 'running' ? 'bg-emerald-500 ring-2 ring-emerald-100' : (c.State === 'paused' ? 'bg-amber-500' : 'bg-slate-300')"
-                    :title="c.State || c.Status"
-                  ></span>
-                </td>
-
-                <!-- Name & ID -->
-                <td>
-                  <div class="font-bold text-slate-900 flex items-center gap-1.5">
-                    <span>{{ formatContainerName(c.Names) }}</span>
-                    <span v-if="c.State === 'running'" class="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 text-[9px] font-semibold">Running</span>
-                    <span v-else-if="c.State === 'paused'" class="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-semibold">Paused</span>
-                    <span v-else class="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[9px] font-medium">Exited</span>
-                  </div>
-                  <div class="flex items-center gap-1 font-mono text-[10px] text-slate-400 mt-0.5">
-                    <span>{{ (c.ID || '').slice(0, 12) }}</span>
-                    <button @click="copyText(c.ID)" class="hover:text-slate-600" title="Copy container ID">
-                      <Copy class="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                </td>
-
-                <!-- Image -->
-                <td>
-                  <span class="font-mono text-[11px] text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200/50">
-                    {{ c.Image }}
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                    :class="stateTone(c.state)"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full" :class="stateDot(c.state)"></span>
+                    {{ c.state || 'unknown' }}
                   </span>
                 </td>
-
-                <!-- Ports -->
+                <td class="font-mono text-[10px] text-blue-700">{{ c.image }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ c.ip || '-' }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ c.ipv6 || '-' }}</td>
                 <td>
-                  <div v-if="c.parsed_ports && c.parsed_ports.length" class="flex flex-wrap gap-1">
-                    <div
-                      v-for="(p, idx) in c.parsed_ports"
+                  <div v-if="c.ports && c.ports.length" class="flex flex-wrap gap-1">
+                    <span
+                      v-for="(p, idx) in c.ports"
                       :key="idx"
-                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] border border-slate-200"
-                    >
-                      <span v-if="p.host_port" class="font-semibold text-slate-900">{{ p.host_port }}</span>
-                      <span v-if="p.host_port">→</span>
-                      <span>{{ p.container_port }}/{{ p.protocol }}</span>
-                      <a
-                        v-if="p.host_port && isWebPort(p.host_port)"
-                        :href="`http://${hostIp}:${p.host_port}`"
-                        target="_blank"
-                        class="text-blue-600 hover:text-blue-800 ml-0.5"
-                        title="Open in browser"
-                      >
-                        <ExternalLink class="w-2.5 h-2.5" />
-                      </a>
-                    </div>
+                      class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700"
+                    >{{ p.host_port || '-' }} → {{ p.container_port }}/{{ p.protocol }}</span>
                   </div>
-                  <span v-else-if="c.Ports" class="font-mono text-[10px] text-slate-600">{{ c.Ports }}</span>
-                  <span v-else class="text-slate-400 italic text-[10px]">None exposed</span>
+                  <span v-else class="text-slate-300 text-[10px]">-</span>
                 </td>
-
-                <!-- Resource Usage -->
-                <td>
-                  <div v-if="c.State === 'running'" class="space-y-1">
-                    <div class="flex justify-between text-[10px] text-slate-600">
-                      <span>CPU: <strong class="text-slate-800">{{ c.cpu_perc || '0%' }}</strong></span>
-                      <span>Mem: <strong class="text-slate-800">{{ c.mem_perc || '0%' }}</strong></span>
-                    </div>
-                    <div class="w-full h-1 bg-slate-100 rounded-full overflow-hidden flex">
-                      <div class="bg-blue-500 h-full" :style="{ width: c.mem_perc || '2%' }"></div>
-                    </div>
-                    <div class="text-[9px] text-slate-400 truncate">{{ c.mem_usage || '0MB' }}</div>
-                  </div>
-                  <span v-else class="text-slate-400 text-[10px] italic">Stopped</span>
+                <td class="text-[10px] text-slate-500">{{ c.created || c.running_for || '-' }}</td>
+                <td class="text-[10px] text-slate-600 max-w-[160px]">
+                  <button class="text-left hover:text-emerald-700" @click="openNoteEditor(c)">
+                    {{ c.note || 'Add note' }}
+                  </button>
                 </td>
-
-                <!-- Created / Uptime -->
-                <td class="text-slate-600 text-[11px]">
-                  <div>{{ c.Status }}</div>
-                  <div v-if="c.Created" class="text-[10px] text-slate-400 mt-0.5">{{ c.Created }}</div>
-                </td>
-
-                <!-- Actions -->
                 <td class="text-right">
                   <div class="flex items-center justify-end gap-1">
-                    <!-- Lifecycle buttons -->
                     <button
-                      v-if="c.State !== 'running'"
-                      @click="controlContainer(c.ID, 'start')"
-                      :disabled="busy === c.ID"
-                      class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 font-semibold text-[11px] transition-colors flex items-center gap-1"
-                      title="Start Container"
-                    >
-                      <Play class="w-3 h-3" />
-                      <span>Start</span>
-                    </button>
+                      v-if="c.state !== 'running'"
+                      class="p-1 rounded text-emerald-600 hover:bg-emerald-50"
+                      title="Start" @click="controlContainer(c.id, 'start')"
+                    ><Play class="w-3.5 h-3.5" /></button>
                     <button
                       v-else
-                      @click="controlContainer(c.ID, 'stop')"
-                      :disabled="busy === c.ID"
-                      class="px-2 py-1 rounded bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 font-semibold text-[11px] transition-colors flex items-center gap-1"
-                      title="Stop Container"
-                    >
-                      <Square class="w-3 h-3" />
-                      <span>Stop</span>
-                    </button>
-
-                    <button
-                      @click="controlContainer(c.ID, 'restart')"
-                      :disabled="busy === c.ID"
-                      class="p-1 rounded text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                      title="Restart Container"
-                    >
+                      class="p-1 rounded text-amber-600 hover:bg-amber-50"
+                      title="Stop" @click="controlContainer(c.id, 'stop')"
+                    ><Square class="w-3.5 h-3.5" /></button>
+                    <button class="p-1 rounded text-slate-600 hover:bg-slate-100" title="Restart" @click="controlContainer(c.id, 'restart')">
                       <RotateCw class="w-3.5 h-3.5" />
                     </button>
-
-                    <button
-                      @click="openLogs(c)"
-                      class="p-1 rounded text-slate-600 hover:text-blue-600 hover:bg-blue-50"
-                      title="View Container Logs"
-                    >
+                    <button class="p-1 rounded text-slate-600 hover:bg-blue-50 hover:text-blue-600" title="Log manage" @click="openLogs(c)">
                       <Terminal class="w-3.5 h-3.5" />
                     </button>
-
-                    <button
-                      v-if="c.State === 'running'"
-                      @click="openExec(c)"
-                      class="p-1 rounded text-slate-600 hover:text-purple-600 hover:bg-purple-50"
-                      title="Execute Command inside Container"
-                    >
-                      <Cpu class="w-3.5 h-3.5" />
+                    <button class="p-1 rounded text-slate-600 hover:bg-amber-50 hover:text-amber-600" title="Clear container log" @click="clearContainerLog(c)">
+                      <Eraser class="w-3.5 h-3.5" />
                     </button>
-
-                    <button
-                      @click="openInspect(c)"
-                      class="p-1 rounded text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                      title="Inspect Container Config"
-                    >
+                    <button class="p-1 rounded text-slate-600 hover:bg-slate-100" title="Inspect" @click="openInspect(c)">
                       <Eye class="w-3.5 h-3.5" />
                     </button>
-
-                    <button
-                      @click="confirmRemoveContainer(c)"
-                      :disabled="busy === c.ID"
-                      class="p-1 rounded text-rose-500 hover:text-rose-700 hover:bg-rose-50"
-                      title="Delete Container"
-                    >
+                    <button class="p-1 rounded text-rose-500 hover:bg-rose-50" title="Delete" @click="removeContainer(c)">
                       <Trash2 class="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </td>
               </tr>
-
               <tr v-if="!filteredContainers.length">
-                <td colspan="7" class="text-center text-slate-400 py-8">
-                  <Box class="w-8 h-8 mx-auto text-slate-300 mb-2" />
-                  <p class="font-medium">No containers found.</p>
-                  <p class="text-[10px] text-slate-400 mt-1">Deploy your first container or run a 1-click app stack!</p>
-                  <button @click="showDeployModal = true" class="np-btn-primary mt-3 text-xs">+ Deploy Container</button>
+                <td colspan="11" class="text-center text-slate-400 py-8">
+                  No container found.
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
+    </div>
 
-      <!-- SECTION: IMAGES -->
-      <div v-else-if="activeSection === 'images'" class="space-y-4">
-        <!-- Quick Pull Banner -->
-        <div class="rounded border border-blue-200 bg-blue-50/50 p-3.5 space-y-2">
-          <div class="flex items-center justify-between">
-            <span class="font-bold text-blue-900 text-xs flex items-center gap-1.5">
-              <Download class="w-4 h-4 text-blue-600" />
-              Quick Pull Official Docker Hub Images
-            </span>
-            <button @click="showPullModal = true" class="np-btn-primary py-1">+ Custom Pull</button>
+    <!-- ===================== ONE-CLICK INSTALL ===================== -->
+    <div v-else-if="activeTab === 'oneclick'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">One-Click Install</h2>
+            <span class="text-[10px] text-slate-500">{{ oneClickApps.length }} application{{ oneClickApps.length === 1 ? '' : 's' }}</span>
           </div>
-          <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="chip in popularPullChips"
-              :key="chip"
-              @click="quickPull(chip)"
-              :disabled="busy === 'pull'"
-              class="px-2 py-1 rounded bg-white hover:bg-blue-100 border border-blue-200 text-blue-800 text-[11px] font-mono transition-colors flex items-center gap-1"
-            >
-              <span>{{ chip }}</span>
-              <Download class="w-2.5 h-2.5 text-blue-500" />
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative">
+              <Search class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input v-model="oneClickSearch" placeholder="Search app or field" class="np-input w-56 !py-1 pl-7" />
+            </div>
+            <button class="np-btn-secondary" @click="updateAppList" :disabled="busy === 'app_list'">
+              <RefreshCw :class="{ 'animate-spin': busy === 'app_list' }" class="w-3.5 h-3.5" /> Update app list
             </button>
           </div>
         </div>
 
-        <!-- Images Table -->
-        <div class="rounded border border-slate-200 overflow-hidden">
-          <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-            <span class="font-semibold text-slate-900">Local Images ({{ images.length }})</span>
-            <div class="relative w-48">
-              <Search class="w-3.5 h-3.5 absolute left-2 top-2 text-slate-400" />
-              <input v-model="imageSearch" type="text" placeholder="Filter images..." class="np-input pl-7 py-1 text-xs w-full" />
+        <div class="px-4 py-2.5 border-b border-slate-200 flex flex-wrap gap-1.5">
+          <button
+            v-for="category in oneClickCategories"
+            :key="category"
+            @click="oneClickCategory = category"
+            :class="oneClickCategory === category
+              ? 'bg-emerald-600 text-white font-semibold'
+              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'"
+            class="px-2.5 py-1 rounded-full text-[11px] transition-colors"
+          >{{ category }}</button>
+        </div>
+
+        <div class="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          <div
+            v-for="app in filteredOneClickApps"
+            :key="app.slug"
+            class="rounded-lg border border-slate-200 hover:border-emerald-400 bg-white p-4 shadow-sm transition-all flex flex-col"
+          >
+            <div class="flex items-start justify-between gap-2 mb-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <div class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <Package class="w-4 h-4" />
+                </div>
+                <div class="min-w-0">
+                  <h3 class="font-bold text-xs text-slate-900 leading-tight truncate">{{ app.name }}</h3>
+                  <span class="text-[10px] text-slate-500">{{ app.category }}</span>
+                </div>
+              </div>
+              <span
+                v-if="app.installed"
+                class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-semibold shrink-0"
+              >Installed</span>
             </div>
+            <p class="text-[11px] text-slate-600 mb-3 leading-relaxed line-clamp-4">{{ app.description }}</p>
+            <div class="font-mono text-[10px] text-slate-500 bg-slate-50 border border-slate-100 rounded p-1.5 mb-3 truncate">
+              {{ app.image }}
+            </div>
+            <button
+              class="mt-auto w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition-colors"
+              @click="openInstallApp(app)"
+            >
+              <Download class="w-3.5 h-3.5" /> Install
+            </button>
           </div>
-          <table class="np-table">
+          <div v-if="!filteredOneClickApps.length" class="col-span-full text-center text-slate-400 py-8">
+            No application matches the search.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== CLOUD IMAGE ===================== -->
+    <div v-else-if="activeTab === 'cloud'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">Cloud image</h2>
+            <span class="text-[10px] text-slate-500">{{ cloudImages.length }} image{{ cloudImages.length === 1 ? '' : 's' }}</span>
+          </div>
+          <div class="relative">
+            <Search class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input v-model="cloudSearch" placeholder="Search image" class="np-input w-56 !py-1 pl-7" />
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[860px]">
             <thead>
               <tr>
-                <th>Repository</th>
-                <th>Tag</th>
-                <th>Image ID</th>
-                <th>Virtual Size</th>
-                <th>Created</th>
-                <th class="text-right">Actions</th>
+                <th>Image</th>
+                <th>Stars</th>
+                <th>Source</th>
+                <th>Description</th>
+                <th class="text-right">Operate</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="img in filteredImages" :key="img.ID">
-                <td class="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Layers class="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                  <span>{{ img.Repository || '<none>' }}</span>
+              <tr v-for="image in filteredCloudImages" :key="image.name" class="hover:bg-slate-50/80">
+                <td class="font-semibold text-slate-900 font-mono text-[11px]">{{ image.name }}</td>
+                <td class="text-amber-600 text-[11px] flex items-center gap-1">
+                  <Star class="w-3 h-3 fill-current" /> {{ image.stars.toLocaleString() }}
                 </td>
                 <td>
-                  <span class="font-mono text-[10px] bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">
-                    {{ img.Tag || '<none>' }}
-                  </span>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] border border-slate-200">{{ image.source }}</span>
                 </td>
-                <td class="font-mono text-[10px] text-slate-500">
-                  {{ formatShortId(img.ID) }}
+                <td class="text-[11px] text-slate-600 max-w-[420px]">{{ image.description }}</td>
+                <td class="text-right">
+                  <div class="flex items-center justify-end gap-1">
+                    <button class="np-btn-secondary !py-1" @click="openCreateContainer(image.name)">Create Container</button>
+                    <button class="np-btn-primary !py-1" :disabled="busy === 'pull'" @click="pullImage(image.name)">
+                      <Download class="w-3.5 h-3.5" /> Pull
+                    </button>
+                  </div>
                 </td>
-                <td class="font-semibold text-slate-800">{{ img.Size }}</td>
-                <td class="text-slate-500 text-[11px]">{{ img.CreatedAt || 'N/A' }}</td>
-                <td class="text-right space-x-1">
-                  <button
-                    @click="runFromImage(img)"
-                    class="px-2 py-0.8 rounded bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 text-[11px] font-medium"
-                    title="Run Container from Image"
-                  >
-                    Run Container
-                  </button>
-                  <button
-                    @click="deleteImage(img)"
-                    :disabled="busy === img.ID"
-                    class="p-1 rounded text-rose-500 hover:text-rose-700 hover:bg-rose-50"
-                    title="Delete Image"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                  </button>
+              </tr>
+              <tr v-if="!filteredCloudImages.length">
+                <td colspan="5" class="text-center text-slate-400 py-8">No image matches the search.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== LOCAL IMAGE ===================== -->
+    <div v-else-if="activeTab === 'local'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">Local image</h2>
+            <span class="text-[10px] text-slate-500">{{ images.length }} image{{ images.length === 1 ? '' : 's' }}</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative">
+              <Search class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input v-model="imageSearch" placeholder="Filter images" class="np-input w-48 !py-1 pl-7" />
+            </div>
+            <button class="np-btn-secondary" @click="openBuildImage">Build</button>
+            <button class="np-btn-secondary" @click="openImportImage">Import</button>
+            <button
+              class="np-btn-secondary text-rose-700 hover:bg-rose-50"
+              :disabled="!selectedImages.length || busy === 'batch_images'"
+              @click="batchDeleteImages"
+            >
+              <Trash2 class="w-3.5 h-3.5" /> Batch delete ({{ selectedImages.length }})
+            </button>
+            <button class="np-btn-primary" @click="openPullImage">
+              <Download class="w-3.5 h-3.5" /> Pull image
+            </button>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[900px]">
+            <thead>
+              <tr>
+                <th class="w-8"><input type="checkbox" :checked="allImagesSelected" @change="toggleAllImages" /></th>
+                <th>ID</th>
+                <th>Name</th>
+                <th>Size</th>
+                <th>Create time</th>
+                <th>Containers using image</th>
+                <th class="text-right">Operate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="img in filteredImages" :key="img.id" class="hover:bg-slate-50/80">
+                <td><input v-model="selectedImages" type="checkbox" :value="img.id" /></td>
+                <td class="font-mono text-[10px] text-slate-500">{{ img.id }}</td>
+                <td class="font-semibold text-slate-900 font-mono text-[11px]">{{ img.name }}</td>
+                <td class="text-[11px] text-slate-700">{{ img.size || '-' }}</td>
+                <td class="text-[10px] text-slate-500">{{ img.created || '-' }}</td>
+                <td class="text-[11px] text-slate-600">{{ img.containers || '0' }}</td>
+                <td class="text-right">
+                  <div class="flex items-center justify-end gap-1">
+                    <button class="np-btn-secondary !py-1" @click="openCreateContainer(img.name)">Create Container</button>
+                    <button class="p-1 rounded text-rose-500 hover:bg-rose-50" title="Delete" @click="removeImage(img)">
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="!filteredImages.length">
-                <td colspan="6" class="text-center text-slate-400 py-6">No images downloaded yet.</td>
+                <td colspan="7" class="text-center text-slate-400 py-8">No local image found.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== DOCKER COMPOSE ===================== -->
+    <div v-else-if="activeTab === 'compose'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between">
+          <h2 class="text-xs font-bold text-slate-800">Docker Compose Projects</h2>
+          <span class="text-[10px] text-slate-500">{{ composeProjects.length }} project{{ composeProjects.length === 1 ? '' : 's' }}</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[720px]">
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th>Services</th>
+                <th>Containers</th>
+                <th>Running</th>
+                <th>Working directory</th>
+                <th class="text-right">Operate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="project in composeProjects" :key="project.name" class="hover:bg-slate-50/80">
+                <td class="font-semibold text-slate-900">{{ project.name }}</td>
+                <td>
+                  <div class="flex flex-wrap gap-1">
+                    <span
+                      v-for="service in project.services"
+                      :key="service.name"
+                      class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700"
+                    >{{ service.name }} ({{ service.state }})</span>
+                  </div>
+                </td>
+                <td class="text-[11px]">{{ project.containers }}</td>
+                <td class="text-[11px] text-emerald-600 font-semibold">{{ project.running }}</td>
+                <td class="font-mono text-[10px] text-slate-500">{{ project.working_dir || '-' }}</td>
+                <td class="text-right">
+                  <button class="np-btn-secondary !py-1 text-rose-700 hover:bg-rose-50" @click="teardownCompose(project.name)">
+                    Tear down
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!composeProjects.length">
+                <td colspan="6" class="text-center text-slate-400 py-8">No compose project found.</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- SECTION: VOLUMES & STORAGE -->
-      <div v-else-if="activeSection === 'volumes'" class="space-y-4">
+      <div class="np-card p-4 space-y-3">
         <div class="flex items-center justify-between">
           <div>
-            <h2 class="text-xs font-bold text-slate-900">Persistent Storage Volumes</h2>
-            <p class="text-[10px] text-slate-500">Manage persistent data volumes mapped into containers.</p>
+            <h3 class="text-xs font-bold text-slate-900">Create a compose project</h3>
+            <p class="text-[10px] text-slate-500">The file is written to the directory of the project below /var/www/compose.</p>
           </div>
-          <button @click="showCreateVolumeModal = true" class="np-btn-primary">+ Create Volume</button>
+          <div class="flex gap-2">
+            <button class="np-btn-secondary !py-1" @click="loadComposeSample('nginx_redis')">Nginx + Redis</button>
+            <button class="np-btn-secondary !py-1" @click="loadComposeSample('wordpress')">WordPress + MySQL</button>
+          </div>
         </div>
+        <input v-model="composeProject" placeholder="Project name" class="np-input" />
+        <textarea
+          v-model="composeYaml"
+          rows="12"
+          class="w-full p-3 rounded border border-slate-300 bg-slate-950 text-emerald-400 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500"
+          placeholder="services:&#10;  web:&#10;    image: nginx:alpine"
+        ></textarea>
+        <div class="flex items-center justify-between">
+          <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+            <input v-model="composeRemoveVolumes" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
+            Remove the named volumes on teardown
+          </label>
+          <button class="np-btn-primary" :disabled="busy === 'compose' || !composeProject || !composeYaml" @click="deployCompose">
+            <RotateCw :class="{ 'animate-spin': busy === 'compose' }" class="w-3.5 h-3.5" /> Deploy
+          </button>
+        </div>
+        <pre v-if="composeOutput" class="p-3 rounded bg-slate-950 text-emerald-400 font-mono text-[10px] whitespace-pre-wrap max-h-48 overflow-y-auto">{{ composeOutput }}</pre>
+      </div>
+    </div>
 
-        <div class="rounded border border-slate-200 overflow-hidden">
-          <table class="np-table">
+    <!-- ===================== NETWORK ===================== -->
+    <div v-else-if="activeTab === 'network'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <h2 class="text-xs font-bold text-slate-800">Network</h2>
+          <button class="np-btn-primary" @click="showCreateNetworkModal = true">
+            <Plus class="w-3.5 h-3.5" /> Create network
+          </button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[980px]">
             <thead>
               <tr>
-                <th>Volume Name</th>
+                <th>Name</th>
                 <th>Driver</th>
-                <th>Scope</th>
-                <th>Mountpoint Path</th>
-                <th class="text-right">Actions</th>
+                <th>IPv4</th>
+                <th>IPv4 gateway</th>
+                <th>IPv6</th>
+                <th>IPv6 gateway</th>
+                <th>Tag</th>
+                <th>Create time</th>
+                <th class="text-right">Operate</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="v in volumes" :key="v.Name">
-                <td class="font-bold text-slate-900 font-mono flex items-center gap-1.5">
-                  <HardDrive class="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>{{ v.Name }}</span>
-                </td>
-                <td><span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">{{ v.Driver || 'local' }}</span></td>
-                <td><span class="text-slate-600 text-[11px]">{{ v.Scope || 'local' }}</span></td>
-                <td class="font-mono text-[10px] text-slate-500 truncate max-w-xs">{{ v.Mountpoint || 'Default' }}</td>
+              <tr v-for="net in networks" :key="net.id || net.name" class="hover:bg-slate-50/80">
+                <td class="font-semibold text-slate-900">{{ net.name }}</td>
+                <td><span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">{{ net.driver }}</span></td>
+                <td class="font-mono text-[10px] text-slate-600">{{ net.ipv4 || '-' }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ net.ipv4_gateway || '-' }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ net.ipv6 || '-' }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ net.ipv6_gateway || '-' }}</td>
+                <td class="text-[10px] text-slate-500">{{ net.tag || '-' }}</td>
+                <td class="text-[10px] text-slate-500">{{ net.created || '-' }}</td>
                 <td class="text-right">
                   <button
-                    @click="deleteVolume(v.Name)"
-                    :disabled="busy === v.Name"
-                    class="p-1 rounded text-rose-500 hover:text-rose-700 hover:bg-rose-50"
-                    title="Delete Volume"
-                  >
+                    v-if="!['bridge', 'host', 'none'].includes(net.name)"
+                    class="p-1 rounded text-rose-500 hover:bg-rose-50"
+                    title="Delete" @click="removeNetwork(net.name)"
+                  ><Trash2 class="w-3.5 h-3.5" /></button>
+                  <span v-else class="text-slate-400 text-[10px] italic">System</span>
+                </td>
+              </tr>
+              <tr v-if="!networks.length">
+                <td colspan="9" class="text-center text-slate-400 py-8">No network found.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== VOLUME ===================== -->
+    <div v-else-if="activeTab === 'volume'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">Volume</h2>
+            <span class="text-[10px] text-slate-500">{{ volumes.length }} volume{{ volumes.length === 1 ? '' : 's' }}</span>
+          </div>
+          <button class="np-btn-primary" @click="showCreateVolumeModal = true">
+            <Plus class="w-3.5 h-3.5" /> Create volume
+          </button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[820px]">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Driver</th>
+                <th>Scope</th>
+                <th>Mountpoint</th>
+                <th>Create time</th>
+                <th class="text-right">Operate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="vol in volumes" :key="vol.name" class="hover:bg-slate-50/80">
+                <td class="font-semibold text-slate-900 font-mono text-[11px]">{{ vol.name }}</td>
+                <td><span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">{{ vol.driver }}</span></td>
+                <td class="text-[11px]">{{ vol.scope || '-' }}</td>
+                <td class="font-mono text-[10px] text-slate-500">{{ vol.mountpoint || '-' }}</td>
+                <td class="text-[10px] text-slate-500">{{ vol.created || '-' }}</td>
+                <td class="text-right">
+                  <button class="p-1 rounded text-rose-500 hover:bg-rose-50" title="Delete" @click="removeVolume(vol.name)">
                     <Trash2 class="w-3.5 h-3.5" />
                   </button>
                 </td>
               </tr>
               <tr v-if="!volumes.length">
-                <td colspan="5" class="text-center text-slate-400 py-6">No Docker volumes found.</td>
+                <td colspan="6" class="text-center text-slate-400 py-8">No volume found.</td>
               </tr>
             </tbody>
           </table>
-        </div>
-      </div>
-
-      <!-- SECTION: NETWORKS -->
-      <div v-else-if="activeSection === 'networks'" class="space-y-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="text-xs font-bold text-slate-900">Virtual Networks</h2>
-            <p class="text-[10px] text-slate-500">Manage isolated container networks and bridges.</p>
-          </div>
-          <button @click="showCreateNetworkModal = true" class="np-btn-primary">+ Create Network</button>
-        </div>
-
-        <div class="rounded border border-slate-200 overflow-hidden">
-          <table class="np-table">
-            <thead>
-              <tr>
-                <th>Network Name</th>
-                <th>Network ID</th>
-                <th>Driver</th>
-                <th>Scope</th>
-                <th class="text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="net in networks" :key="net.ID || net.Name">
-                <td class="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Network class="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                  <span>{{ net.Name }}</span>
-                </td>
-                <td class="font-mono text-[10px] text-slate-500">{{ formatShortId(net.ID) }}</td>
-                <td>
-                  <span class="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 font-mono text-[10px] border border-purple-200/50">
-                    {{ net.Driver }}
-                  </span>
-                </td>
-                <td class="text-slate-600 text-[11px]">{{ net.Scope }}</td>
-                <td class="text-right">
-                  <button
-                    v-if="!['bridge', 'host', 'none'].includes(net.Name)"
-                    @click="deleteNetwork(net.Name)"
-                    :disabled="busy === net.Name"
-                    class="p-1 rounded text-rose-500 hover:text-rose-700 hover:bg-rose-50"
-                    title="Delete Network"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                  </button>
-                  <span v-else class="text-slate-400 text-[10px] italic">System</span>
-                </td>
-              </tr>
-              <tr v-if="!networks.length">
-                <td colspan="5" class="text-center text-slate-400 py-6">No networks found.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- SECTION: 1-CLICK APP TEMPLATES -->
-      <div v-else-if="activeSection === 'templates'" class="space-y-4">
-        <!-- Category Filter -->
-        <div class="flex flex-wrap items-center gap-1.5 pb-1 border-b border-slate-200">
-          <button
-            v-for="cat in templateCategories"
-            :key="cat"
-            @click="templateCategory = cat"
-            :class="templateCategory === cat ? 'bg-blue-600 text-white font-semibold' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'"
-            class="px-2.5 py-1 rounded-full text-[11px] transition-colors"
-          >
-            {{ cat }}
-          </button>
-        </div>
-
-        <!-- Templates Grid -->
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          <div
-            v-for="tmpl in filteredTemplates"
-            :key="tmpl.id"
-            class="rounded-lg border border-slate-200 hover:border-blue-400 bg-white p-4 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between"
-          >
-            <div>
-              <div class="flex items-start justify-between gap-2 mb-2">
-                <div class="flex items-center gap-2">
-                  <div class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 border border-blue-200 flex items-center justify-center font-bold">
-                    <component :is="getTemplateIcon(tmpl.icon)" class="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 class="font-bold text-xs text-slate-900 leading-tight">{{ tmpl.name }}</h3>
-                    <span class="text-[10px] text-slate-500">{{ tmpl.category }}</span>
-                  </div>
-                </div>
-                <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[9px] font-mono font-medium">
-                  {{ (tmpl.default_ports && tmpl.default_ports[0]) || 'internal' }}
-                </span>
-              </div>
-              <p class="text-[11px] text-slate-600 mb-3 leading-relaxed">{{ tmpl.description }}</p>
-              <div class="font-mono text-[10px] text-slate-500 bg-slate-50 p-1.5 rounded border border-slate-100 mb-3 truncate">
-                Image: <strong class="text-slate-800">{{ tmpl.image }}</strong>
-              </div>
-            </div>
-
-            <button
-              @click="openDeployTemplate(tmpl)"
-              class="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs transition-colors shadow-2xs"
-            >
-              <Sparkles class="w-3.5 h-3.5" />
-              <span>1-Click Deploy</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- SECTION: DOCKER COMPOSE -->
-      <div v-else-if="activeSection === 'compose'" class="space-y-4">
-        <div class="rounded border border-slate-200 p-4 space-y-3">
-          <div class="flex items-center justify-between">
-            <div>
-              <h2 class="text-xs font-bold text-slate-900">Docker Compose / Multi-Container Stacks</h2>
-              <p class="text-[10px] text-slate-500">Deploy declarative multi-container environments using docker-compose.yml specifications.</p>
-            </div>
-            <div class="flex items-center gap-2">
-              <button @click="loadComposeSample('nginx_redis')" class="np-btn-secondary text-[10px] py-1">Load Nginx + Redis</button>
-              <button @click="loadComposeSample('wordpress')" class="np-btn-secondary text-[10px] py-1">Load WordPress + MySQL</button>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label class="block text-[10px] font-semibold text-slate-700 mb-1">Stack / Project Name</label>
-              <input v-model="composeProject" type="text" placeholder="e.g. my-app-stack" class="np-input w-full text-xs" />
-            </div>
-          </div>
-
-          <div>
-            <label class="block text-[10px] font-semibold text-slate-700 mb-1">docker-compose.yml Configuration</label>
-            <textarea
-              v-model="composeYaml"
-              rows="12"
-              class="font-mono text-xs w-full p-3 rounded border border-slate-300 bg-slate-950 text-emerald-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
-              placeholder="version: '3.8'&#10;services:&#10;  ..."
-            ></textarea>
-          </div>
-
-          <div class="flex items-center justify-between pt-2">
-            <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
-              <input v-model="composeRemoveVolumes" type="checkbox" class="rounded border-slate-300 text-blue-600" />
-              <span>Remove named volumes on teardown</span>
-            </label>
-            <div class="space-x-2">
-              <button
-                @click="teardownCompose"
-                :disabled="busy === 'compose_down' || !composeProject"
-                class="np-btn-secondary text-rose-700 hover:bg-rose-50"
-              >
-                <span>Tear Down Stack</span>
-              </button>
-              <button
-                @click="deployCompose"
-                :disabled="busy === 'compose_deploy' || !composeProject || !composeYaml"
-                class="np-btn-primary"
-              >
-                <RotateCw :class="{ 'animate-spin': busy === 'compose_deploy' }" class="w-3.5 h-3.5" />
-                <span>Deploy Stack</span>
-              </button>
-            </div>
-          </div>
-
-          <div v-if="composeOutput" class="mt-3 p-3 rounded bg-slate-900 text-slate-100 font-mono text-[10px] whitespace-pre-wrap max-h-48 overflow-y-auto">
-            {{ composeOutput }}
-          </div>
-        </div>
-      </div>
-
-      <!-- SECTION: SYSTEM PRUNE & CLEANUP -->
-      <div v-else-if="activeSection === 'prune'" class="space-y-4">
-        <div class="rounded-lg border border-slate-200 p-4 space-y-4">
-          <div>
-            <h2 class="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-              <Trash2 class="w-4 h-4 text-rose-600" />
-              Docker System Cleanup & Prune
-            </h2>
-            <p class="text-[10px] text-slate-500 mt-0.5">Reclaim host storage disk space by pruning unused and stopped Docker resources.</p>
-          </div>
-
-          <!-- Disk usage breakdown -->
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div class="p-3 rounded border border-slate-200 bg-slate-50">
-              <div class="text-[10px] text-slate-500 font-medium">Images</div>
-              <div class="text-sm font-bold text-slate-900 mt-1">{{ images.length }} local images</div>
-            </div>
-            <div class="p-3 rounded border border-slate-200 bg-slate-50">
-              <div class="text-[10px] text-slate-500 font-medium">Stopped Containers</div>
-              <div class="text-sm font-bold text-slate-900 mt-1">{{ containers.length - runningCount }} stopped</div>
-            </div>
-            <div class="p-3 rounded border border-slate-200 bg-slate-50">
-              <div class="text-[10px] text-slate-500 font-medium">Volumes</div>
-              <div class="text-sm font-bold text-slate-900 mt-1">{{ volumes.length }} persistent</div>
-            </div>
-            <div class="p-3 rounded border border-slate-200 bg-slate-50">
-              <div class="text-[10px] text-slate-500 font-medium">Networks</div>
-              <div class="text-sm font-bold text-slate-900 mt-1">{{ networks.length }} networks</div>
-            </div>
-          </div>
-
-          <div class="space-y-2 border-t border-slate-200 pt-3">
-            <div class="font-semibold text-slate-800 text-xs">Cleanup Options</div>
-            <label class="flex items-center gap-2 text-slate-700 cursor-pointer">
-              <input v-model="pruneAllImages" type="checkbox" class="rounded border-slate-300 text-blue-600" />
-              <span>Prune all unused images (not just dangling ones) <code>--all</code></span>
-            </label>
-            <label class="flex items-center gap-2 text-slate-700 cursor-pointer">
-              <input v-model="pruneVolumes" type="checkbox" class="rounded border-slate-300 text-blue-600" />
-              <span>Prune all unused storage volumes <code>--volumes</code></span>
-            </label>
-          </div>
-
-          <div class="bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded text-[11px] flex items-center gap-2">
-            <AlertTriangle class="w-4 h-4 text-amber-600 shrink-0" />
-            <span>Pruning will permanently delete stopped containers, unused networks, and unreferenced cache layers.</span>
-          </div>
-
-          <div class="flex items-center justify-end">
-            <button
-              @click="runSystemPrune"
-              :disabled="busy === 'prune'"
-              class="np-btn-danger px-4 py-2"
-            >
-              <RotateCw :class="{ 'animate-spin': busy === 'prune' }" class="w-3.5 h-3.5" />
-              <span>{{ busy === 'prune' ? 'Pruning System...' : 'Run Docker System Prune' }}</span>
-            </button>
-          </div>
-
-          <div v-if="pruneOutput" class="p-3 rounded bg-slate-950 text-emerald-400 font-mono text-[10px] whitespace-pre-wrap max-h-48 overflow-y-auto">
-            {{ pruneOutput }}
-          </div>
         </div>
       </div>
     </div>
 
-    <!-- MODAL: DEPLOY CONTAINER -->
-    <div v-if="showDeployModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-xl max-h-[90vh] overflow-y-auto flex flex-col">
+    <!-- ===================== REPOSITORY ===================== -->
+    <div v-else-if="activeTab === 'repository'" class="space-y-3">
+      <div class="np-card overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-bold text-slate-800">Repository</h2>
+            <span class="text-[10px] text-slate-500">{{ registries.length }} configured</span>
+          </div>
+          <button class="np-btn-primary" @click="openRegistryEditor()">
+            <Plus class="w-3.5 h-3.5" /> Add repository
+          </button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="np-table min-w-[760px]">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Address</th>
+                <th>User</th>
+                <th>Password</th>
+                <th>Default</th>
+                <th class="text-right">Operate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="registry in registries" :key="registry.id" class="hover:bg-slate-50/80">
+                <td class="font-semibold text-slate-900">{{ registry.name }}</td>
+                <td class="font-mono text-[10px] text-slate-600">{{ registry.url }}</td>
+                <td class="text-[11px] text-slate-600">{{ registry.username || '-' }}</td>
+                <td class="text-[11px]">
+                  <span v-if="registry.has_password" class="text-emerald-600">Stored</span>
+                  <span v-else class="text-slate-400">-</span>
+                </td>
+                <td>
+                  <span v-if="registry.is_default" class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[10px] font-semibold">Default</span>
+                  <span v-else class="text-slate-400 text-[10px]">-</span>
+                </td>
+                <td class="text-right">
+                  <div class="flex items-center justify-end gap-1">
+                    <button class="p-1 rounded text-slate-600 hover:bg-slate-100" title="Edit" @click="openRegistryEditor(registry)">
+                      <Pencil class="w-3.5 h-3.5" />
+                    </button>
+                    <button class="p-1 rounded text-rose-500 hover:bg-rose-50" title="Delete" @click="removeRegistry(registry)">
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!registries.length">
+                <td colspan="6" class="text-center text-slate-400 py-8">No repository configured.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== SETTINGS ===================== -->
+    <div v-else-if="activeTab === 'settings'" class="space-y-3">
+      <div class="np-card p-4 space-y-3">
+        <div>
+          <h2 class="text-xs font-bold text-slate-900">Docker settings</h2>
+          <p class="text-[10px] text-slate-500">The defaults the panel uses for every container it creates.</p>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-[10px] font-semibold text-slate-700 mb-1">Default repository</label>
+            <input v-model="settingsForm.docker_default_registry" placeholder="registry-1.docker.io" class="np-input" />
+          </div>
+          <div>
+            <label class="block text-[10px] font-semibold text-slate-700 mb-1">Registry mirror</label>
+            <input v-model="settingsForm.docker_registry_mirror" placeholder="https://mirror.example.com" class="np-input" />
+          </div>
+          <div>
+            <label class="block text-[10px] font-semibold text-slate-700 mb-1">Size of a log file</label>
+            <input v-model="settingsForm.docker_log_max_size" placeholder="10m" class="np-input" />
+          </div>
+          <div>
+            <label class="block text-[10px] font-semibold text-slate-700 mb-1">Number of log files</label>
+            <input v-model="settingsForm.docker_log_max_file" placeholder="3" class="np-input" />
+          </div>
+          <div>
+            <label class="block text-[10px] font-semibold text-slate-700 mb-1">Reboot rule</label>
+            <select v-model="settingsForm.docker_default_restart_policy" class="np-input">
+              <option value="no">no</option>
+              <option value="always">always</option>
+              <option value="unless-stopped">unless-stopped</option>
+              <option value="on-failure">on-failure</option>
+            </select>
+          </div>
+        </div>
+        <div class="flex justify-end">
+          <button class="np-btn-primary" :disabled="busy === 'settings'" @click="saveSettings">
+            <RotateCw :class="{ 'animate-spin': busy === 'settings' }" class="w-3.5 h-3.5" /> Save
+          </button>
+        </div>
+      </div>
+
+      <div class="np-card p-4 space-y-3">
+        <div>
+          <h2 class="text-xs font-bold text-slate-900">System cleanup</h2>
+          <p class="text-[10px] text-slate-500">Remove the stopped containers, the unused images and the unused networks of the host.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+            <input v-model="pruneAllImages" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
+            Every unused image
+          </label>
+          <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+            <input v-model="pruneVolumes" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
+            Every unused volume
+          </label>
+          <button class="np-btn-danger ml-auto" :disabled="busy === 'prune'" @click="runPrune">
+            <Trash2 class="w-3.5 h-3.5" /> Clean up
+          </button>
+        </div>
+        <pre v-if="pruneOutput" class="p-3 rounded bg-slate-950 text-emerald-400 font-mono text-[10px] whitespace-pre-wrap max-h-40 overflow-y-auto">{{ pruneOutput }}</pre>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: create container ===================== -->
+    <div v-if="showCreateModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-3xl max-h-[90vh] overflow-y-auto flex flex-col">
         <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
           <div class="font-bold text-slate-900 text-sm flex items-center gap-2">
-            <Box class="w-4 h-4 text-blue-600" />
-            <span>Deploy Docker Container</span>
+            <Box class="w-4 h-4 text-emerald-600" />
+            <span>Create Container</span>
           </div>
-          <button @click="showDeployModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+          <button @click="showCreateModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+
+        <div class="px-5 pt-3">
+          <div class="flex items-center gap-1 border-b border-slate-200">
+            <button
+              v-for="mode in createModes"
+              :key="mode.key"
+              @click="createMode = mode.key"
+              :class="createMode === mode.key
+                ? 'border-emerald-600 text-emerald-700'
+                : 'border-transparent text-slate-500 hover:text-slate-800'"
+              class="px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors"
+            >{{ mode.label }}</button>
+          </div>
         </div>
 
         <div class="p-5 space-y-3.5 text-xs">
-          <div>
-            <label class="block font-semibold text-slate-700 mb-1">Docker Image <span class="text-rose-500">*</span></label>
-            <input v-model="deployForm.image" type="text" placeholder="e.g. nginx:alpine or redis:7-alpine" class="np-input w-full" />
+          <!-- The command of the container -->
+          <div v-if="createMode === 'command'">
+            <label class="block font-semibold text-slate-700 mb-1">Command</label>
+            <textarea
+              v-model="createForm.command"
+              rows="4"
+              class="w-full p-2.5 rounded border border-slate-300 bg-slate-950 text-emerald-400 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              placeholder="docker run -d --name web -p 8080:80 nginx:alpine"
+            ></textarea>
+            <p class="text-[10px] text-slate-500 mt-1">
+              The command is read by the panel: the image, the name, the ports and the volumes of the command are used for the container.
+            </p>
             <div class="flex flex-wrap gap-1 mt-1.5">
               <button
-                v-for="sug in ['nginx:alpine', 'redis:7-alpine', 'postgres:16-alpine', 'node:20-alpine']"
-                :key="sug"
-                @click="deployForm.image = sug"
+                v-for="sample in commandSamples"
+                :key="sample"
                 class="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 font-mono text-[9px]"
-              >
-                {{ sug }}
-              </button>
+                @click="createForm.command = sample"
+              >{{ sample }}</button>
             </div>
           </div>
 
-          <div class="grid grid-cols-2 gap-3">
+          <!-- The arrangement of the container -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Container Name (optional)</label>
-              <input v-model="deployForm.name" type="text" placeholder="e.g. my-web-app" class="np-input w-full" />
+              <label class="block font-semibold text-slate-700 mb-1">Image <span class="text-rose-500">*</span></label>
+              <input v-model="createForm.image" placeholder="nginx:alpine" class="np-input font-mono" />
             </div>
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Restart Policy</label>
-              <select v-model="deployForm.restart_policy" class="np-input w-full">
-                <option value="unless-stopped">unless-stopped (Recommended)</option>
+              <label class="block font-semibold text-slate-700 mb-1">Name</label>
+              <input v-model="createForm.name" placeholder="my-web-app" class="np-input font-mono" />
+            </div>
+          </div>
+
+          <!-- The ports -->
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="font-semibold text-slate-700">Port (Host → Container)</label>
+              <button class="text-emerald-600 hover:underline text-[10px]" @click="addPort">+ Add</button>
+            </div>
+            <div class="space-y-1.5">
+              <div v-for="(port, idx) in createForm.ports" :key="idx" class="flex items-center gap-2">
+                <input v-model="port.host" placeholder="8080" class="np-input flex-1 font-mono" />
+                <span class="text-slate-400">→</span>
+                <input v-model="port.container" placeholder="80" class="np-input flex-1 font-mono" />
+                <select v-model="port.protocol" class="np-input w-20">
+                  <option value="tcp">tcp</option>
+                  <option value="udp">udp</option>
+                </select>
+                <button class="text-rose-500 hover:text-rose-700 p-1" @click="createForm.ports.splice(idx, 1)"><X class="w-3.5 h-3.5" /></button>
+              </div>
+              <div v-if="!createForm.ports.length" class="text-[10px] text-slate-400 italic">No port published.</div>
+            </div>
+          </div>
+
+          <!-- The environment -->
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="font-semibold text-slate-700">Environment</label>
+              <button class="text-emerald-600 hover:underline text-[10px]" @click="addEnv">+ Add</button>
+            </div>
+            <div class="space-y-1.5">
+              <div v-for="(item, idx) in createForm.envs" :key="idx" class="flex items-center gap-2">
+                <input v-model="item.key" placeholder="KEY" class="np-input flex-1 font-mono" />
+                <span>=</span>
+                <input v-model="item.value" placeholder="VALUE" class="np-input flex-1" />
+                <button class="text-rose-500 hover:text-rose-700 p-1" @click="createForm.envs.splice(idx, 1)"><X class="w-3.5 h-3.5" /></button>
+              </div>
+              <div v-if="!createForm.envs.length" class="text-[10px] text-slate-400 italic">No environment variable.</div>
+            </div>
+          </div>
+
+          <!-- The volumes -->
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="font-semibold text-slate-700">Volume (Source → Target)</label>
+              <button class="text-emerald-600 hover:underline text-[10px]" @click="addVolume">+ Add</button>
+            </div>
+            <div class="space-y-1.5">
+              <div v-for="(item, idx) in createForm.volumes" :key="idx" class="flex items-center gap-2">
+                <input v-model="item.source" placeholder="app_data or /var/www/data" class="np-input flex-1 font-mono" />
+                <span class="text-slate-400">→</span>
+                <input v-model="item.target" placeholder="/var/lib/app" class="np-input flex-1 font-mono" />
+                <button class="text-rose-500 hover:text-rose-700 p-1" @click="createForm.volumes.splice(idx, 1)"><X class="w-3.5 h-3.5" /></button>
+              </div>
+              <div v-if="!createForm.volumes.length" class="text-[10px] text-slate-400 italic">No volume mounted.</div>
+            </div>
+          </div>
+
+          <!-- The reboot rule -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Reboot rule</label>
+              <select v-model="createForm.restart_policy" class="np-input">
+                <option value="unless-stopped">unless-stopped</option>
                 <option value="always">always</option>
                 <option value="on-failure">on-failure</option>
                 <option value="no">no</option>
               </select>
             </div>
-          </div>
-
-          <!-- Port Mappings -->
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label class="font-semibold text-slate-700">Port Mappings (Host : Container)</label>
-              <button @click="addPortMapping" class="text-blue-600 hover:underline text-[10px]">+ Add Port</button>
-            </div>
-            <div class="space-y-1.5">
-              <div v-for="(p, idx) in deployForm.ports" :key="idx" class="flex items-center gap-2">
-                <input v-model="p.host" type="text" placeholder="Host Port (e.g. 8080)" class="np-input flex-1" />
-                <span>:</span>
-                <input v-model="p.container" type="text" placeholder="Container Port (e.g. 80)" class="np-input flex-1" />
-                <button @click="deployForm.ports.splice(idx, 1)" class="text-rose-500 hover:text-rose-700 p-1"><X class="w-3.5 h-3.5" /></button>
-              </div>
-              <div v-if="!deployForm.ports.length" class="text-[10px] text-slate-400 italic">No custom port mappings configured.</div>
-            </div>
-          </div>
-
-          <!-- Environment Variables -->
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label class="font-semibold text-slate-700">Environment Variables</label>
-              <button @click="addEnvVar" class="text-blue-600 hover:underline text-[10px]">+ Add Env</button>
-            </div>
-            <div class="space-y-1.5">
-              <div v-for="(e, idx) in deployForm.envs" :key="idx" class="flex items-center gap-2">
-                <input v-model="e.key" type="text" placeholder="KEY (e.g. MYSQL_ROOT_PASSWORD)" class="np-input flex-1 font-mono text-[11px]" />
-                <span>=</span>
-                <input v-model="e.value" type="text" placeholder="VALUE" class="np-input flex-1" />
-                <button @click="deployForm.envs.splice(idx, 1)" class="text-rose-500 hover:text-rose-700 p-1"><X class="w-3.5 h-3.5" /></button>
-              </div>
-              <div v-if="!deployForm.envs.length" class="text-[10px] text-slate-400 italic">No environment variables.</div>
-            </div>
-          </div>
-
-          <!-- Volume Mounts -->
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label class="font-semibold text-slate-700">Volume Mounts (Host Path / Volume Name : Container Path)</label>
-              <button @click="addVolumeMount" class="text-blue-600 hover:underline text-[10px]">+ Add Volume</button>
-            </div>
-            <div class="space-y-1.5">
-              <div v-for="(v, idx) in deployForm.volumes" :key="idx" class="flex items-center gap-2">
-                <input v-model="v.host" type="text" placeholder="Host Path or Volume Name (e.g. app_data)" class="np-input flex-1 font-mono text-[11px]" />
-                <span>:</span>
-                <input v-model="v.container" type="text" placeholder="Container Path (e.g. /data)" class="np-input flex-1 font-mono text-[11px]" />
-                <button @click="deployForm.volumes.splice(idx, 1)" class="text-rose-500 hover:text-rose-700 p-1"><X class="w-3.5 h-3.5" /></button>
-              </div>
-              <div v-if="!deployForm.volumes.length" class="text-[10px] text-slate-400 italic">No persistent volume mounts.</div>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="block font-semibold text-slate-700 mb-1">Memory Limit (optional)</label>
-              <input v-model="deployForm.memory_limit" type="text" placeholder="e.g. 512m or 1g" class="np-input w-full" />
-            </div>
-            <div>
-              <label class="block font-semibold text-slate-700 mb-1">Command / Entrypoint Override</label>
-              <input v-model="deployForm.command" type="text" placeholder="optional custom command" class="np-input w-full" />
+              <label class="block font-semibold text-slate-700 mb-1">Network</label>
+              <select v-model="createForm.network" class="np-input">
+                <option value="">Default</option>
+                <option v-for="net in networks" :key="net.name" :value="net.name">{{ net.name }}</option>
+              </select>
             </div>
           </div>
+
+          <!-- The more configuration -->
+          <details class="border border-slate-200 rounded p-2.5">
+            <summary class="cursor-pointer text-[11px] font-semibold text-slate-700 select-none">More configuration</summary>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2.5">
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Entrypoint</label>
+                <input v-model="createForm.entrypoint" placeholder="/entrypoint.sh" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Working directory</label>
+                <input v-model="createForm.working_dir" placeholder="/app" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">User</label>
+                <input v-model="createForm.user" placeholder="www-data" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Hostname</label>
+                <input v-model="createForm.hostname" placeholder="web" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Memory limit</label>
+                <input v-model="createForm.memory_limit" placeholder="512m" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">CPUs</label>
+                <input v-model="createForm.cpus" placeholder="1.5" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Log driver</label>
+                <select v-model="createForm.log_driver" class="np-input">
+                  <option value="">Default</option>
+                  <option value="json-file">json-file</option>
+                  <option value="local">local</option>
+                  <option value="journald">journald</option>
+                  <option value="syslog">syslog</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Size of a log file</label>
+                <input v-model="createForm.log_max_size" placeholder="10m" class="np-input font-mono" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Number of log files</label>
+                <input v-model="createForm.log_max_file" placeholder="3" class="np-input font-mono" />
+              </div>
+              <div class="md:col-span-2">
+                <label class="block font-semibold text-slate-700 mb-1">Note</label>
+                <input v-model="createForm.note" placeholder="What this container does" class="np-input" />
+              </div>
+              <label class="md:col-span-2 flex items-center gap-2 text-slate-700 cursor-pointer">
+                <input v-model="createForm.privileged" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
+                Give the container the privileges of the host
+              </label>
+            </div>
+          </details>
         </div>
 
         <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-          <button @click="showDeployModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="submitDeployContainer" :disabled="busy === 'deploy' || !deployForm.image" class="np-btn-primary">
-            <RotateCw :class="{ 'animate-spin': busy === 'deploy' }" class="w-3.5 h-3.5" />
-            <span>Deploy & Start</span>
+          <button class="np-btn-secondary" @click="showCreateModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'create' || !createForm.image" @click="submitCreateContainer">
+            <RotateCw :class="{ 'animate-spin': busy === 'create' }" class="w-3.5 h-3.5" /> Create
           </button>
         </div>
       </div>
     </div>
 
-    <!-- MODAL: PULL IMAGE -->
-    <div v-if="showPullModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-md flex flex-col">
-        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
-          <div class="font-bold text-slate-900 text-sm flex items-center gap-2">
-            <Download class="w-4 h-4 text-blue-600" />
-            <span>Pull Docker Image</span>
-          </div>
-          <button @click="showPullModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
-        </div>
-
-        <div class="p-5 space-y-3 text-xs">
-          <div>
-            <label class="block font-semibold text-slate-700 mb-1">Image Reference (with tag)</label>
-            <input v-model="pullImageRef" type="text" placeholder="e.g. redis:7-alpine or nginx:alpine" class="np-input w-full font-mono" />
-          </div>
-
-          <div>
-            <span class="text-[10px] text-slate-500 font-semibold block mb-1">Suggested Images:</span>
-            <div class="flex flex-wrap gap-1">
-              <button
-                v-for="s in popularPullChips"
-                :key="s"
-                @click="pullImageRef = s"
-                class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 font-mono text-[10px] text-slate-700"
-              >
-                {{ s }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-          <button @click="showPullModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="submitPullImage" :disabled="busy === 'pull' || !pullImageRef" class="np-btn-primary">
-            <RotateCw :class="{ 'animate-spin': busy === 'pull' }" class="w-3.5 h-3.5" />
-            <span>{{ busy === 'pull' ? 'Pulling Image...' : 'Pull Image' }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL: LIVE CONTAINER LOGS -->
-    <div v-if="showLogsModal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div class="bg-slate-950 text-slate-100 rounded-lg border border-slate-800 shadow-2xl w-full max-w-4xl max-h-[85vh] flex flex-col">
-        <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <Terminal class="w-4 h-4 text-emerald-400" />
-            <span class="font-bold text-xs">Container Logs: <strong class="text-emerald-400 font-mono">{{ selectedContainer?.Names }}</strong></span>
-            <span class="font-mono text-[10px] text-slate-400">({{ (selectedContainer?.ID || '').slice(0, 12) }})</span>
-          </div>
-
-          <div class="flex items-center gap-2 text-xs">
-            <!-- Line Selector -->
-            <select v-model="logTailCount" @change="refreshLogs" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none">
-              <option :value="50">50 lines</option>
-              <option :value="100">100 lines</option>
-              <option :value="250">250 lines</option>
-              <option :value="500">500 lines</option>
-              <option :value="1000">1000 lines</option>
-            </select>
-
-            <button
-              @click="toggleLogsAutoRefresh"
-              :class="logsAutoRefresh ? 'bg-emerald-600/30 text-emerald-300 border-emerald-500' : 'bg-slate-900 text-slate-400 border-slate-700'"
-              class="px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1"
-            >
-              <span class="w-1.5 h-1.5 rounded-full" :class="logsAutoRefresh ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'"></span>
-              <span>Auto (3s)</span>
-            </button>
-
-            <button @click="refreshLogs" :disabled="logsLoading" class="p-1 rounded bg-slate-900 text-slate-300 hover:text-white" title="Refresh Now">
-              <RefreshCw :class="{ 'animate-spin': logsLoading }" class="w-3.5 h-3.5" />
-            </button>
-
-            <button @click="copyText(activeLogsContent)" class="p-1 rounded bg-slate-900 text-slate-300 hover:text-white" title="Copy to Clipboard">
-              <Copy class="w-3.5 h-3.5" />
-            </button>
-
-            <button @click="showLogsModal = false" class="text-slate-400 hover:text-white ml-2"><X class="w-4 h-4" /></button>
-          </div>
-        </div>
-
-        <!-- Logs output area -->
-        <div class="p-4 flex-1 overflow-y-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap select-text bg-slate-950 text-slate-200">
-          <div v-if="activeLogsContent">{{ activeLogsContent }}</div>
-          <div v-else-if="logsLoading" class="text-slate-500 italic">Streaming logs from Docker daemon...</div>
-          <div v-else class="text-slate-500 italic">No log entries found for this container.</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL: EXEC COMMAND IN CONTAINER -->
-    <div v-if="showExecModal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div class="bg-slate-950 text-slate-100 rounded-lg border border-slate-800 shadow-2xl w-full max-w-2xl flex flex-col">
-        <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <Cpu class="w-4 h-4 text-purple-400" />
-            <span class="font-bold text-xs">Execute inside: <strong class="text-purple-400 font-mono">{{ selectedContainer?.Names }}</strong></span>
-          </div>
-          <button @click="showExecModal = false" class="text-slate-400 hover:text-white"><X class="w-4 h-4" /></button>
-        </div>
-
-        <div class="p-4 space-y-3">
-          <div class="flex gap-2">
-            <input
-              v-model="execCommand"
-              @keydown.enter="runExec"
-              type="text"
-              placeholder="e.g. uptime, ls -la /app, env, df -h"
-              class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-1.5 font-mono text-xs text-white focus:outline-none focus:ring-1 focus:ring-purple-500"
-            />
-            <button @click="runExec" :disabled="execLoading || !execCommand" class="px-3 py-1.5 rounded bg-purple-600 hover:bg-purple-700 text-white font-medium text-xs">
-              {{ execLoading ? 'Running...' : 'Execute' }}
-            </button>
-          </div>
-
-          <div class="flex flex-wrap gap-1">
-            <button
-              v-for="cmd in ['uptime', 'uname -a', 'env', 'df -h', 'ps aux', 'cat /etc/os-release']"
-              :key="cmd"
-              @click="execCommand = cmd; runExec()"
-              class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 font-mono text-[10px] border border-slate-800"
-            >
-              {{ cmd }}
-            </button>
-          </div>
-
-          <div class="p-3 rounded bg-slate-900 border border-slate-800 font-mono text-[11px] min-h-[160px] max-h-72 overflow-y-auto whitespace-pre-wrap text-emerald-400">
-            <div v-if="execOutput">{{ execOutput }}</div>
-            <div v-else-if="execLoading" class="text-slate-500 italic">Executing command inside container...</div>
-            <div v-else class="text-slate-600 italic">Enter a command above and click Execute.</div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL: INSPECT CONTAINER -->
-    <div v-if="showInspectModal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div class="bg-white rounded-lg border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col">
-        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
-          <div class="font-bold text-slate-900 text-sm flex items-center gap-2">
-            <Eye class="w-4 h-4 text-blue-600" />
-            <span>Inspect: <strong class="font-mono text-blue-600">{{ selectedContainer?.Names }}</strong></span>
-          </div>
-          <div class="flex items-center gap-2">
-            <button @click="copyText(JSON.stringify(inspectData, null, 2))" class="np-btn-secondary text-xs py-1">
-              <Copy class="w-3 h-3" />
-              <span>Copy JSON</span>
-            </button>
-            <button @click="showInspectModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
-          </div>
-        </div>
-
-        <div class="p-4 flex-1 overflow-y-auto font-mono text-[10px] bg-slate-950 text-emerald-400 rounded-b">
-          <pre>{{ JSON.stringify(inspectData, null, 2) }}</pre>
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL: 1-CLICK DEPLOY TEMPLATE -->
-    <div v-if="showDeployTemplateModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+    <!-- ===================== MODAL: install application ===================== -->
+    <div v-if="showInstallAppModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
       <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-lg flex flex-col">
         <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
           <div class="font-bold text-slate-900 text-sm flex items-center gap-2">
-            <Sparkles class="w-4 h-4 text-blue-600" />
-            <span>Deploy {{ selectedTemplate?.name }}</span>
+            <Package class="w-4 h-4 text-emerald-600" />
+            <span>Install {{ selectedApp?.name }}</span>
           </div>
-          <button @click="showDeployTemplateModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+          <button @click="showInstallAppModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
         </div>
-
-        <div class="p-5 space-y-3.5 text-xs">
+        <div class="p-5 space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Container Name</label>
-            <input v-model="templateForm.name" type="text" class="np-input w-full font-mono text-xs" />
+            <label class="block font-semibold text-slate-700 mb-1">Name of the container</label>
+            <input v-model="installForm.name" class="np-input font-mono" />
           </div>
-
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Port Mapping (Host : Container)</label>
-            <input v-model="templateForm.port" type="text" class="np-input w-full font-mono text-xs" />
+            <label class="block font-semibold text-slate-700 mb-1">Port (one per line, Host → Container)</label>
+            <textarea v-model="installForm.ports" rows="3" class="np-input font-mono"></textarea>
           </div>
-
-          <!-- Customizable Environment Variables -->
-          <div v-if="Object.keys(templateForm.env).length" class="space-y-2">
-            <label class="block font-semibold text-slate-700">Environment Configuration</label>
-            <div v-for="(val, k) in templateForm.env" :key="k">
-              <label class="block text-[10px] font-mono text-slate-500">{{ k }}</label>
-              <input v-model="templateForm.env[k]" type="text" class="np-input w-full text-xs" />
+          <div v-if="Object.keys(installForm.env).length">
+            <label class="block font-semibold text-slate-700 mb-1">Environment</label>
+            <div v-for="(value, key) in installForm.env" :key="key" class="mb-1.5">
+              <label class="block text-[10px] font-mono text-slate-500">{{ key }}</label>
+              <input v-model="installForm.env[key]" class="np-input" />
             </div>
           </div>
-
-          <div v-if="templateForm.volume">
-            <label class="block font-semibold text-slate-700 mb-1">Persistent Storage Volume</label>
-            <input v-model="templateForm.volume" type="text" class="np-input w-full font-mono text-xs" />
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Volume (one per line, Source → Target)</label>
+            <textarea v-model="installForm.volumes" rows="2" class="np-input font-mono"></textarea>
           </div>
         </div>
-
         <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-          <button @click="showDeployTemplateModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="submitDeployTemplate" :disabled="busy === 'deploy_tmpl'" class="np-btn-primary">
-            <Sparkles class="w-3.5 h-3.5" />
-            <span>Launch Container Stack</span>
+          <button class="np-btn-secondary" @click="showInstallAppModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'install_app'" @click="submitInstallApp">
+            <Download class="w-3.5 h-3.5" /> Install
           </button>
         </div>
       </div>
     </div>
 
-    <!-- MODAL: CREATE VOLUME -->
+    <!-- ===================== MODAL: pull image ===================== -->
+    <div v-if="showPullModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-md flex flex-col">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-sm">Pull image</span>
+          <button @click="showPullModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-5 space-y-3 text-xs">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Image</label>
+            <input v-model="pullImageRef" placeholder="redis:7-alpine" class="np-input font-mono" />
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <button
+              v-for="chip in popularImages"
+              :key="chip"
+              class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 font-mono text-[10px] text-slate-700"
+              @click="pullImageRef = chip"
+            >{{ chip }}</button>
+          </div>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+          <button class="np-btn-secondary" @click="showPullModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'pull' || !pullImageRef" @click="submitPullImage">
+            <RotateCw :class="{ 'animate-spin': busy === 'pull' }" class="w-3.5 h-3.5" /> Pull
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: build image ===================== -->
+    <div v-if="showBuildModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-md flex flex-col">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-sm">Build image</span>
+          <button @click="showBuildModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-5 space-y-3 text-xs">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Context of the build</label>
+            <input v-model="buildForm.context_path" placeholder="/var/www/my-app" class="np-input font-mono" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Dockerfile</label>
+            <input v-model="buildForm.dockerfile" placeholder="Dockerfile" class="np-input font-mono" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Name of the image</label>
+            <input v-model="buildForm.tag" placeholder="my-app:latest" class="np-input font-mono" />
+          </div>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+          <button class="np-btn-secondary" @click="showBuildModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'build' || !buildForm.tag || !buildForm.context_path" @click="submitBuildImage">
+            <RotateCw :class="{ 'animate-spin': busy === 'build' }" class="w-3.5 h-3.5" /> Build
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: import image ===================== -->
+    <div v-if="showImportModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-md flex flex-col">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-sm">Import image</span>
+          <button @click="showImportModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-5 space-y-3 text-xs">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Archive of the image</label>
+            <input v-model="importForm.archive_path" placeholder="/var/www/my-app.tar" class="np-input font-mono" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Repository</label>
+              <input v-model="importForm.repository" placeholder="my-app" class="np-input font-mono" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Tag</label>
+              <input v-model="importForm.tag" placeholder="latest" class="np-input font-mono" />
+            </div>
+          </div>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+          <button class="np-btn-secondary" @click="showImportModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'import' || !importForm.archive_path" @click="submitImportImage">
+            <RotateCw :class="{ 'animate-spin': busy === 'import' }" class="w-3.5 h-3.5" /> Import
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: repository ===================== -->
+    <div v-if="showRegistryModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-md flex flex-col">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-sm">{{ selectedRegistry ? 'Edit repository' : 'Add repository' }}</span>
+          <button @click="showRegistryModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-5 space-y-3 text-xs">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Name</label>
+            <input v-model="registryForm.name" placeholder="Docker Hub" class="np-input" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Address</label>
+            <input v-model="registryForm.url" placeholder="registry-1.docker.io" class="np-input font-mono" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">User</label>
+            <input v-model="registryForm.username" class="np-input font-mono" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Password</label>
+            <input v-model="registryForm.password" type="password" class="np-input" />
+          </div>
+          <label class="flex items-center gap-2 text-slate-700 cursor-pointer">
+            <input v-model="registryForm.is_default" type="checkbox" class="rounded border-slate-300 text-emerald-600" />
+            The default repository of the host
+          </label>
+        </div>
+        <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+          <button class="np-btn-secondary" @click="showRegistryModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'registry' || !registryForm.name || !registryForm.url" @click="submitRegistry">
+            Save
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: note of a container ===================== -->
+    <div v-if="showNoteModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-sm flex flex-col">
+        <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-xs">Note of the container</span>
+          <button @click="showNoteModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
+        </div>
+        <div class="p-4 space-y-3 text-xs">
+          <input v-model="noteText" placeholder="What this container does" class="np-input" />
+        </div>
+        <div class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+          <button class="np-btn-secondary" @click="showNoteModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="busy === 'note'" @click="submitNote">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: create volume ===================== -->
     <div v-if="showCreateVolumeModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
       <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-sm flex flex-col">
         <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-          <span class="font-bold text-slate-900 text-xs">Create Storage Volume</span>
+          <span class="font-bold text-slate-900 text-xs">Create volume</span>
           <button @click="showCreateVolumeModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
         </div>
         <div class="p-4 space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Volume Name</label>
-            <input v-model="newVolumeName" type="text" placeholder="e.g. my_app_data" class="np-input w-full font-mono" />
+            <label class="block font-semibold text-slate-700 mb-1">Name</label>
+            <input v-model="newVolumeName" placeholder="my_app_data" class="np-input font-mono" />
           </div>
           <div>
             <label class="block font-semibold text-slate-700 mb-1">Driver</label>
-            <input v-model="newVolumeDriver" type="text" placeholder="local" class="np-input w-full font-mono" />
+            <input v-model="newVolumeDriver" placeholder="local" class="np-input font-mono" />
           </div>
         </div>
         <div class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-          <button @click="showCreateVolumeModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="submitCreateVolume" :disabled="!newVolumeName || busy === 'vol'" class="np-btn-primary">Create</button>
+          <button class="np-btn-secondary" @click="showCreateVolumeModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="!newVolumeName || busy === 'volume'" @click="submitCreateVolume">Create</button>
         </div>
       </div>
     </div>
 
-    <!-- MODAL: CREATE NETWORK -->
+    <!-- ===================== MODAL: create network ===================== -->
     <div v-if="showCreateNetworkModal" class="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
       <div class="bg-white rounded-lg border border-slate-200 shadow-xl w-full max-w-sm flex flex-col">
         <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-          <span class="font-bold text-slate-900 text-xs">Create Virtual Network</span>
+          <span class="font-bold text-slate-900 text-xs">Create network</span>
           <button @click="showCreateNetworkModal = false" class="text-slate-400 hover:text-slate-600"><X class="w-4 h-4" /></button>
         </div>
         <div class="p-4 space-y-3 text-xs">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Network Name</label>
-            <input v-model="newNetworkName" type="text" placeholder="e.g. backend-network" class="np-input w-full font-mono" />
+            <label class="block font-semibold text-slate-700 mb-1">Name</label>
+            <input v-model="newNetworkName" placeholder="backend-network" class="np-input font-mono" />
           </div>
           <div>
             <label class="block font-semibold text-slate-700 mb-1">Driver</label>
-            <select v-model="newNetworkDriver" class="np-input w-full">
-              <option value="bridge">bridge (Default)</option>
+            <select v-model="newNetworkDriver" class="np-input">
+              <option value="bridge">bridge</option>
               <option value="host">host</option>
               <option value="overlay">overlay</option>
             </select>
           </div>
         </div>
         <div class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
-          <button @click="showCreateNetworkModal = false" class="np-btn-secondary">Cancel</button>
-          <button @click="submitCreateNetwork" :disabled="!newNetworkName || busy === 'net'" class="np-btn-primary">Create</button>
+          <button class="np-btn-secondary" @click="showCreateNetworkModal = false">Cancel</button>
+          <button class="np-btn-primary" :disabled="!newNetworkName || busy === 'network'" @click="submitCreateNetwork">Create</button>
         </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: logs of a container ===================== -->
+    <div v-if="showLogsModal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-slate-950 text-slate-100 rounded-lg border border-slate-800 shadow-2xl w-full max-w-4xl max-h-[85vh] flex flex-col">
+        <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <Terminal class="w-4 h-4 text-emerald-400 shrink-0" />
+            <span class="font-bold text-xs truncate">Log of <strong class="text-emerald-400 font-mono">{{ selectedContainer?.name }}</strong></span>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <select v-model="logTailCount" @change="refreshLogs" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200">
+              <option :value="50">50 lines</option>
+              <option :value="100">100 lines</option>
+              <option :value="250">250 lines</option>
+              <option :value="500">500 lines</option>
+              <option :value="1000">1000 lines</option>
+            </select>
+            <button class="p-1 rounded bg-slate-900 text-slate-300 hover:text-white" title="Refresh" @click="refreshLogs">
+              <RefreshCw :class="{ 'animate-spin': logsLoading }" class="w-3.5 h-3.5" />
+            </button>
+            <button class="p-1 rounded bg-slate-900 text-slate-300 hover:text-white" title="Copy" @click="copyText(activeLogsContent)">
+              <Copy class="w-3.5 h-3.5" />
+            </button>
+            <button class="p-1 rounded bg-slate-900 text-amber-300 hover:text-amber-100" title="Clear the log" @click="clearContainerLog(selectedContainer)">
+              <Eraser class="w-3.5 h-3.5" />
+            </button>
+            <button class="text-slate-400 hover:text-white" @click="showLogsModal = false"><X class="w-4 h-4" /></button>
+          </div>
+        </div>
+        <div class="p-4 flex-1 overflow-y-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap select-text">
+          <div v-if="activeLogsContent">{{ activeLogsContent }}</div>
+          <div v-else-if="logsLoading" class="text-slate-500 italic">Reading the log…</div>
+          <div v-else class="text-slate-500 italic">The log of the container is empty.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== MODAL: inspection ===================== -->
+    <div v-if="showInspectModal" class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col">
+        <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+          <span class="font-bold text-slate-900 text-sm flex items-center gap-2">
+            <Eye class="w-4 h-4 text-emerald-600" /> Inspection of {{ selectedContainer?.name }}
+          </span>
+          <button class="text-slate-400 hover:text-slate-600" @click="showInspectModal = false"><X class="w-4 h-4" /></button>
+        </div>
+        <pre class="p-4 flex-1 overflow-y-auto font-mono text-[10px] bg-slate-950 text-emerald-400 rounded-b">{{ JSON.stringify(inspectData, null, 2) }}</pre>
       </div>
     </div>
   </div>
@@ -1175,294 +1229,397 @@
 
 <script setup lang="ts">
 import {
-  Activity,
-  AlertCircle,
   AlertTriangle,
   Box,
-  Boxes,
   CheckCircle2,
   Copy,
-  Cpu,
-  Database,
   Download,
-  ExternalLink,
+  Eraser,
   Eye,
-  FileCode,
   HardDrive,
   Layers,
   Network,
+  Package,
+  Pencil,
   Play,
-  Power,
+  Plus,
   RefreshCw,
   RotateCw,
   Search,
-  Sparkles,
   Square,
+  Star,
   Terminal,
   Trash2,
   X,
 } from 'lucide-vue-next'
 
-type Section = 'containers' | 'images' | 'volumes' | 'networks' | 'templates' | 'compose' | 'prune'
+type TabKey =
+  | 'overview'
+  | 'container'
+  | 'oneclick'
+  | 'cloud'
+  | 'local'
+  | 'compose'
+  | 'network'
+  | 'volume'
+  | 'repository'
+  | 'settings'
 
 const { apiFetch } = useApi()
 
-const activeSection = ref<Section>('containers')
+const activeTab = ref<TabKey>('overview')
 const loading = ref(false)
 const busy = ref('')
-const errorMessage = ref('')
-const noticeMessage = ref('')
+const error = ref('')
+const notice = ref('')
 
-// State variables
-const dockerStatus = ref<any>({ installed: false, active: false, version: {}, info: {}, disk_usage: {} })
+// The state of the host
+const dockerStatus = ref<any>({ installed: false, active: false, version: {}, info: {} })
+const overview = ref<any>({
+  containers: 0,
+  containers_running: 0,
+  compose_projects: 0,
+  images: 0,
+  networks: 0,
+  volumes: 0,
+  registries: 0,
+  space: {},
+  space_text: {},
+})
 const containers = ref<any[]>([])
 const images = ref<any[]>([])
-const volumes = ref<any[]>([])
 const networks = ref<any[]>([])
-const templates = ref<any[]>([])
+const volumes = ref<any[]>([])
+const composeProjects = ref<any[]>([])
+const registries = ref<any[]>([])
+const oneClickApps = ref<any[]>([])
+const oneClickCategories = ref<string[]>([])
+const cloudImages = ref<any[]>([])
+const daemonLogs = ref('')
 
-// Container filter & search
+// The filters
 const containerFilter = ref('all')
 const containerSearch = ref('')
-
-// Image search
+const selectedContainers = ref<string[]>([])
 const imageSearch = ref('')
+const selectedImages = ref<string[]>([])
+const oneClickSearch = ref('')
+const oneClickCategory = ref('All')
+const cloudSearch = ref('')
 
-// Navigation config
-const navSections = [
-  { key: 'containers', label: 'Containers', icon: Box },
-  { key: 'images', label: 'Images', icon: Layers },
-  { key: 'volumes', label: 'Volumes', icon: HardDrive },
-  { key: 'networks', label: 'Networks', icon: Network },
-  { key: 'templates', label: '1-Click Stacks', icon: Sparkles },
-  { key: 'compose', label: 'Compose Stack', icon: FileCode },
-  { key: 'prune', label: 'System Cleanup', icon: Trash2 },
-]
-
-// Popular image pull chips
-const popularPullChips = [
-  'redis:7-alpine',
-  'nginx:alpine',
-  'postgres:16-alpine',
-  'mariadb:10.11',
-  'node:20-alpine',
-  'portainer/portainer-ce:latest',
-  'python:3.11-slim',
-  'louislam/uptime-kuma:1',
-]
-
-// Modal visibility
-const showDeployModal = ref(false)
+// The modals
+const showCreateModal = ref(false)
+const createMode = ref<'manual' | 'command'>('manual')
+const showInstallAppModal = ref(false)
 const showPullModal = ref(false)
-const showLogsModal = ref(false)
-const showExecModal = ref(false)
-const showInspectModal = ref(false)
-const showDeployTemplateModal = ref(false)
+const showBuildModal = ref(false)
+const showImportModal = ref(false)
+const showRegistryModal = ref(false)
+const showNoteModal = ref(false)
 const showCreateVolumeModal = ref(false)
 const showCreateNetworkModal = ref(false)
+const showLogsModal = ref(false)
+const showInspectModal = ref(false)
 
-// Logs state
-const selectedContainer = ref<any>(null)
-const activeLogsContent = ref('')
-const logTailCount = ref(100)
-const logsLoading = ref(false)
-const logsAutoRefresh = ref(false)
-let logsInterval: any = null
-
-// Exec state
-const execCommand = ref('')
-const execOutput = ref('')
-const execLoading = ref(false)
-
-// Inspect state
-const inspectData = ref<any>(null)
-
-// Pull state
+// The forms
+const createForm = ref<any>({
+  image: '',
+  name: '',
+  command: '',
+  entrypoint: '',
+  ports: [] as any[],
+  envs: [] as any[],
+  volumes: [] as any[],
+  network: '',
+  restart_policy: 'unless-stopped',
+  working_dir: '',
+  user: '',
+  hostname: '',
+  memory_limit: '',
+  cpus: '',
+  log_driver: '',
+  log_max_size: '',
+  log_max_file: '',
+  note: '',
+  privileged: false,
+})
+const selectedApp = ref<any>(null)
+const installForm = ref<any>({ name: '', ports: '', env: {}, volumes: '' })
 const pullImageRef = ref('')
-
-// Volume / Network forms
+const buildForm = ref({ context_path: '', dockerfile: 'Dockerfile', tag: '' })
+const importForm = ref({ archive_path: '', repository: '', tag: 'latest' })
+const selectedRegistry = ref<any>(null)
+const registryForm = ref<any>({ name: '', url: '', username: '', password: '', is_default: false })
+const noteText = ref('')
+const noteTarget = ref<any>(null)
 const newVolumeName = ref('')
 const newVolumeDriver = ref('local')
 const newNetworkName = ref('')
 const newNetworkDriver = ref('bridge')
 
-// Prune options
-const pruneAllImages = ref(false)
-const pruneVolumes = ref(false)
-const pruneOutput = ref('')
-
-// Compose state
+// The compose project
 const composeProject = ref('')
 const composeYaml = ref('')
 const composeRemoveVolumes = ref(false)
 const composeOutput = ref('')
 
-// Deploy Form
-const deployForm = ref({
-  name: '',
-  image: '',
-  ports: [{ host: '', container: '' }],
-  envs: [{ key: '', value: '' }],
-  volumes: [{ host: '', container: '' }],
-  restart_policy: 'unless-stopped',
-  memory_limit: '',
-  network: '',
-  command: '',
+// The settings
+const settingsForm = ref<any>({
+  docker_default_registry: '',
+  docker_registry_mirror: '',
+  docker_log_max_size: '10m',
+  docker_log_max_file: '3',
+  docker_default_restart_policy: 'unless-stopped',
 })
+const pruneAllImages = ref(false)
+const pruneVolumes = ref(false)
+const pruneOutput = ref('')
 
-// Template Deploy Form
-const selectedTemplate = ref<any>(null)
-const templateCategory = ref('All')
-const templateForm = ref<any>({
-  name: '',
-  port: '',
-  env: {},
-  volume: '',
-})
+// The logs
+const selectedContainer = ref<any>(null)
+const activeLogsContent = ref('')
+const logTailCount = ref(100)
+const logsLoading = ref(false)
+const inspectData = ref<any>(null)
 
-// Computed properties
-const sectionTitle = computed(() => {
-  switch (activeSection.value) {
-    case 'containers': return 'Docker Container Management'
-    case 'images': return 'Local Image Registry'
-    case 'volumes': return 'Persistent Storage Volumes'
-    case 'networks': return 'Virtual Networks'
-    case 'templates': return '1-Click App Stacks'
-    case 'compose': return 'Docker Compose Stacks'
-    case 'prune': return 'System Prune & Cleanup'
-    default: return 'Docker Manager'
-  }
-})
+const createModes = [
+  { key: 'manual', label: 'Manual create' },
+  { key: 'command', label: 'Command create' },
+]
 
-const sectionSubtitle = computed(() => {
-  switch (activeSection.value) {
-    case 'containers': return 'Monitor container lifecycle, ports, live CPU/Memory utilization, and inspect logs.'
-    case 'images': return 'Pull container images from registries, inspect disk footprint, and launch containers.'
-    case 'volumes': return 'Persistent block storage and data volumes attached to containers.'
-    case 'networks': return 'Manage isolated container bridge and overlay network interfaces.'
-    case 'templates': return 'Deploy production-ready databases, caches, web servers, and developer runtimes with 1-click.'
-    case 'compose': return 'Define and deploy multi-container application stacks via docker-compose.yml.'
-    case 'prune': return 'Reclaim host disk storage by purging stopped containers, unreferenced images, and cache.'
-    default: return ''
-  }
-})
+const commandSamples = [
+  'docker run -d --name web -p 8080:80 nginx:alpine',
+  'docker run -d --name db -e POSTGRES_PASSWORD=secret postgres:16-alpine',
+]
 
-const runningCount = computed(() => {
-  return containers.value.filter(c => c.State === 'running').length
-})
+const popularImages = [
+  'redis:7-alpine',
+  'nginx:alpine',
+  'postgres:16-alpine',
+  'mariadb:11',
+  'node:20-alpine',
+  'python:3.12-slim',
+]
 
-const containerFilters = computed(() => [
-  { key: 'all', label: 'All', count: containers.value.length },
-  { key: 'running', label: 'Running', count: runningCount.value },
-  { key: 'stopped', label: 'Stopped', count: containers.value.length - runningCount.value },
+const tabs = computed(() => [
+  { key: 'overview' as TabKey, label: 'Overview', icon: Box },
+  { key: 'container' as TabKey, label: 'Container', icon: Layers, count: containers.value.length },
+  { key: 'oneclick' as TabKey, label: 'One-Click Install', icon: Package, count: oneClickApps.value.length },
+  { key: 'cloud' as TabKey, label: 'Cloud image', icon: Download, count: cloudImages.value.length },
+  { key: 'local' as TabKey, label: 'Local image', icon: HardDrive, count: images.value.length },
+  { key: 'compose' as TabKey, label: 'Docker Compose', icon: Network, count: composeProjects.value.length },
+  { key: 'network' as TabKey, label: 'Network', icon: Network, count: networks.value.length },
+  { key: 'volume' as TabKey, label: 'Volume', icon: HardDrive, count: volumes.value.length },
+  { key: 'repository' as TabKey, label: 'Repository', icon: Package, count: registries.value.length },
+  { key: 'settings' as TabKey, label: 'Settings', icon: Layers },
 ])
+
+const serverVersion = computed(() => {
+  const version = dockerStatus.value.version || {}
+  return version?.Server?.Version || version?.Client?.Version || ''
+})
+
+const overviewCards = computed(() => [
+  {
+    label: 'Containers',
+    value: `${overview.value.containers_running} / ${overview.value.containers}`,
+    hint: 'running / total',
+    icon: Box,
+    tone: 'bg-blue-50 text-blue-600 border-blue-200',
+  },
+  {
+    label: 'Space used',
+    value: overview.value.space_text?.containers || '0B',
+    hint: 'the containers of the host',
+    icon: HardDrive,
+    tone: 'bg-indigo-50 text-indigo-600 border-indigo-200',
+  },
+  {
+    label: 'Compose',
+    value: overview.value.compose_projects ?? 0,
+    hint: 'Docker Compose projects',
+    icon: Network,
+    tone: 'bg-violet-50 text-violet-600 border-violet-200',
+  },
+  {
+    label: 'Docker Compose Projects',
+    value: overview.value.compose_projects ?? 0,
+    hint: 'projects of the host',
+    icon: Package,
+    tone: 'bg-violet-50 text-violet-600 border-violet-200',
+  },
+  {
+    label: 'Images',
+    value: overview.value.images ?? 0,
+    hint: 'local images',
+    icon: Layers,
+    tone: 'bg-sky-50 text-sky-600 border-sky-200',
+  },
+  {
+    label: 'Space used',
+    value: overview.value.space_text?.images || '0B',
+    hint: 'the images of the host',
+    icon: HardDrive,
+    tone: 'bg-sky-50 text-sky-600 border-sky-200',
+  },
+  {
+    label: 'Networks',
+    value: overview.value.networks ?? 0,
+    hint: 'networks of the host',
+    icon: Network,
+    tone: 'bg-emerald-50 text-emerald-600 border-emerald-200',
+  },
+  {
+    label: 'Created networks',
+    value: overview.value.networks ?? 0,
+    hint: 'networks created by the panel',
+    icon: Network,
+    tone: 'bg-emerald-50 text-emerald-600 border-emerald-200',
+  },
+  {
+    label: 'Volumes',
+    value: overview.value.volumes ?? 0,
+    hint: 'persistent volumes',
+    icon: HardDrive,
+    tone: 'bg-amber-50 text-amber-600 border-amber-200',
+  },
+  {
+    label: 'Space used',
+    value: overview.value.space_text?.volumes || '0B',
+    hint: 'the volumes of the host',
+    icon: HardDrive,
+    tone: 'bg-amber-50 text-amber-600 border-amber-200',
+  },
+  {
+    label: 'Registries',
+    value: overview.value.registries ?? 0,
+    hint: 'known registries',
+    icon: Package,
+    tone: 'bg-rose-50 text-rose-600 border-rose-200',
+  },
+  {
+    label: 'Configured repositories',
+    value: overview.value.registries ?? 0,
+    hint: 'repositories of the panel',
+    icon: Package,
+    tone: 'bg-rose-50 text-rose-600 border-rose-200',
+  },
+])
+
+const engineFacts = computed(() => {
+  const info = dockerStatus.value.info || {}
+  return [
+    { label: 'Version', value: serverVersion.value || '-' },
+    { label: 'Storage driver', value: info.Driver || '-' },
+    { label: 'Root of the daemon', value: info.DockerRootDir || '/var/lib/docker' },
+    {
+      label: 'Processors',
+      value: info.NCPU ? `${info.NCPU} CPU${info.NCPU > 1 ? 's' : ''}` : '-',
+    },
+  ]
+})
 
 const filteredContainers = computed(() => {
   let list = containers.value
   if (containerFilter.value === 'running') {
-    list = list.filter(c => c.State === 'running')
+    list = list.filter((c) => c.state === 'running')
   } else if (containerFilter.value === 'stopped') {
-    list = list.filter(c => c.State !== 'running')
+    list = list.filter((c) => c.state !== 'running')
+  } else if (containerFilter.value === 'paused') {
+    list = list.filter((c) => c.state === 'paused')
   }
-  if (containerSearch.value.trim()) {
-    const q = containerSearch.value.toLowerCase().trim()
-    list = list.filter(c =>
-      (c.Names || '').toLowerCase().includes(q) ||
-      (c.Image || '').toLowerCase().includes(q) ||
-      (c.ID || '').toLowerCase().includes(q)
+  const needle = containerSearch.value.trim().toLowerCase()
+  if (needle) {
+    list = list.filter((c) =>
+      `${c.name || ''} ${c.image || ''} ${c.id || ''}`.toLowerCase().includes(needle),
     )
   }
   return list
 })
 
+const allSelected = computed(
+  () =>
+    filteredContainers.value.length > 0 &&
+    filteredContainers.value.every((c) => selectedContainers.value.includes(c.id)),
+)
+
 const filteredImages = computed(() => {
-  if (!imageSearch.value.trim()) return images.value
-  const q = imageSearch.value.toLowerCase().trim()
-  return images.value.filter(i =>
-    (i.Repository || '').toLowerCase().includes(q) ||
-    (i.Tag || '').toLowerCase().includes(q) ||
-    (i.ID || '').toLowerCase().includes(q)
+  const needle = imageSearch.value.trim().toLowerCase()
+  if (!needle) return images.value
+  return images.value.filter((img) =>
+    `${img.name || ''} ${img.id || ''} ${img.repository || ''}`.toLowerCase().includes(needle),
   )
 })
 
-const serverVersion = computed(() => {
-  const v = dockerStatus.value.version
-  return v?.Server?.Version || v?.Client?.Version || ''
+const allImagesSelected = computed(
+  () =>
+    filteredImages.value.length > 0 &&
+    filteredImages.value.every((img) => selectedImages.value.includes(img.id)),
+)
+
+const filteredOneClickApps = computed(() => {
+  const needle = oneClickSearch.value.trim().toLowerCase()
+  return oneClickApps.value.filter((app) => {
+    if (oneClickCategory.value !== 'All' && app.category !== oneClickCategory.value) {
+      return false
+    }
+    if (!needle) return true
+    const haystack = `${app.name} ${app.category} ${app.description} ${app.image}`.toLowerCase()
+    return haystack.includes(needle)
+  })
 })
 
-const totalImageSizeFormatted = computed(() => {
-  if (!images.value.length) return '0 MB'
-  return `${images.value.length} images`
+const filteredCloudImages = computed(() => {
+  const needle = cloudSearch.value.trim().toLowerCase()
+  if (!needle) return cloudImages.value
+  return cloudImages.value.filter((image) =>
+    `${image.name} ${image.description}`.toLowerCase().includes(needle),
+  )
 })
 
-const hostInfoText = computed(() => {
-  const inf = dockerStatus.value.info
-  if (!inf) return 'Local Docker'
-  const cpus = inf.NCPU ? `${inf.NCPU} CPUs` : ''
-  const mem = inf.MemTotal ? `${(inf.MemTotal / (1024 * 1024 * 1024)).toFixed(1)} GB RAM` : ''
-  return [cpus, mem].filter(Boolean).join(' · ') || 'Docker Engine'
-})
-
-const hostIp = computed(() => {
-  if (typeof window !== 'undefined') {
-    return window.location.hostname
+function stateTone(state: string) {
+  if (state === 'running') return 'bg-emerald-50 text-emerald-700'
+  if (state === 'paused') return 'bg-amber-50 text-amber-700'
+  if (state === 'exited' || state === 'created' || state === 'dead') {
+    return 'bg-slate-100 text-slate-600'
   }
-  return '129.121.128.122'
-})
-
-const templateCategories = computed(() => {
-  const cats = new Set(templates.value.map(t => t.category))
-  return ['All', ...Array.from(cats)]
-})
-
-const filteredTemplates = computed(() => {
-  if (templateCategory.value === 'All') return templates.value
-  return templates.value.filter(t => t.category === templateCategory.value)
-})
-
-// Helper methods
-function formatContainerName(name: string): string {
-  if (!name) return 'unnamed'
-  return name.startsWith('/') ? name.slice(1) : name
+  return 'bg-slate-100 text-slate-500'
 }
 
-function formatShortId(id: string): string {
-  if (!id) return ''
-  const clean = id.startsWith('sha256:') ? id.replace('sha256:', '') : id
-  return clean.slice(0, 12)
-}
-
-function isWebPort(portStr: string): boolean {
-  const p = parseInt(portStr, 10)
-  return [80, 443, 8080, 8081, 8085, 8088, 3000, 3001, 8000, 9000, 9443, 5000].includes(p)
-}
-
-function getTemplateIcon(icon: string) {
-  switch (icon) {
-    case 'database': return Database
-    case 'globe': return Box
-    case 'chart': return Activity
-    case 'shield': return Sparkles
-    default: return Box
-  }
+function stateDot(state: string) {
+  if (state === 'running') return 'bg-emerald-500'
+  if (state === 'paused') return 'bg-amber-500'
+  return 'bg-slate-400'
 }
 
 async function copyText(text: string) {
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
-    noticeMessage.value = 'Copied to clipboard.'
-    setTimeout(() => { noticeMessage.value = '' }, 2500)
-  } catch (err) {
+    notice.value = 'Copied to the clipboard.'
+    setTimeout(() => (notice.value = ''), 2500)
+  } catch {
+    /* the browser refused the clipboard */
+  }
+}
+
+function fail(err: any, fallback: string) {
+  error.value = err?.data?.detail || err?.message || fallback
+}
+
+// --- The data of the host --------------------------------------------------
+
+async function loadStatus() {
+  try {
+    dockerStatus.value = await apiFetch<any>('/docker/status')
+  } catch (err: any) {
     console.error(err)
   }
 }
 
-// Data loaders
-async function loadStatus() {
+async function loadOverview() {
   try {
-    const res = await apiFetch<any>('/docker/status')
-    dockerStatus.value = res
+    overview.value = await apiFetch<any>('/docker/overview')
   } catch (err: any) {
     console.error(err)
   }
@@ -1470,7 +1627,7 @@ async function loadStatus() {
 
 async function loadContainers() {
   try {
-    const res = await apiFetch<any>('/docker/containers')
+    const res = await apiFetch<any>('/docker/containers/list')
     containers.value = res.containers || []
   } catch (err: any) {
     console.error(err)
@@ -1486,15 +1643,6 @@ async function loadImages() {
   }
 }
 
-async function loadVolumes() {
-  try {
-    const res = await apiFetch<any>('/docker/volumes')
-    volumes.value = res.volumes || []
-  } catch (err: any) {
-    console.error(err)
-  }
-}
-
 async function loadNetworks() {
   try {
     const res = await apiFetch<any>('/docker/networks')
@@ -1504,10 +1652,67 @@ async function loadNetworks() {
   }
 }
 
-async function loadTemplates() {
+async function loadVolumes() {
   try {
-    const res = await apiFetch<any>('/docker/templates')
-    templates.value = res || []
+    const res = await apiFetch<any>('/docker/volumes')
+    volumes.value = res.volumes || []
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadCompose() {
+  try {
+    const res = await apiFetch<any>('/docker/compose')
+    composeProjects.value = res.projects || []
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadRegistries() {
+  try {
+    registries.value = await apiFetch<any[]>('/docker/registries') || []
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadOneClick() {
+  try {
+    const res = await apiFetch<any>('/docker/one-click')
+    oneClickApps.value = res.apps || []
+    oneClickCategories.value = ['All', ...(res.categories || [])]
+    if (!oneClickCategories.value.includes(oneClickCategory.value)) {
+      oneClickCategory.value = 'All'
+    }
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadCloudImages() {
+  try {
+    const res = await apiFetch<any>('/docker/cloud-images')
+    cloudImages.value = res.images || []
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadSettings() {
+  try {
+    const res = await apiFetch<any>('/docker/settings')
+    settingsForm.value = { ...settingsForm.value, ...res }
+  } catch (err: any) {
+    console.error(err)
+  }
+}
+
+async function loadDaemonLogs() {
+  try {
+    const res = await apiFetch<any>('/docker/logs?lines=200')
+    daemonLogs.value = res.logs || ''
   } catch (err: any) {
     console.error(err)
   }
@@ -1515,38 +1720,38 @@ async function loadTemplates() {
 
 async function refreshAll() {
   loading.value = true
-  errorMessage.value = ''
   try {
     await Promise.all([
       loadStatus(),
+      loadOverview(),
       loadContainers(),
       loadImages(),
-      loadVolumes(),
       loadNetworks(),
-      loadTemplates(),
+      loadVolumes(),
+      loadCompose(),
+      loadRegistries(),
+      loadOneClick(),
+      loadCloudImages(),
+      loadSettings(),
     ])
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to refresh Docker data.'
+    fail(err, 'Failed to refresh the Docker data.')
   } finally {
     loading.value = false
   }
 }
 
-// Service Actions
+// --- The engine ------------------------------------------------------------
+
 async function installDocker() {
-  busy.value = 'install_docker'
-  errorMessage.value = ''
-  noticeMessage.value = 'Installing Docker Engine & Docker Compose via package manager. This may take 1-2 minutes...'
+  busy.value = 'install'
+  error.value = ''
   try {
-    const res = await apiFetch<any>('/docker/install', { method: 'POST' })
-    if (res.ok) {
-      noticeMessage.value = res.message || 'Docker installed successfully!'
-      await refreshAll()
-    } else {
-      errorMessage.value = res.stderr || 'Docker install encountered issues.'
-    }
+    await apiFetch('/docker/install', { method: 'POST' })
+    notice.value = 'The Docker engine has been installed.'
+    await refreshAll()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to install Docker.'
+    fail(err, 'Failed to install the Docker engine.')
   } finally {
     busy.value = ''
   }
@@ -1554,116 +1759,115 @@ async function installDocker() {
 
 async function controlService(action: string) {
   busy.value = 'service'
-  errorMessage.value = ''
+  error.value = ''
   try {
-    const res = await apiFetch<any>(`/docker/service/${action}`, { method: 'POST' })
-    noticeMessage.value = `Docker service ${action} completed (Status: ${res.status}).`
+    await apiFetch(`/docker/service/${action}`, { method: 'POST' })
+    notice.value = `The Docker engine has been ${action}ed.`
     await refreshAll()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || `Failed to ${action} Docker service.`
+    fail(err, `Failed to ${action} the Docker engine.`)
   } finally {
     busy.value = ''
   }
 }
 
-// Container Actions
+// --- The containers --------------------------------------------------------
+
 async function controlContainer(id: string, action: string) {
-  busy.value = id
-  errorMessage.value = ''
+  busy.value = `container_${id}`
+  error.value = ''
   try {
     await apiFetch(`/docker/containers/${id}/${action}`, { method: 'POST' })
-    noticeMessage.value = `Container ${action} succeeded.`
+    notice.value = `The container has been ${action}ed.`
     await loadContainers()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || `Failed to ${action} container.`
+    fail(err, `Failed to ${action} the container.`)
   } finally {
     busy.value = ''
   }
 }
 
-async function confirmRemoveContainer(c: any) {
-  const name = formatContainerName(c.Names)
-  if (!confirm(`Are you sure you want to permanently delete container "${name}" (${c.ID.slice(0, 12)})?`)) {
-    return
-  }
-  busy.value = c.ID
+async function removeContainer(container: any) {
+  if (!confirm(`Delete the container "${container.name}"? The data of its volumes is kept.`)) return
+  busy.value = `container_${container.id}`
   try {
-    await apiFetch(`/docker/containers/${c.ID}/rm?force=true`, { method: 'POST' })
-    noticeMessage.value = `Container "${name}" deleted.`
+    await apiFetch(`/docker/containers/${container.id}/rm?force=true`, { method: 'POST' })
+    notice.value = `The container "${container.name}" has been deleted.`
+    selectedContainers.value = selectedContainers.value.filter((id) => id !== container.id)
     await loadContainers()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to delete container.'
+    fail(err, 'Failed to delete the container.')
   } finally {
     busy.value = ''
   }
 }
 
-// Deploy Container
-function addPortMapping() {
-  deployForm.value.ports.push({ host: '', container: '' })
-}
-
-function addEnvVar() {
-  deployForm.value.envs.push({ key: '', value: '' })
-}
-
-function addVolumeMount() {
-  deployForm.value.volumes.push({ host: '', container: '' })
-}
-
-function runFromImage(img: any) {
-  const refStr = img.Tag ? `${img.Repository}:${img.Tag}` : img.Repository
-  deployForm.value.image = refStr
-  deployForm.value.name = (img.Repository || '').replace(/[^a-zA-Z0-9_-]/g, '-') + '-app'
-  showDeployModal.value = true
-}
-
-async function submitDeployContainer() {
-  busy.value = 'deploy'
-  errorMessage.value = ''
+async function batchDeleteContainers() {
+  if (!selectedContainers.value.length) return
+  if (!confirm(`Delete ${selectedContainers.value.length} container(s)?`)) return
+  busy.value = 'batch_delete'
   try {
-    const ports = deployForm.value.ports
-      .filter(p => p.host && p.container)
-      .map(p => `${p.host}:${p.container}`)
-
-    const envMap: Record<string, string> = {}
-    for (const e of deployForm.value.envs) {
-      if (e.key.trim()) {
-        envMap[e.key.trim()] = e.value
-      }
-    }
-
-    const vols = deployForm.value.volumes
-      .filter(v => v.host && v.container)
-      .map(v => `${v.host}:${v.container}`)
-
-    const body = {
-      image: deployForm.value.image.trim(),
-      name: deployForm.value.name.trim() || undefined,
-      ports,
-      env: envMap,
-      volumes: vols,
-      restart_policy: deployForm.value.restart_policy,
-      memory_limit: deployForm.value.memory_limit.trim() || undefined,
-      command: deployForm.value.command.trim() || undefined,
-    }
-
-    await apiFetch('/docker/containers/run', { method: 'POST', body })
-    noticeMessage.value = `Container deployed successfully!`
-    showDeployModal.value = false
+    const res = await apiFetch<any>('/docker/containers/batch-delete', {
+      method: 'POST',
+      body: { container_ids: selectedContainers.value, force: true },
+    })
+    const removed = (res.removed || []).length
+    const failed = (res.failed || []).length
+    notice.value = failed
+      ? `${removed} container(s) have been deleted, ${failed} refused.`
+      : `${removed} container(s) have been deleted.`
+    selectedContainers.value = []
     await loadContainers()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to deploy container.'
+    fail(err, 'Failed to delete the containers.')
   } finally {
     busy.value = ''
   }
 }
 
-// Logs Modal
-async function openLogs(c: any) {
-  selectedContainer.value = c
-  showLogsModal.value = true
+function toggleAllContainers() {
+  if (allSelected.value) {
+    selectedContainers.value = selectedContainers.value.filter(
+      (id) => !filteredContainers.value.some((c) => c.id === id),
+    )
+  } else {
+    const known = new Set(selectedContainers.value)
+    for (const container of filteredContainers.value) known.add(container.id)
+    selectedContainers.value = Array.from(known)
+  }
+}
+
+function openNoteEditor(container: any) {
+  noteTarget.value = container
+  noteText.value = container.note || ''
+  showNoteModal.value = true
+}
+
+async function submitNote() {
+  if (!noteTarget.value) return
+  busy.value = 'note'
+  try {
+    await apiFetch(`/docker/containers/${noteTarget.value.id}/note`, {
+      method: 'PUT',
+      body: { note: noteText.value },
+    })
+    notice.value = 'The note of the container has been saved.'
+    showNoteModal.value = false
+    await loadContainers()
+  } catch (err: any) {
+    fail(err, 'Failed to save the note.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function openLogs(container: any) {
+  selectedContainer.value = container
   activeLogsContent.value = ''
+  showLogsModal.value = true
   await refreshLogs()
 }
 
@@ -1671,218 +1875,396 @@ async function refreshLogs() {
   if (!selectedContainer.value) return
   logsLoading.value = true
   try {
-    const res = await apiFetch<any>(`/docker/containers/${selectedContainer.value.ID}/logs?tail=${logTailCount.value}`)
-    activeLogsContent.value = res.logs || 'No logs available.'
+    const res = await apiFetch<any>(
+      `/docker/containers/${selectedContainer.value.id}/logs?tail=${logTailCount.value}`,
+    )
+    activeLogsContent.value = res.logs || ''
   } catch (err: any) {
-    activeLogsContent.value = 'Failed to load logs: ' + (err?.data?.detail || err?.message)
+    activeLogsContent.value = `Failed to read the log: ${err?.data?.detail || err?.message}`
   } finally {
     logsLoading.value = false
   }
 }
 
-function toggleLogsAutoRefresh() {
-  logsAutoRefresh.value = !logsAutoRefresh.value
-  if (logsAutoRefresh.value) {
-    logsInterval = setInterval(refreshLogs, 3000)
-  } else if (logsInterval) {
-    clearInterval(logsInterval)
-    logsInterval = null
-  }
-}
-
-// Exec Modal
-function openExec(c: any) {
-  selectedContainer.value = c
-  execCommand.value = 'uptime'
-  execOutput.value = ''
-  showExecModal.value = true
-}
-
-async function runExec() {
-  if (!selectedContainer.value || !execCommand.value.trim()) return
-  execLoading.value = true
-  execOutput.value = ''
+async function clearContainerLog(container: any) {
+  if (!container) return
+  busy.value = `clear_${container.id}`
   try {
-    const res = await apiFetch<any>(`/docker/containers/${selectedContainer.value.ID}/exec`, {
-      method: 'POST',
-      body: { command: execCommand.value.trim() },
-    })
-    execOutput.value = res.stdout + (res.stderr ? '\n' + res.stderr : '')
+    await apiFetch(`/docker/containers/${container.id}/clear-logs`, { method: 'POST' })
+    notice.value = 'The log of the container has been cleared.'
+    if (showLogsModal.value && selectedContainer.value?.id === container.id) {
+      await refreshLogs()
+    }
   } catch (err: any) {
-    execOutput.value = 'Error: ' + (err?.data?.detail || err?.message)
+    fail(err, 'Failed to clear the log of the container.')
   } finally {
-    execLoading.value = false
+    busy.value = ''
   }
 }
 
-// Inspect Modal
-async function openInspect(c: any) {
-  selectedContainer.value = c
-  showInspectModal.value = true
+async function openInspect(container: any) {
+  selectedContainer.value = container
   inspectData.value = { loading: true }
+  showInspectModal.value = true
   try {
-    const res = await apiFetch<any>(`/docker/containers/${c.ID}/inspect`)
-    inspectData.value = res
+    inspectData.value = await apiFetch<any>(`/docker/containers/${container.id}/inspect`)
   } catch (err: any) {
     inspectData.value = { error: err?.data?.detail || err?.message }
   }
 }
 
-// Images Actions
-async function quickPull(imgRef: string) {
-  pullImageRef.value = imgRef
+// --- The creation of a container -------------------------------------------
+
+function openCreateContainer(image = '') {
+  createMode.value = 'manual'
+  createForm.value = {
+    image,
+    name: '',
+    command: '',
+    entrypoint: '',
+    ports: [],
+    envs: [],
+    volumes: [],
+    network: '',
+    restart_policy: settingsForm.value.docker_default_restart_policy || 'unless-stopped',
+    working_dir: '',
+    user: '',
+    hostname: '',
+    memory_limit: '',
+    cpus: '',
+    log_driver: '',
+    log_max_size: settingsForm.value.docker_log_max_size || '',
+    log_max_file: settingsForm.value.docker_log_max_file || '',
+    note: '',
+    privileged: false,
+  }
+  showCreateModal.value = true
+}
+
+function addPort() {
+  createForm.value.ports.push({ host: '', container: '', protocol: 'tcp' })
+}
+
+function addEnv() {
+  createForm.value.envs.push({ key: '', value: '' })
+}
+
+function addVolume() {
+  createForm.value.volumes.push({ source: '', target: '' })
+}
+
+/**
+ * Read the pieces of a command of the Docker daemon.
+ *
+ * The command of the operator is not handed to the shell - the panel reads
+ * the image, the name, the ports and the volumes of the command and builds
+ * the container from them.
+ */
+function readCommand() {
+  const raw = createForm.value.command.trim()
+  if (!raw) return
+  const tokens = raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []
+  const clean = tokens.map((token) => token.replace(/^["']|["']$/g, ''))
+  let image = ''
+  const ports: any[] = []
+  const envs: any[] = []
+  const volumes: any[] = []
+  for (let index = 0; index < clean.length; index += 1) {
+    const token = clean[index]
+    if (token === '--name' && clean[index + 1]) {
+      createForm.value.name = clean[index + 1]
+      index += 1
+    } else if (token.startsWith('--name=')) {
+      createForm.value.name = token.slice(7)
+    } else if ((token === '-p' || token === '--publish') && clean[index + 1]) {
+      ports.push({ host: '', container: clean[index + 1], protocol: 'tcp' })
+      index += 1
+    } else if (token.startsWith('--publish=')) {
+      ports.push({ host: '', container: token.slice(10), protocol: 'tcp' })
+    } else if ((token === '-e' || token === '--env') && clean[index + 1]) {
+      const [key, ...rest] = clean[index + 1].split('=')
+      envs.push({ key, value: rest.join('=') })
+      index += 1
+    } else if (token.startsWith('--env=')) {
+      const [key, ...rest] = token.slice(6).split('=')
+      envs.push({ key, value: rest.join('=') })
+    } else if ((token === '-v' || token === '--volume') && clean[index + 1]) {
+      const [source, target] = clean[index + 1].split(':')
+      volumes.push({ source, target: target || '' })
+      index += 1
+    } else if (token.startsWith('--volume=')) {
+      const [source, target] = token.slice(9).split(':')
+      volumes.push({ source, target: target || '' })
+    } else if (token === '--restart' && clean[index + 1]) {
+      createForm.value.restart_policy = clean[index + 1]
+      index += 1
+    } else if (token.startsWith('--restart=')) {
+      createForm.value.restart_policy = token.slice(10)
+    } else if (token === '--network' && clean[index + 1]) {
+      createForm.value.network = clean[index + 1]
+      index += 1
+    } else if (!token.startsWith('-') && !image) {
+      image = token
+    }
+  }
+  if (image) createForm.value.image = image
+  if (ports.length) createForm.value.ports = ports
+  if (envs.length) createForm.value.envs = envs
+  if (volumes.length) createForm.value.volumes = volumes
+}
+
+async function submitCreateContainer() {
+  if (createMode.value === 'command') readCommand()
+  if (!createForm.value.image) {
+    error.value = 'The image of the container is required.'
+    return
+  }
+  busy.value = 'create'
+  error.value = ''
+  try {
+    const ports = createForm.value.ports
+      .filter((port: any) => port.host && port.container)
+      .map((port: any) => `${port.host}:${port.container}/${port.protocol}`)
+    const env: Record<string, string> = {}
+    for (const item of createForm.value.envs) {
+      if (item.key.trim()) env[item.key.trim()] = item.value
+    }
+    const volumes = createForm.value.volumes
+      .filter((item: any) => item.source && item.target)
+      .map((item: any) => `${item.source}:${item.target}`)
+
+    await apiFetch('/docker/containers', {
+      method: 'POST',
+      body: {
+        name: createForm.value.name.trim(),
+        image: createForm.value.image.trim(),
+        command: createForm.value.command.trim() && createMode.value === 'manual' ? createForm.value.command.trim() : '',
+        entrypoint: createForm.value.entrypoint.trim(),
+        ports,
+        env,
+        volumes,
+        network: createForm.value.network,
+        restart_policy: createForm.value.restart_policy,
+        working_dir: createForm.value.working_dir.trim(),
+        user: createForm.value.user.trim(),
+        hostname: createForm.value.hostname.trim(),
+        memory_limit: createForm.value.memory_limit.trim(),
+        cpus: createForm.value.cpus.trim(),
+        log_driver: createForm.value.log_driver,
+        log_max_size: createForm.value.log_max_size.trim(),
+        log_max_file: createForm.value.log_max_file.trim(),
+        note: createForm.value.note.trim(),
+        privileged: createForm.value.privileged,
+      },
+    })
+    notice.value = 'The container has been created.'
+    showCreateModal.value = false
+    await loadContainers()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to create the container.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+// --- The store of the applications -----------------------------------------
+
+function openInstallApp(app: any) {
+  selectedApp.value = app
+  installForm.value = {
+    name: app.slug,
+    ports: (app.ports || []).join('\n'),
+    env: { ...(app.env || {}) },
+    volumes: (app.volumes || []).join('\n'),
+  }
+  showInstallAppModal.value = true
+}
+
+async function submitInstallApp() {
+  if (!selectedApp.value) return
+  busy.value = 'install_app'
+  error.value = ''
+  try {
+    await apiFetch('/docker/one-click/install', {
+      method: 'POST',
+      body: {
+        slug: selectedApp.value.slug,
+        name: installForm.value.name.trim(),
+        ports: installForm.value.ports.split('\n').map((item: string) => item.trim()).filter(Boolean),
+        env: installForm.value.env,
+        volumes: installForm.value.volumes.split('\n').map((item: string) => item.trim()).filter(Boolean),
+      },
+    })
+    notice.value = `The application "${selectedApp.value.name}" has been installed.`
+    showInstallAppModal.value = false
+    activeTab.value = 'container'
+    await loadContainers()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to install the application.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function updateAppList() {
+  busy.value = 'app_list'
+  try {
+    await loadOneClick()
+    notice.value = 'The list of the applications has been updated.'
+  } finally {
+    busy.value = ''
+  }
+}
+
+// --- The images ------------------------------------------------------------
+
+function openPullImage() {
+  pullImageRef.value = ''
+  showPullModal.value = true
+}
+
+async function pullImage(image: string) {
+  pullImageRef.value = image
   await submitPullImage()
 }
 
 async function submitPullImage() {
   if (!pullImageRef.value.trim()) return
   busy.value = 'pull'
-  errorMessage.value = ''
-  noticeMessage.value = `Pulling ${pullImageRef.value}...`
+  error.value = ''
   try {
-    await apiFetch('/docker/images/pull', { method: 'POST', body: { image: pullImageRef.value.trim() } })
-    noticeMessage.value = `Image ${pullImageRef.value} pulled successfully!`
+    await apiFetch('/docker/images/pull', {
+      method: 'POST',
+      body: { image: pullImageRef.value.trim() },
+    })
+    notice.value = `The image ${pullImageRef.value.trim()} has been pulled.`
     showPullModal.value = false
-    pullImageRef.value = ''
     await loadImages()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to pull image.'
+    fail(err, 'Failed to pull the image.')
   } finally {
     busy.value = ''
   }
 }
 
-async function deleteImage(img: any) {
-  const ref = img.Tag && img.Tag !== '<none>' ? `${img.Repository}:${img.Tag}` : img.ID
-  if (!confirm(`Delete image ${ref}?`)) return
-  busy.value = img.ID
+async function removeImage(image: any) {
+  if (!confirm(`Delete the image ${image.name}?`)) return
+  busy.value = `image_${image.id}`
   try {
-    await apiFetch(`/docker/images/${encodeURIComponent(ref)}?force=true`, { method: 'DELETE' })
-    noticeMessage.value = `Image ${ref} deleted.`
+    await apiFetch(`/docker/images/${encodeURIComponent(image.name || image.id)}?force=true`, {
+      method: 'DELETE',
+    })
+    notice.value = `The image ${image.name} has been deleted.`
+    selectedImages.value = selectedImages.value.filter((id) => id !== image.id)
     await loadImages()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to delete image.'
+    fail(err, 'Failed to delete the image.')
   } finally {
     busy.value = ''
   }
 }
 
-// Volumes Actions
-async function submitCreateVolume() {
-  if (!newVolumeName.value.trim()) return
-  busy.value = 'vol'
+async function batchDeleteImages() {
+  if (!selectedImages.value.length) return
+  if (!confirm(`Delete ${selectedImages.value.length} image(s)?`)) return
+  busy.value = 'batch_images'
   try {
-    await apiFetch('/docker/volumes', {
+    const targets = images.value
+      .filter((image) => selectedImages.value.includes(image.id))
+      .map((image) => image.name || image.id)
+    const res = await apiFetch<any>('/docker/images/batch-delete', {
       method: 'POST',
-      body: { name: newVolumeName.value.trim(), driver: newVolumeDriver.value },
+      body: { image_ids: targets, force: true },
     })
-    noticeMessage.value = `Volume "${newVolumeName.value}" created.`
-    showCreateVolumeModal.value = false
-    newVolumeName.value = ''
-    await loadVolumes()
+    notice.value = `${(res.removed || []).length} image(s) have been deleted.`
+    selectedImages.value = []
+    await loadImages()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to create volume.'
+    fail(err, 'Failed to delete the images.')
   } finally {
     busy.value = ''
   }
 }
 
-async function deleteVolume(name: string) {
-  if (!confirm(`Delete persistent volume "${name}"? Data stored inside will be removed.`)) return
-  busy.value = name
-  try {
-    await apiFetch(`/docker/volumes/${encodeURIComponent(name)}`, { method: 'DELETE' })
-    noticeMessage.value = `Volume "${name}" removed.`
-    await loadVolumes()
-  } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to remove volume.'
-  } finally {
-    busy.value = ''
+function toggleAllImages() {
+  if (allImagesSelected.value) {
+    selectedImages.value = selectedImages.value.filter(
+      (id) => !filteredImages.value.some((image) => image.id === id),
+    )
+  } else {
+    const known = new Set(selectedImages.value)
+    for (const image of filteredImages.value) known.add(image.id)
+    selectedImages.value = Array.from(known)
   }
 }
 
-// Networks Actions
-async function submitCreateNetwork() {
-  if (!newNetworkName.value.trim()) return
-  busy.value = 'net'
-  try {
-    await apiFetch('/docker/networks', {
-      method: 'POST',
-      body: { name: newNetworkName.value.trim(), driver: newNetworkDriver.value },
-    })
-    noticeMessage.value = `Network "${newNetworkName.value}" created.`
-    showCreateNetworkModal.value = false
-    newNetworkName.value = ''
-    await loadNetworks()
-  } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to create network.'
-  } finally {
-    busy.value = ''
-  }
+function openBuildImage() {
+  buildForm.value = { context_path: '', dockerfile: 'Dockerfile', tag: '' }
+  showBuildModal.value = true
 }
 
-async function deleteNetwork(name: string) {
-  if (!confirm(`Delete network "${name}"?`)) return
-  busy.value = name
+async function submitBuildImage() {
+  busy.value = 'build'
+  error.value = ''
   try {
-    await apiFetch(`/docker/networks/${encodeURIComponent(name)}`, { method: 'DELETE' })
-    noticeMessage.value = `Network "${name}" removed.`
-    await loadNetworks()
-  } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to remove network.'
-  } finally {
-    busy.value = ''
-  }
-}
-
-// 1-Click Templates
-function openDeployTemplate(tmpl: any) {
-  selectedTemplate.value = tmpl
-  templateForm.value = {
-    name: tmpl.default_name || tmpl.id,
-    port: tmpl.default_ports?.[0] || '',
-    env: { ...(tmpl.default_env || {}) },
-    volume: tmpl.default_volumes?.[0] || '',
-  }
-  showDeployTemplateModal.value = true
-}
-
-async function submitDeployTemplate() {
-  if (!selectedTemplate.value) return
-  busy.value = 'deploy_tmpl'
-  errorMessage.value = ''
-  try {
-    const ports = templateForm.value.port ? [templateForm.value.port] : []
-    const volumes = templateForm.value.volume ? [templateForm.value.volume] : []
-
-    await apiFetch('/docker/templates/deploy', {
+    await apiFetch('/docker/images/build', {
       method: 'POST',
       body: {
-        template_id: selectedTemplate.value.id,
-        name: templateForm.value.name,
-        ports,
-        env: templateForm.value.env,
-        volumes,
+        context_path: buildForm.value.context_path.trim(),
+        dockerfile: buildForm.value.dockerfile.trim() || 'Dockerfile',
+        tag: buildForm.value.tag.trim(),
       },
     })
-    noticeMessage.value = `Deployed "${selectedTemplate.value.name}" successfully!`
-    showDeployTemplateModal.value = false
-    activeSection.value = 'containers'
-    await loadContainers()
+    notice.value = `The image ${buildForm.value.tag.trim()} has been built.`
+    showBuildModal.value = false
+    await loadImages()
+    await loadOverview()
   } catch (err: any) {
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to deploy template.'
+    fail(err, 'Failed to build the image.')
   } finally {
     busy.value = ''
   }
 }
 
-// Compose Stacks
-function loadComposeSample(type: string) {
-  if (type === 'nginx_redis') {
-    composeProject.value = 'web-cache-stack'
-    composeYaml.value = `version: '3.8'
+function openImportImage() {
+  importForm.value = { archive_path: '', repository: '', tag: 'latest' }
+  showImportModal.value = true
+}
 
-services:
+async function submitImportImage() {
+  busy.value = 'import'
+  error.value = ''
+  try {
+    await apiFetch('/docker/images/import', {
+      method: 'POST',
+      body: {
+        archive_path: importForm.value.archive_path.trim(),
+        repository: importForm.value.repository.trim(),
+        tag: importForm.value.tag.trim() || 'latest',
+      },
+    })
+    notice.value = 'The image has been imported.'
+    showImportModal.value = false
+    await loadImages()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to import the image.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+// --- The compose projects --------------------------------------------------
+
+function loadComposeSample(kind: string) {
+  if (kind === 'nginx_redis') {
+    composeProject.value = 'web-cache-stack'
+    composeYaml.value = `services:
   web:
     image: nginx:alpine
     ports:
@@ -1891,8 +2273,6 @@ services:
 
   cache:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
     restart: unless-stopped
     volumes:
       - redis_data:/data
@@ -1900,19 +2280,15 @@ services:
 volumes:
   redis_data:
 `
-  } else if (type === 'wordpress') {
+  } else {
     composeProject.value = 'wp-stack'
-    composeYaml.value = `version: '3.8'
-
-services:
+    composeYaml.value = `services:
   db:
-    image: mariadb:10.11
+    image: mariadb:11
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: SecureWpRootPassword123!
-      MYSQL_DATABASE: wordpress
-      MYSQL_USER: wp_user
-      MYSQL_PASSWORD: SecureWpUserPassword123!
+      MARIADB_ROOT_PASSWORD: SecureWpRootPassword123!
+      MARIADB_DATABASE: wordpress
     volumes:
       - db_data:/var/lib/mysql
 
@@ -1940,74 +2316,226 @@ volumes:
 
 async function deployCompose() {
   if (!composeProject.value || !composeYaml.value) return
-  busy.value = 'compose_deploy'
-  errorMessage.value = ''
-  composeOutput.value = 'Deploying stack...'
+  busy.value = 'compose'
+  error.value = ''
+  composeOutput.value = 'The project is being deployed…'
   try {
     const res = await apiFetch<any>('/docker/compose/deploy', {
       method: 'POST',
       body: { project_name: composeProject.value.trim(), compose_yaml: composeYaml.value },
     })
-    composeOutput.value = res.output || 'Stack deployed successfully!'
-    noticeMessage.value = `Compose stack "${composeProject.value}" deployed!`
+    composeOutput.value = res.output || 'The project has been deployed.'
+    notice.value = `The project "${composeProject.value}" has been deployed.`
+    await loadCompose()
     await loadContainers()
+    await loadOverview()
   } catch (err: any) {
-    composeOutput.value = 'Error: ' + (err?.data?.detail || err?.message)
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to deploy compose stack.'
+    composeOutput.value = `Failed: ${err?.data?.detail || err?.message}`
+    fail(err, 'Failed to deploy the project.')
   } finally {
     busy.value = ''
   }
 }
 
-async function teardownCompose() {
-  if (!composeProject.value) return
-  if (!confirm(`Are you sure you want to stop and tear down stack "${composeProject.value}"?`)) return
-  busy.value = 'compose_down'
-  composeOutput.value = 'Stopping stack...'
+async function teardownCompose(name: string) {
+  if (!confirm(`Stop the project "${name}" and remove its containers?`)) return
+  busy.value = `compose_${name}`
   try {
-    const res = await apiFetch<any>(`/docker/compose/down?remove_volumes=${composeRemoveVolumes.value}`, {
+    await apiFetch(`/docker/compose/down?remove_volumes=${composeRemoveVolumes.value}`, {
       method: 'POST',
-      body: { project_name: composeProject.value.trim(), compose_yaml: '' },
+      body: { project_name: name },
     })
-    composeOutput.value = res.output || 'Stack torn down successfully.'
-    noticeMessage.value = `Compose stack "${composeProject.value}" stopped.`
+    notice.value = `The project "${name}" has been torn down.`
+    await loadCompose()
     await loadContainers()
+    await loadOverview()
   } catch (err: any) {
-    composeOutput.value = 'Error: ' + (err?.data?.detail || err?.message)
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to teardown compose stack.'
+    fail(err, 'Failed to tear the project down.')
   } finally {
     busy.value = ''
   }
 }
 
-// Prune System
-async function runSystemPrune() {
-  if (!confirm('Run Docker System Prune? Unused resources will be permanently deleted.')) return
+// --- The networks and the volumes ------------------------------------------
+
+async function submitCreateNetwork() {
+  if (!newNetworkName.value.trim()) return
+  busy.value = 'network'
+  try {
+    await apiFetch('/docker/networks', {
+      method: 'POST',
+      body: { name: newNetworkName.value.trim(), driver: newNetworkDriver.value },
+    })
+    notice.value = `The network "${newNetworkName.value}" has been created.`
+    showCreateNetworkModal.value = false
+    newNetworkName.value = ''
+    await loadNetworks()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to create the network.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function removeNetwork(name: string) {
+  if (!confirm(`Delete the network "${name}"?`)) return
+  busy.value = `network_${name}`
+  try {
+    await apiFetch(`/docker/networks/${encodeURIComponent(name)}`, { method: 'DELETE' })
+    notice.value = `The network "${name}" has been deleted.`
+    await loadNetworks()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to delete the network.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function submitCreateVolume() {
+  if (!newVolumeName.value.trim()) return
+  busy.value = 'volume'
+  try {
+    await apiFetch('/docker/volumes', {
+      method: 'POST',
+      body: { name: newVolumeName.value.trim(), driver: newVolumeDriver.value },
+    })
+    notice.value = `The volume "${newVolumeName.value}" has been created.`
+    showCreateVolumeModal.value = false
+    newVolumeName.value = ''
+    await loadVolumes()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to create the volume.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function removeVolume(name: string) {
+  if (!confirm(`Delete the volume "${name}"? The data in it is lost.`)) return
+  busy.value = `volume_${name}`
+  try {
+    await apiFetch(`/docker/volumes/${encodeURIComponent(name)}`, { method: 'DELETE' })
+    notice.value = `The volume "${name}" has been deleted.`
+    await loadVolumes()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to delete the volume.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+// --- The repositories ------------------------------------------------------
+
+function openRegistryEditor(registry: any = null) {
+  selectedRegistry.value = registry
+  registryForm.value = {
+    name: registry?.name || '',
+    url: registry?.url || '',
+    username: registry?.username || '',
+    password: '',
+    is_default: registry?.is_default || false,
+  }
+  showRegistryModal.value = true
+}
+
+async function submitRegistry() {
+  busy.value = 'registry'
+  error.value = ''
+  try {
+    const body = {
+      name: registryForm.value.name.trim(),
+      url: registryForm.value.url.trim(),
+      username: registryForm.value.username.trim(),
+      password: registryForm.value.password,
+      is_default: registryForm.value.is_default,
+    }
+    if (selectedRegistry.value) {
+      await apiFetch(`/docker/registries/${selectedRegistry.value.id}`, { method: 'PUT', body })
+    } else {
+      await apiFetch('/docker/registries', { method: 'POST', body })
+    }
+    notice.value = 'The repository has been saved.'
+    showRegistryModal.value = false
+    await loadRegistries()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to save the repository.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function removeRegistry(registry: any) {
+  if (!confirm(`Delete the repository "${registry.name}"?`)) return
+  busy.value = `registry_${registry.id}`
+  try {
+    await apiFetch(`/docker/registries/${registry.id}`, { method: 'DELETE' })
+    notice.value = `The repository "${registry.name}" has been deleted.`
+    await loadRegistries()
+    await loadOverview()
+  } catch (err: any) {
+    fail(err, 'Failed to delete the repository.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+// --- The settings ----------------------------------------------------------
+
+async function saveSettings() {
+  busy.value = 'settings'
+  error.value = ''
+  try {
+    await apiFetch('/docker/settings', {
+      method: 'PUT',
+      body: {
+        default_registry: settingsForm.value.docker_default_registry,
+        registry_mirror: settingsForm.value.docker_registry_mirror,
+        log_max_size: settingsForm.value.docker_log_max_size,
+        log_max_file: settingsForm.value.docker_log_max_file,
+        default_restart_policy: settingsForm.value.docker_default_restart_policy,
+      },
+    })
+    notice.value = 'The settings have been saved.'
+    await loadSettings()
+  } catch (err: any) {
+    fail(err, 'Failed to save the settings.')
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function runPrune() {
+  if (!confirm('Remove the stopped containers, the unused images and the unused networks?')) return
   busy.value = 'prune'
-  pruneOutput.value = 'Pruning system...'
   try {
     const res = await apiFetch<any>('/docker/prune', {
       method: 'POST',
       body: { all: pruneAllImages.value, volumes: pruneVolumes.value },
     })
-    pruneOutput.value = res.output || 'System pruned successfully.'
-    noticeMessage.value = 'Docker system prune completed.'
+    pruneOutput.value = res.output || 'The host has been cleaned.'
+    notice.value = 'The host has been cleaned.'
     await refreshAll()
   } catch (err: any) {
-    pruneOutput.value = 'Error: ' + (err?.data?.detail || err?.message)
-    errorMessage.value = err?.data?.detail || err?.message || 'Failed to prune system.'
+    fail(err, 'Failed to clean the host.')
   } finally {
     busy.value = ''
   }
 }
 
-onMounted(() => {
-  refreshAll()
+onMounted(async () => {
+  await refreshAll()
+  if (activeTab.value === 'overview') await loadDaemonLogs()
 })
 
-onUnmounted(() => {
-  if (logsInterval) {
-    clearInterval(logsInterval)
-  }
+watch(activeTab, (tab) => {
+  if (tab === 'overview') loadDaemonLogs()
+  if (tab === 'compose') loadCompose()
+  if (tab === 'repository') loadRegistries()
+  if (tab === 'settings') loadSettings()
 })
 </script>
