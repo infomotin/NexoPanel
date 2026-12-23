@@ -455,3 +455,38 @@ async def test_the_api_reports_the_runtimes_of_the_host(
     assert items["7.0"]["is_available"] is True
     assert items["7.0"]["repository_suite"] == "noble"
     assert "Ubuntu 24.04" in items["7.0"]["repository"]
+
+
+async def test_the_api_controls_an_installed_php_version_outside_the_catalog(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    monkeypatch,
+):
+    """PHP 7.0 is managed by the PHP tab even though it has no catalogue entry."""
+    executor = _FakeExecutor(
+        [],
+        ["php7.0-fpm"],
+        installed_versions={"php7.0-fpm": "7.0.33-97+ubuntu24.04.1+deb.sury.org+1"},
+    )
+    monkeypatch.setattr(packages_module, "get_node_executor", lambda: executor)
+
+    response = await client.post(
+        "/api/v1/system/packages/curated/php7.0/control",
+        headers=admin_headers,
+        json={"service": "php7.0", "action": "restart"},
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert ["/bin/systemctl", "restart", "php7.0-fpm"] in executor.commands
+
+
+async def test_the_api_refuses_an_unknown_php_slug_for_service_control(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+):
+    response = await client.post(
+        "/api/v1/system/packages/curated/php9.9/control",
+        headers=admin_headers,
+        json={"service": "php9.9", "action": "restart"},
+    )
+    assert response.status_code == 400

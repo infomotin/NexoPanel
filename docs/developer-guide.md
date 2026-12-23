@@ -427,7 +427,17 @@ Two rules are worth knowing before changing the module:
 
 The endpoints are `POST /system/packages/php/install` and
 `POST /system/packages/php/uninstall` (both stream their progress), and the
-listing is `GET /system/runtimes/php`.
+listing is `GET /system/runtimes/php`. Service control goes through
+`POST /system/packages/curated/{slug}/control`: besides curated slugs it
+accepts any verified `php<version>` from `HOSTING_PHP_VERSIONS`, so the PHP tab
+can restart or stop an installed 7.0-7.3 service that is not in
+`CURATED_STACK_CATALOG`. `DebianFamilyDriver._SERVICE_MAP` must carry the
+matching `php<version>-fpm` units.
+
+`GET /system/runtimes/python` uses `app.services.apt_index.candidates()` to
+report `is_available` and `availability_note` for every version, and the
+Installed DPKG endpoint (`GET /system/packages`) filters out non-installed
+statuses while returning `total`, `offset` and the requested page.
 
 ---
 

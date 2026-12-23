@@ -814,11 +814,31 @@ operator sees which repository was enabled and which packages were installed.
 
 The repository is removed again as soon as the last version of it is
 uninstalled, and the `php-common` package of the distribution takes its place.
+The service actions of the PHP tab also work for installed older versions
+(for example PHP 7.0) that predate the curated catalogue entries.
 
 Every application has its own PHP-FPM pool, so several versions may run at the
 same time: a site may run on PHP 7.0 while another one runs on PHP 8.5. The
 versions that are installed appear in the version switch of a site
 (`/websites` → **PHP version**) and in the plan of a deployment.
+
+### The Python, Installed DPKG and Update Centre tabs
+
+* The **Python** tab asks the configured APT repositories which versions are
+  actually available on the host. A version that no repository publishes is
+  marked **Not offered by this host**, its note explains why, and its
+  **Install** button is disabled instead of starting an installation that
+  cannot succeed.
+* The **Installed DPKG Packages** tab lists the packages that are really
+  installed (`install ok installed`; removed packages that only keep their
+  configuration files are excluded). It loads up to 1000 matching packages at
+  once and shows `Showing X of Y matching packages`, where `Y` is the total
+  reported by the server.
+* In the **Update Centre**, **Stage for upgrade** adds the package to the
+  bulk selection and switches the bulk action to **Upgrade**, so the operation
+  never falls back to the default **Install** action. The Bulk Operations tab
+  badge follows the current selection, and a completed stream refreshes the
+  active tab.
 
 The details are in [`package-manager-module.md`](./package-manager-module.md).
 

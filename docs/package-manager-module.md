@@ -47,7 +47,7 @@ former `system.py` endpoints used) and is guarded by the existing
 | `GET` | `/system/packages/catalog` | Curated stack catalogue with the critical flag |
 | `POST` | `/system/packages/curated/{slug}/install` | Install a curated stack (SSE) |
 | `POST` | `/system/packages/curated/{slug}/uninstall` | Remove a curated stack (SSE) |
-| `POST` | `/system/packages/curated/{slug}/control` | Start/stop/restart a curated service |
+| `POST` | `/system/packages/curated/{slug}/control` | Start/stop/restart a curated service or a validated PHP version |
 | `GET` | `/system/packages/search` | Search the APT catalogue |
 | `GET` | `/system/packages/info` | Detailed information about one package |
 | `GET` | `/system/packages/updates` | Upgradable packages and their impact |
@@ -168,6 +168,18 @@ installed.
    `apt-get install --no-install-recommends`.
 4. The service `php<version>-fpm` is enabled and started.
 
+The **PHP tab** controls every managed version, including installed older
+versions (7.0 to 7.3) that have no entry in the curated catalogue. The
+`/curated/{slug}/control` endpoint validates a `php<version>` slug against the
+supported PHP versions and maps it to the `php<version>-fpm` unit; the distro
+service map carries the units for 7.0 through 8.5.
+
+The **Python tab** reads `GET /system/runtimes/python`. The endpoint asks
+`apt-cache policy` whether each version is published by the configured
+repositories and returns `is_available` and `availability_note`. A version
+that is not offered is reported as such and the UI disables its install
+button. Installed versions remain visible regardless of repository state.
+
 **`POST /system/packages/php/uninstall`** stops the service, purges the
 packages of the version and removes the repository again when it was the last
 version of it. The package `php-common` of the distribution is restored
@@ -229,3 +241,11 @@ state and its source, installs a version with
 `POST /system/packages/php/install` and removes it with
 `POST /system/packages/php/uninstall`. Both run as a stream of events, so the
 operator sees the progress of the installation while it runs.
+
+The Installed DPKG tab requests `GET /system/packages?limit=1000` and shows the
+`total` returned by the API rather than the length of the loaded page. The
+endpoint only lists packages whose DPKG status contains `installed`, so
+packages in the `config-files` state are excluded. The Bulk Operations badge
+is computed from the live selection, **Stage for upgrade** switches the bulk
+action to `upgrade` before selecting the package, and a completed SSE stream
+refreshes the active tab.

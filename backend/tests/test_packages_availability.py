@@ -11,6 +11,7 @@ import pytest
 from httpx import AsyncClient
 
 from app.api.v1 import packages as packages_module
+from app.api.v1 import system as system_module
 from app.services import apt_index
 from app.services.executor import ExecutionResult
 
@@ -189,3 +190,26 @@ async def test_the_install_of_a_version_the_host_does_not_offer_is_refused(
         and any(pkg.startswith("php8.4") for pkg in command)
     ]
     assert installs == []
+
+
+async def test_python_runtimes_mark_versions_the_host_does_not_offer(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    monkeypatch,
+):
+    executor = _FakeExecutor(["python3.14"], ["python3.14"])
+    monkeypatch.setattr(system_module, "get_node_executor", lambda: executor)
+
+    response = await client.get(
+        "/api/v1/system/runtimes/python",
+        headers=admin_headers,
+    )
+    assert response.status_code == 200
+    items = {item["version"]: item for item in response.json()}
+
+    assert items["3.14"]["is_installed"] is True
+    assert items["3.14"]["is_available"] is True
+
+    assert items["3.13"]["is_installed"] is False
+    assert items["3.13"]["is_available"] is False
+    assert "not offered" in items["3.13"]["availability_note"]

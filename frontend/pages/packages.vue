@@ -795,7 +795,7 @@
             <ShieldCheck class="w-4 h-4 text-amber-600" />
             <span>Python Runtimes & Security Versions</span>
           </h2>
-          <p class="text-xs text-amber-800/80">Manage modern Python environments (3.14, 3.13, 3.12, 3.11, 3.10) with automatic virtualenv toolchain and security updates.</p>
+          <p class="text-xs text-amber-800/80">Manage the Python runtimes offered by the host. Versions the configured APT repositories do not publish are marked as not offered and cannot be installed.</p>
         </div>
         <button
           @click="updatePythonSecurity"
@@ -843,6 +843,13 @@
                   Installed
                 </span>
                 <span
+                  v-else-if="py.is_available === false"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                  :title="py.availability_note"
+                >
+                  Not offered by this host
+                </span>
+                <span
                   v-else
                   class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-400"
                 >
@@ -854,7 +861,10 @@
                   <span class="font-mono text-[11px] text-slate-700 font-medium">{{ py.detailed_version }}</span>
                   <span class="block text-[10px] font-mono text-slate-400">{{ py.binary_path }}</span>
                 </div>
-                <span v-else class="text-slate-400 text-xs">Available for installation via Deadsnakes / APT</span>
+                <span v-else-if="py.is_available === false" class="text-amber-700 text-xs">
+                  {{ py.availability_note || 'Not offered by the configured APT repositories.' }}
+                </span>
+                <span v-else class="text-slate-400 text-xs">Available for installation via APT</span>
               </td>
               <td class="text-center">
                 <span
@@ -869,8 +879,9 @@
                 <button
                   v-if="!py.is_installed"
                   @click="installPythonVersion(py.version)"
-                  :disabled="isStreaming"
-                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm"
+                  :disabled="isStreaming || py.is_available === false"
+                  :title="py.is_available === false ? (py.availability_note || 'Not offered by this host') : 'Install this Python version'"
+                  class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium shadow-sm disabled:bg-slate-300 disabled:cursor-not-allowed"
                 >
                   Install Python {{ py.version }}
                 </button>
@@ -901,7 +912,9 @@
           />
           <button @click="loadInstalledPackages" class="np-btn-secondary">Search</button>
         </div>
-        <span class="text-xs text-slate-400">Total packages scanned: {{ rawPackages.length }}</span>
+        <span class="text-xs text-slate-400">
+          Showing {{ rawPackages.length }} of {{ installedTotal }} matching packages
+        </span>
       </div>
 
       <div class="np-card overflow-hidden">
@@ -1041,7 +1054,7 @@
               <td class="font-mono text-[11px] text-slate-500">{{ pkg.architecture }}</td>
               <td class="text-right">
                 <button
-                  @click="toggleBulkSelection(pkg.name); activeMainTab = 'bulk'"
+                  @click="stagePackageForUpgrade(pkg.name)"
                   class="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium"
                 >
                   Stage for upgrade
@@ -1334,6 +1347,7 @@ const installedSearch = ref('')
 
 const catalog = ref<any[]>([])
 const rawPackages = ref<any[]>([])
+const installedTotal = ref(0)
 const phpRuntimes = ref<any[]>([])
 const pythonRuntimes = ref<any[]>([])
 
@@ -1392,7 +1406,7 @@ const sourceForm = reactive({
   checksum_sha256: '',
 })
 
-const mainTabs = [
+const mainTabs = computed(() => [
   { id: 'curated', label: 'Curated Stack', icon: Layers },
   { id: 'global', label: 'Linux & Ubuntu Store', icon: Box, badge: '60k+' },
   { id: 'bulk', label: 'Bulk Operations', icon: ListChecks, badge: bulkSelection.value.length || undefined },
@@ -1402,7 +1416,7 @@ const mainTabs = [
   { id: 'installed', label: 'Installed DPKG Packages', icon: Box },
   { id: 'updates', label: 'Update Centre', icon: RefreshCw },
   { id: 'history', label: 'Operation History', icon: History },
-]
+])
 
 const categories = [
   { id: 'ALL', label: 'All Software' },
@@ -1480,8 +1494,9 @@ async function loadCatalog() {
 async function loadInstalledPackages() {
   loadingApt.value = true
   try {
-    const res = await apiFetch<any>(`/system/packages?search=${encodeURIComponent(installedSearch.value)}`)
+    const res = await apiFetch<any>(`/system/packages?search=${encodeURIComponent(installedSearch.value)}&limit=1000`)
     rawPackages.value = res?.packages || []
+    installedTotal.value = res?.total ?? rawPackages.value.length
   } catch (err) {
     console.error('Failed to load installed packages:', err)
   } finally {
@@ -1536,6 +1551,16 @@ function toggleBulkSelection(name: string) {
     bulkSelection.value.push(name)
   }
   bulkPreview.value = null
+}
+
+function stagePackageForUpgrade(name: string) {
+  // Staging an update must run an upgrade, not the default install action.
+  bulkAction.value = 'upgrade'
+  bulkPreview.value = null
+  if (!bulkSelection.value.includes(name)) {
+    bulkSelection.value.push(name)
+  }
+  activeMainTab.value = 'bulk'
 }
 
 function clearBulkSelection() {
@@ -1606,7 +1631,6 @@ async function executeBulkAction() {
     { action, packages, force: bulkForce.value }
   )
   bulkPreview.value = null
-  loadInstalledPackages()
 }
 
 // --- Update centre ---------------------------------------------------------
@@ -1634,7 +1658,6 @@ async function upgradeAllPackages() {
     `${apiBase}/system/packages/bulk`,
     { action: 'upgrade', packages: availableUpdates.value.map(p => p.name), force: false }
   )
-  loadUpdates()
 }
 
 // --- Operation history -----------------------------------------------------
@@ -1940,6 +1963,7 @@ async function startSseStream(title: string, url: string, body: any) {
   showLogModal.value = true
   isStreaming.value = true
   streamError.value = false
+  let shouldRefresh = false
 
   try {
     let requestUrl = url
@@ -1985,6 +2009,7 @@ async function startSseStream(title: string, url: string, body: any) {
               })
               if (retryResp.ok) {
                 await consumeStream(retryResp)
+                shouldRefresh = true
                 return
               }
             }
@@ -2011,11 +2036,15 @@ async function startSseStream(title: string, url: string, body: any) {
     }
 
     await consumeStream(resp)
+    shouldRefresh = true
   } catch (err: any) {
     logLines.value.push(`[ERROR] Network or connection error: ${err.message}`)
     streamError.value = true
   } finally {
     isStreaming.value = false
+    if (shouldRefresh) {
+      reloadCurrentTab()
+    }
   }
 }
 

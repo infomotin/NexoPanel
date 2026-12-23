@@ -40,7 +40,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.drivers.distro import get_distro_driver
-from app.services import php_runtime
+from app.services import apt_index, php_runtime
 from app.services.executor import get_node_executor
 from app.services.procinfo import collect_listening_ports_privileged, collect_processes
 from app.services.updater import check_for_updates
@@ -316,9 +316,24 @@ async def get_python_runtimes(_: User = Depends(require_permission("websites:rea
             if len(parts) >= 3 and "installed" in parts[2]:
                 installed_pkgs.add(parts[0])
 
+    # The distributions carry one Python version in their archive; a version
+    # that neither the archive nor the configured repositories offer cannot
+    # be installed and is reported as such instead of letting the operator
+    # start an installation that is bound to fail.
+    candidates = await apt_index.candidates(
+        executor, [f"python{v}" for v in versions]
+    )
+
     for v in versions:
         pkg_name = f"python{v}"
         is_installed = pkg_name in installed_pkgs
+        available = apt_index.is_available(candidates, pkg_name)
+        availability_note = ""
+        if available is False and not is_installed:
+            availability_note = (
+                f"Python {v} is not offered by the repositories of "
+                f"{apt_index.host_description()}."
+            )
         binary_path = f"/usr/bin/python{v}"
         detailed_version = ""
         if is_installed:
@@ -330,6 +345,8 @@ async def get_python_runtimes(_: User = Depends(require_permission("websites:rea
         results.append({
             "version": v,
             "is_installed": is_installed,
+            "is_available": available,
+            "availability_note": availability_note,
             "binary_path": binary_path,
             "detailed_version": detailed_version or (f"Python {v} (Available)" if not is_installed else f"Python {v}"),
             "has_venv": has_venv,

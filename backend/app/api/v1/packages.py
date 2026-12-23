@@ -984,6 +984,27 @@ async def uninstall_curated_package(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+def _service_for_slug(slug: str) -> str:
+    """Resolve the systemd service behind a catalogue slug.
+
+    The curated catalogue lists the current PHP versions, while the PHP tab
+    also manages older versions (7.0 to 7.3) that the panel may still have on
+    the host.  A ``php<version>`` slug is therefore accepted with a validated
+    version even when it has no catalogue entry of its own.
+    """
+    target = next((item for item in CURATED_STACK_CATALOG if item["slug"] == slug), None)
+    if target and target.get("service"):
+        return str(target["service"])
+    match = re.fullmatch(r"php([0-9]+\.[0-9]+)", slug)
+    if match:
+        try:
+            version = php_runtime.validate_version(match.group(1))
+        except php_runtime.PhpRuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return f"php{version}-fpm"
+    raise HTTPException(status_code=400, detail="Package has no associated system service")
+
+
 @router.post("/curated/{slug}/control")
 async def control_curated_package_service(
     slug: str,
@@ -992,13 +1013,10 @@ async def control_curated_package_service(
     actor: User = Depends(require_permission("packages:write")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    target = next((item for item in CURATED_STACK_CATALOG if item["slug"] == slug), None)
-    if not target or not target.get("service"):
-        raise HTTPException(status_code=400, detail="Package has no associated system service")
-
+    service = _service_for_slug(slug)
     distro = get_distro_driver()
     executor = get_node_executor()
-    cmd = distro.build_service_control_cmd(target["service"], body.action)
+    cmd = distro.build_service_control_cmd(service, body.action)
     res = await executor.run_command(cmd)
 
     await record_audit_event(
@@ -1007,7 +1025,7 @@ async def control_curated_package_service(
         request=request,
         permission="packages:write",
         action=f"package_service_{body.action}",
-        target_resource=f"{slug}:{target['service']}",
+        target_resource=f"{slug}:{service}",
         status="success" if res.ok else "failed",
     )
     await db.commit()
@@ -2014,10 +2032,10 @@ async def list_installed_packages(
     if res.ok:
         for line in res.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) >= 2:
+            if len(parts) >= 3 and "installed" in parts[2]:
                 if search and search.lower() not in parts[0].lower():
                     continue
-                packages.append({"name": parts[0], "version": parts[1], "status": parts[2] if len(parts) > 2 else "installed"})
+                packages.append({"name": parts[0], "version": parts[1], "status": parts[2]})
     total = len(packages)
     return {
         "packages": packages[offset:offset + limit],

@@ -22,7 +22,9 @@ from app.services.executor import NodeExecutor
 _NO_CANDIDATE = "(none)"
 
 #: The versions of PHP the panel offers to install.
-PHP_VERSIONS: tuple[str, ...] = ("8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4")
+PHP_VERSIONS: tuple[str, ...] = (
+    "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4", "7.3", "7.2", "7.1", "7.0"
+)
 
 _PHP_FPM_RE = re.compile(r"^php([0-9]+\.[0-9]+)-fpm$")
 

@@ -872,3 +872,38 @@ async def test_packages_catalog_reports_critical_packages(
     entries = {item["slug"]: item for item in response.json()}
     assert entries["nginx"]["is_critical"] is True
     assert entries["redis"]["is_critical"] is False
+
+
+async def test_installed_packages_exclude_config_files_and_return_the_total(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    monkeypatch,
+):
+    from app.api.v1 import packages as packages_api
+    from app.services.executor import ExecutionResult
+
+    class _DpkgExecutor:
+        async def run_command(self, args, timeout=120, **kwargs):
+            return ExecutionResult(
+                returncode=0,
+                stdout=(
+                    "nginx\t1.24\tinstall ok installed\n"
+                    "redis-server\t7.0\tinstall ok installed\n"
+                    "htop\t3.3\tinstall ok installed\n"
+                    "old-config\t1.0\tdeinstall ok config-files\n"
+                ),
+                stderr="",
+            )
+
+    monkeypatch.setattr(packages_api, "get_node_executor", lambda: _DpkgExecutor())
+
+    response = await client.get(
+        "/api/v1/system/packages?limit=2",
+        headers=admin_headers,
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 3
+    assert len(payload["packages"]) == 2
+    assert {item["name"] for item in payload["packages"]} == {"nginx", "redis-server"}
+    assert all("config" not in item["name"] for item in payload["packages"])
