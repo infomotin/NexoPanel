@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.db.models import CronJob, PanelSetting
+from app.db.models import BackupJob, CronJob, PanelSetting
 from app.db.session import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,109 @@ def system_timezone() -> Any:
 
 def _job_id(job_id: int) -> str:
     return f"cron-{job_id}"
+
+
+def _backup_job_id(job_id: int) -> str:
+    return f"backup-job-{job_id}"
+
+
+async def _run_scheduled_backup_job(job_id: int) -> None:
+    """Execute one enabled BackupJob on its schedule."""
+    from app.services.backups import execute_backup_job
+
+    async with AsyncSessionLocal() as db:
+        job = (
+            await db.execute(select(BackupJob).where(BackupJob.id == job_id))
+        ).scalar_one_or_none()
+        if job is None or not job.is_enabled:
+            return
+        try:
+            manifest = await execute_backup_job(db, job)
+            await db.commit()
+            if manifest.status != "completed":
+                logger.warning(
+                    "Scheduled backup job %s failed: %s",
+                    job.name,
+                    manifest.error_message,
+                )
+            else:
+                logger.info(
+                    "Scheduled backup job %s completed (%s %s, %d bytes)",
+                    job.name,
+                    manifest.target_type,
+                    manifest.target_identifier,
+                    manifest.size_bytes,
+                )
+        except Exception:
+            await db.rollback()
+            logger.exception("Scheduled backup job %s failed", job_id)
+
+
+def schedule_backup_job(job: BackupJob) -> bool:
+    """Register (or replace) one enabled backup job in the running scheduler."""
+    if _scheduler is None or not job.is_enabled or not job.cron_expression:
+        return False
+    try:
+        trigger = _trigger_for(job.cron_expression)
+    except Exception:
+        logger.warning(
+            "Invalid cron expression for backup job %s: %r",
+            job.id,
+            job.cron_expression,
+        )
+        return False
+    _scheduler.add_job(
+        _run_scheduled_backup_job,
+        trigger,
+        args=[job.id],
+        id=_backup_job_id(job.id),
+        replace_existing=True,
+        misfire_grace_time=300,
+        coalesce=True,
+    )
+    return True
+
+
+def unschedule_backup_job(job_id: int) -> None:
+    if _scheduler is None:
+        return
+    try:
+        _scheduler.remove_job(_backup_job_id(job_id))
+    except Exception:
+        pass
+
+
+async def _load_backup_job_schedules(scheduler: Any) -> None:
+    async with AsyncSessionLocal() as db:
+        jobs = (
+            await db.execute(
+                select(BackupJob).where(
+                    BackupJob.is_enabled.is_(True),
+                    BackupJob.cron_expression.is_not(None),
+                )
+            )
+        ).scalars().all()
+    for job in jobs:
+        if not job.cron_expression:
+            continue
+        try:
+            trigger = _trigger_for(job.cron_expression)
+        except Exception:
+            logger.warning(
+                "Skipping backup job %s with invalid cron expression %r",
+                job.id,
+                job.cron_expression,
+            )
+            continue
+        scheduler.add_job(
+            _run_scheduled_backup_job,
+            trigger,
+            args=[job.id],
+            id=_backup_job_id(job.id),
+            replace_existing=True,
+            misfire_grace_time=300,
+            coalesce=True,
+        )
 
 
 async def _run_scheduled_job(job_id: int) -> None:
@@ -232,6 +335,10 @@ async def start_scheduler() -> None:
                 )
             except ValueError:
                 logger.warning("Skipping job %s with invalid cron expression", job.id)
+    try:
+        await _load_backup_job_schedules(scheduler)
+    except Exception:
+        logger.exception("Unable to load the scheduled backup jobs")
     scheduler.start()
     _scheduler = scheduler
     logger.info("Cron scheduler started with %d job(s)", len(scheduler.get_jobs()))

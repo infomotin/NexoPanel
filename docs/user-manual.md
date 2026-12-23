@@ -507,9 +507,88 @@ bound to the signed-in user and is closed after `15` minutes of inactivity.
 
 ## 12. Backups (`/backups`)
 
-The backup and the restore of the panel: the sites, the databases and the
-configuration. The retention and the off-site target (an S3-compatible
-service) are configured in **Settings → Backups & S3 Cloud**.
+The page creates, schedules, verifies, restores and deletes the backups of the
+website roots, the databases and the mail directories of the host. Every
+backup is a gzip-compressed tar archive stored below
+`/var/backups/nexopanel` (`Settings.BACKUP_DIR`).
+
+The permissions are `backups:read` (view the overview, targets and history),
+`backups:write` (run, schedule, prune and delete backups) and
+`backups:restore` (verify and restore a backup). Every mutation is audited.
+
+### 12.1 The overview tab
+
+* **Summary cards** — the number of backups (completed and failed), the total
+  archive size, the free space of the disk that holds the backups, the active
+  schedules and the last backup.
+* **Recent backups** — the six newest archives with their target, type,
+  status, size, creation time and the restore/download actions.
+* **Storage & retention** — the backup directory, the space used by the
+  archives and the disk, and the retention period from
+  **Settings → Backup Destinations & Cloud Storage**
+  (`backup_retention_days`, `14` days by default). **Apply retention policy**
+  deletes the manifests and the archives that are older than the retention
+  period after a confirmation.
+* **Scheduled jobs** — the active schedules and their state.
+* **Backup targets** — the website directories below the managed web root,
+  the managed databases (MariaDB and PostgreSQL) and the mail domains.
+  Clicking a target opens the manual backup dialog with that target
+  preselected.
+
+### 12.2 Running a backup now
+
+**Run Backup Now** opens a dialog with the target type and the target:
+
+| Type | What is archived |
+|---|---|
+| Website files | the website directory below the managed web root, wrapped in a tar.gz archive |
+| Database dump | a SQL dump produced by `mariadb-dump`/`pg_dump`, stored inside the tar.gz archive (the database engine is taken from the managed database record) |
+| Mail directory | the mail domain directory below `/var/mail/vhosts`, including the Maildir folders |
+
+The dialog shows the archive directory and explains that the SHA-256 checksum
+of the archive is recorded in the manifest. A failed run is recorded as a
+failed manifest with the reason; the reason is shown in the history and in
+the banner of the page.
+
+When the panel account cannot read a website root or the virtual mail store
+(for example a root-owned legacy directory or the `vmail` mail tree), the
+page falls back to the privileged daemon to create the archive. The target
+identifier is validated as a single path component: path separators and
+`..` are refused.
+
+### 12.3 Backup history
+
+The **Backup History** tab lists every manifest (manual, scheduled, uploaded
+for a website and automatic database backups) with filters for type, status
+and a text search over the target, the job and the status.
+
+| Action | Effect |
+|---|---|
+| **Restore** | restores the archive into the managed root (website files, mail directory) or imports the SQL dump into the database; a confirmation is shown first. The checksum, the file size and the safety of every archive member are verified before anything is written; a tampered or missing archive is refused (`409`/`400`) |
+| **Verify** | recomputes the SHA-256 checksum, compares the size with the manifest and checks that every tar member stays inside the destination and is a regular file or a directory (no symlinks, hard links or special files) |
+| **Download** | downloads the archive, only when it lives inside the backup directory |
+| **Delete** | deletes the manifest row and its archive after a confirmation; files outside the backup directory are never deleted |
+
+A failed manifest cannot be restored. The integrity column shows the result of
+the last verification of a row in the session, or the short checksum when the
+row has not been verified yet.
+
+### 12.4 Scheduled backup jobs
+
+The **Scheduled Jobs** tab manages the recurring backup jobs. A job has a
+name, a target type and target, a five-field cron schedule (built from a
+daily, weekly or monthly preset, or entered as a custom expression), a
+retention count and an active/paused state.
+
+* The schedule follows the server timezone, like the cron tasks of the panel.
+* The scheduler registers every active job at service start and applies a
+  change immediately when a job is created, edited, paused or resumed.
+* **Run now** executes a job immediately; the run is recorded as a manifest
+  of the job and shown in the history.
+* After every run the job keeps its `retention_count` newest manifests and
+  deletes the older archives of the same job.
+* Deleting a job removes only the schedule: the existing manifests and
+  archives stay in the history with their job link cleared.
 
 ---
 

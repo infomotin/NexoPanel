@@ -275,6 +275,48 @@ Two details of the catalogue are worth knowing:
   parts. The bytes live in `settings.AI_ATTACHMENT_DIR`
   (`/var/lib/nexopanel/ai-attachments`), never in the database.
 
+### The backup module
+
+`backend/app/services/backups.py` is the orchestration shared by the API,
+the legacy cron tasks and the scheduler. `backend/app/api/v1/backups.py`
+exposes it under `/backups`:
+
+| Route | Permission | Effect |
+|---|---|---|
+| `GET /backups/overview` | `backups:read` | the counts, the total size, the last backup, the disk usage and the retention state |
+| `GET /backups/targets` | `backups:read` | the website directories, the managed databases (with their engine) and the mail domains |
+| `GET/POST /backups/jobs` | `backups:read\|write` | list or create a scheduled job (`website\|database\|mail`, five-field cron, retention count, enabled flag) |
+| `PUT/DELETE /backups/jobs/{id}` | `backups:write` | edit or pause a job, or remove only its schedule (existing manifests are detached, not deleted) |
+| `POST /backups/jobs/{id}/run` | `backups:write` | run a job immediately and record its manifest |
+| `GET /backups/manifests` | `backups:read` | the history with `target_type`, `status` and `search` filters |
+| `POST /backups/run` | `backups:write` | run a manual backup for one target |
+| `POST /backups/manifests/{id}/verify` | `backups:restore` | recompute the checksum, compare the size and validate every tar member |
+| `POST /backups/manifests/{id}/restore` | `backups:restore` | verify, then restore a website, mail directory or SQL dump |
+| `GET /backups/manifests/{id}/download` | `backups:read` | download an archive inside `settings.BACKUP_DIR` |
+| `DELETE /backups/manifests/{id}` | `backups:write` | delete a manifest and its archive (never a file outside the backup directory) |
+| `POST /backups/prune` | `backups:write` | delete the manifests and archives older than `backup_retention_days` (default 14) |
+
+The trust boundary is the same as the daemon's: a target identifier must be
+a single path component (no separators, no `..`, no NUL); the archive is
+written with a microsecond timestamp so two runs in the same second cannot
+overwrite each other; the manifest records the SHA-256 checksum, the size
+and, on failure, the `error_message` column added by the additive bootstrap
+migration. `restore_backup_archive` validates every member before
+extraction and rejects absolute paths, links and special files with
+`UnsafeBackupArchive`; a restore first verifies the archive and refuses a
+tampered one (`409`). When the panel account cannot read a root-owned website
+or the `vmail` mail store, archival and extraction fall back to the
+privileged daemon's argument-checked `tar`.
+
+Scheduled jobs are registered in `backend/app/services/scheduler.py`
+(`schedule_backup_job`, `unschedule_backup_job`, `_load_backup_job_schedules`)
+with the same timezone and cron validation as the cron module. The job CRUD
+endpoints update the running scheduler immediately, and startup reloads every
+enabled job. Each run keeps the job's `retention_count` newest manifests and
+deletes the older archives of that job; the global prune uses the panel
+setting `backup_retention_days`. The S3 storage settings are still stored and
+validated, but the transfer backend is local-only for now.
+
 ---
 
 ## 6. The data model
@@ -715,6 +757,7 @@ replace the model of the running agent with a model of the test.
 | `test_dashboard_and_processes.py` | the telemetry and the process manager |
 | `test_firewall_security.py` | the firewall and the hardening |
 | `test_ai_module.py`, `test_ai_agent_providers.py` | the assistant, the attachments of a prompt (upload, validation, extraction, the CLI `--file`), the activation rollback and the local-engine pre-flight, and the agent |
+| `test_backups_module.py` | the backup module: overview and targets, job CRUD and scheduling, run-now, per-job retention, verify/download/delete, pruning, and the failed-manifest path |
 | `test_features_completion.py` | the backup restore round trips and the safe extraction of a backup archive |
 | `test_docker.py`, `test_mail_inbox.py`, `test_settings.py`, `test_jwt_key_consistency.py` | the remaining areas |
 

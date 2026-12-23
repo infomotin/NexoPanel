@@ -388,6 +388,7 @@ class BackupManifest(Base):
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     job: Mapped[BackupJob | None] = relationship("BackupJob", back_populates="manifests")

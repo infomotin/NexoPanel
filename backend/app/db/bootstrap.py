@@ -119,6 +119,9 @@ async def init_db_schema() -> None:
             "ALTER TABLE websites ADD COLUMN source_type VARCHAR(32) NOT NULL DEFAULT 'manual'",
             "ALTER TABLE websites ADD COLUMN source_reference VARCHAR(512) NOT NULL DEFAULT ''",
             "ALTER TABLE websites ADD COLUMN bind_ports JSON NOT NULL DEFAULT '[]'",
+            # The backup module records why a scheduled or manual backup failed
+            # instead of squeezing the reason into the status column.
+            "ALTER TABLE backup_manifests ADD COLUMN error_message TEXT NOT NULL DEFAULT ''",
         ):
             try:
                 await conn.execute(text(col_sql))
