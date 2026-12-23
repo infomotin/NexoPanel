@@ -442,8 +442,35 @@ reviewed source tree.
 ## 10. FTP (`/ftp`)
 
 The FTP accounts of the host: the user name, the password (masked, changeable
-and rotatable), the status, the document root, the quota and the note. The
-address of the service is shown in the banner of the page.
+and rotatable), the status, the document root, the quota and the note.
+
+The banner of the page shows the connection data a client asks for:
+
+| Field | Value |
+|---|---|
+| **Host** | the public address of the server — the bare name, without `ftp://` |
+| **Port** | `21` by default (or the control port chosen on the page) |
+| **Protocol** | plain FTP or explicit FTPS (TLS) |
+| **Passive ports** | the range of the data connections (`39000–40000` by default) |
+
+### Connecting a client (WinSCP, MobaXterm, FileZilla, …)
+
+* Enter the **Host** as the bare address shown in the banner — not
+  `ftp://<host>:21`. A URL in the *Host name* field makes WinSCP and
+  MobaXterm fail before a connection is made.
+* Enter the **Port** (`21`) and the user name and password of the account
+  (the **Show** and **Copy** buttons of the table reveal and copy the
+  password).
+* Choose the protocol **FTP** with **explicit TLS/SSL (FTPS)** — the default
+  of WinSCP — or plain FTP. Both work. The server offers a self-signed
+  certificate, so the client shows a certificate warning once; accept it to
+  continue.
+* Keep **passive mode** enabled (the default of every graphical client).
+
+The banner shows **FTPS ready** when explicit TLS is active. **TLS/FTPS off
+— enable** appears when the daemon is not configured for TLS yet; the button
+creates a self-signed certificate when none is in place and restarts
+pure-ftpd. New accounts enable TLS automatically as well.
 
 ### The account of the host
 

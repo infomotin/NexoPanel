@@ -109,6 +109,32 @@ else
   bad "/usr/sbin/nologin is not listed in /etc/shells - PAM refuses every login"
 fi
 
+section "Explicit TLS (FTPS)"
+if [[ -f /etc/pure-ftpd/conf/TLS ]] && grep -q '^1$' /etc/pure-ftpd/conf/TLS; then
+  ok "the TLS option is enabled (plain FTP and explicit FTPS)"
+else
+  bad "the TLS option (/etc/pure-ftpd/conf/TLS = 1) is missing - WinSCP and MobaXterm refuse the server"
+fi
+if [[ -s /etc/ssl/private/pure-ftpd.pem ]] && grep -q 'BEGIN CERTIFICATE' /etc/ssl/private/pure-ftpd.pem 2>/dev/null; then
+  ok "the TLS certificate of pure-ftpd is in place"
+else
+  bad "the TLS certificate /etc/ssl/private/pure-ftpd.pem is missing"
+fi
+if /usr/sbin/pure-ftpd-wrapper --show-options 2>/dev/null | grep -q -- "-Y 1"; then
+  ok "the running daemon uses TLS"
+else
+  bad "the running daemon does not use TLS (-Y 1)"
+fi
+if command -v openssl >/dev/null 2>&1; then
+  if timeout 10 openssl s_client -starttls ftp -connect "${HOST}:21" </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+    ok "AUTH TLS is accepted on ${HOST}:21"
+  else
+    bad "AUTH TLS is refused or times out on ${HOST}:21"
+  fi
+else
+  printf '  \033[33mskip\033[0m openssl is not installed\n'
+fi
+
 section "The firewall"
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   if ufw status 2>/dev/null | grep -qE '^21(/tcp)?[[:space:]]+ALLOW'; then
@@ -181,6 +207,16 @@ if [[ -n "$FIRST_ACCOUNT" ]]; then
       ok "$USER_NAME may log in over the public address ($HOST)"
     else
       ok "$USER_NAME may log in over the public address ($HOST)"
+    fi
+
+    # WinSCP and MobaXterm default to explicit FTPS: the control connection
+    # is upgraded with AUTH TLS before the login.  The certificate is
+    # self-signed, so curl accepts it with -k like a GUI client after the
+    # operator confirms the certificate.
+    if FTPS_OUT="$(curl -sS -k --ssl-reqd --ftp-pasv --user "$USER_NAME:$PASSWORD" --list-only "ftp://${HOST}/" 2>&1)"; then
+      ok "$USER_NAME may log in with explicit FTPS over the public address ($HOST)"
+    else
+      bad "$USER_NAME cannot log in with explicit FTPS: $FTPS_OUT"
     fi
 
     # A passive transfer: the data connection uses a port of the passive

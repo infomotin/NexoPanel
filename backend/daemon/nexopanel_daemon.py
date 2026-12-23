@@ -28,6 +28,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -2586,6 +2587,11 @@ FTP_CONF_DIRECTORY = "/etc/pure-ftpd/conf"
 FTP_PASSIVE_RANGE_FILE = f"{FTP_CONF_DIRECTORY}/PassivePortRange"
 FTP_NO_ANONYMOUS_FILE = f"{FTP_CONF_DIRECTORY}/NoAnonymous"
 FTP_MIN_UID_FILE = f"{FTP_CONF_DIRECTORY}/MinUID"
+FTP_TLS_FILE = f"{FTP_CONF_DIRECTORY}/TLS"
+FTP_TLS_CIPHER_FILE = f"{FTP_CONF_DIRECTORY}/TLSCipherSuite"
+#: The certificate and key pure-ftpd reads when TLS is enabled.  The wrapper
+#: has no CertFile option, so pure-ftpd uses its compiled-in default path.
+FTP_TLS_CERT_FILE = "/etc/ssl/private/pure-ftpd.pem"
 FTP_SHELLS_FILE = "/etc/shells"
 
 # The port pure-ftpd answers on.  The daemon has no option for another port,
@@ -3150,6 +3156,185 @@ def _write_ftp_option(path: Path, content: str) -> None:
         _write_all(fd, content.encode("utf-8"))
     finally:
         os.close(fd)
+
+
+def _ftp_tls_certificate_exists() -> bool:
+    """Is a certificate for pure-ftpd in place?"""
+    try:
+        info = Path(FTP_TLS_CERT_FILE).lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
+def _ftp_tls_subject() -> tuple[str, list[str]]:
+    """The name and the subject alternative names of a new certificate."""
+    name = (socket.getfqdn() or socket.gethostname() or "localhost").strip()
+    name = re.sub(r"[^A-Za-z0-9.-]", "", name) or "localhost"
+    addresses: list[str] = ["127.0.0.1"]
+    candidates: list[str] = []
+    try:
+        candidates.append(socket.gethostbyname(name))
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            candidates.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    for address in candidates:
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if str(parsed) not in addresses:
+            addresses.append(str(parsed))
+    return name, addresses
+
+
+async def _ensure_ftp_tls_certificate() -> bool:
+    """Create the self-signed certificate of pure-ftpd when it is missing.
+
+    WinSCP and other graphical clients default to explicit FTPS and refuse a
+    server that answers AUTH TLS with "not implemented".  The certificate is
+    kept if one is already in place, so an operator-managed certificate is
+    never overwritten.
+    """
+    cert_path = Path(FTP_TLS_CERT_FILE)
+    try:
+        info = cert_path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise _AccountError(f"{FTP_TLS_CERT_FILE} is not a regular file")
+        if info.st_size > 0:
+            return False
+
+    openssl = _account_tool("openssl")
+    if openssl is None:
+        raise _AccountError("The OpenSSL tool is not available")
+    cert_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    workdir = Path(
+        tempfile.mkdtemp(prefix=".nexopanel-ftp-", dir=str(cert_path.parent))
+    )
+    os.chmod(workdir, 0o700)
+    key_tmp = workdir / "key.pem"
+    cert_tmp = workdir / "cert.pem"
+    combined_tmp = workdir / "pure-ftpd.pem"
+    try:
+        name, addresses = _ftp_tls_subject()
+        subject_alt_names = ",".join(
+            [f"DNS:{name}", "DNS:localhost"]
+            + [f"IP:{address}" for address in addresses]
+        )
+        code, _out, err = await _run_account_tool(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-nodes",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-days",
+                "3650",
+                "-keyout",
+                str(key_tmp),
+                "-out",
+                str(cert_tmp),
+                "-subj",
+                f"/CN={name}",
+                "-addext",
+                f"subjectAltName={subject_alt_names}",
+            ]
+        )
+        if code != 0:
+            raise _AccountError(
+                "The TLS certificate of pure-ftpd could not be created: "
+                f"{err.strip() or 'OpenSSL failed'}"
+            )
+        cert_data = cert_tmp.read_bytes()
+        key_data = key_tmp.read_bytes()
+        if b"BEGIN CERTIFICATE" not in cert_data or b"PRIVATE KEY" not in key_data:
+            raise _AccountError("The TLS certificate of pure-ftpd is incomplete")
+        fd = _open_regular_file_for_write(combined_tmp, 0o600)
+        try:
+            _write_all(fd, cert_data.rstrip() + b"\n" + key_data)
+        finally:
+            os.close(fd)
+        os.chmod(combined_tmp, 0o600)
+        try:
+            os.chown(combined_tmp, 0, 0)
+        except OSError:
+            pass
+        os.replace(combined_tmp, cert_path)
+        try:
+            os.chmod(cert_path, 0o600)
+            os.chown(cert_path, 0, 0)
+        except OSError:
+            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return True
+
+
+async def _prepare_ftp_tls() -> dict[str, Any]:
+    """Make sure pure-ftpd can offer explicit TLS (FTPS).
+
+    ``TLS 1`` accepts both plain FTP and clients that upgrade the control
+    connection with AUTH TLS, so existing clients keep working while WinSCP
+    and MobaXterm can connect with their default encryption setting.
+    """
+    cert_created = await _ensure_ftp_tls_certificate()
+    changed = cert_created
+
+    tls_option = Path(FTP_TLS_FILE)
+    try:
+        current_tls = tls_option.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        current_tls = ""
+    if current_tls != "1":
+        _write_ftp_option(tls_option, "1\n")
+        changed = True
+
+    cipher_option = Path(FTP_TLS_CIPHER_FILE)
+    try:
+        current_cipher = cipher_option.read_text(
+            encoding="utf-8", errors="replace"
+        ).strip()
+    except OSError:
+        current_cipher = ""
+    if not current_cipher:
+        _write_ftp_option(cipher_option, "HIGH\n")
+        changed = True
+
+    return {
+        "tls": True,
+        "value": 1,
+        "cert": FTP_TLS_CERT_FILE,
+        "cert_created": cert_created,
+        "changed": changed,
+    }
+
+
+async def _ensure_ftp_tls() -> dict[str, Any]:
+    """Enable explicit TLS on pure-ftpd and restart it when it changed."""
+    state = await _prepare_ftp_tls()
+    restarted = False
+    if state["changed"]:
+        tool = _account_tool("systemctl")
+        if tool is None:
+            raise _AccountError("The service management tool is not available")
+        code, _out, err = await _run_account_tool([tool, "restart", "pure-ftpd"])
+        if code != 0:
+            raise _AccountError(
+                f"pure-ftpd could not be restarted: {err.strip() or 'systemctl failed'}"
+            )
+        restarted = True
+    state["restarted"] = restarted
+    return state
 
 
 async def _run_iptables(argv: list[str]) -> tuple[int, str, str]:
@@ -4463,12 +4648,15 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
         for name, path in (
             ("passive_range", FTP_PASSIVE_RANGE_FILE),
             ("no_anonymous", FTP_NO_ANONYMOUS_FILE),
+            ("tls", FTP_TLS_FILE),
+            ("tls_cipher", FTP_TLS_CIPHER_FILE),
         ):
             try:
                 content = Path(path).read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 content = ""
             state[name] = content
+        state["tls_cert"] = "yes" if _ftp_tls_certificate_exists() else "no"
         return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
 
     if op == "write_ftp_config":
@@ -4496,6 +4684,12 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 _write_ftp_option(
                     Path(FTP_NO_ANONYMOUS_FILE), "yes\n" if no_anonymous else "no\n"
                 )
+            # The certificate and the TLS option are part of the managed
+            # configuration, so a configuration write always leaves explicit
+            # TLS ready for GUI clients (WinSCP, MobaXterm, ...).
+            await _prepare_ftp_tls()
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
         except OSError as exc:
             return {
                 "returncode": 1,
@@ -4503,6 +4697,16 @@ async def handle_request(payload: dict[str, Any]) -> dict[str, Any]:
                 "stderr": f"The configuration of pure-ftpd could not be written: {exc.strerror or exc}",
             }
         return {"returncode": 0, "stdout": "written", "stderr": ""}
+
+    if op == "ensure_ftp_tls":
+        # Enable explicit TLS (FTPS) with a certificate for pure-ftpd, so
+        # clients that require AUTH TLS may connect.  The operation is
+        # idempotent and only restarts the daemon when something changed.
+        try:
+            state = await _ensure_ftp_tls()
+        except _AccountError as exc:
+            return {"returncode": 1, "stdout": "", "stderr": str(exc)}
+        return {"returncode": 0, "stdout": json.dumps(state), "stderr": ""}
 
     if op == "ftp_port_redirect":
         # Point the port the panel advertises to the FTP daemon.  pure-ftpd

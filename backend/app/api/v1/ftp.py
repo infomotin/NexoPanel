@@ -393,6 +393,9 @@ async def get_ftp_overview(
     host_anonymous = str(configuration.get("no_anonymous", "")).strip().lower()
     if host_anonymous in ("yes", "no"):
         no_anonymous = host_anonymous == "yes"
+    host_tls = str(configuration.get("tls", "")).strip()
+    host_tls_cert = str(configuration.get("tls_cert", "")).strip().lower()
+    tls_enabled = host_tls == "1" and host_tls_cert in ("yes", "true", "1")
 
     weak_accounts: list[str] = []
     for a in accounts:
@@ -414,6 +417,7 @@ async def get_ftp_overview(
         "service_installed": pureftpd_installed or executor.use_mock,
         "service_running": service_running,
         "log_service_status": log_service,
+        "tls": tls_enabled,
         "security": {
             "no_anonymous": no_anonymous,
             "forbid_root": forbid_root,
@@ -441,6 +445,12 @@ async def create_ftp_account(
         raise HTTPException(status_code=409, detail=f"FTP user [{body.username}] already exists")
 
     executor = get_node_executor()
+    # Explicit TLS is part of a working FTP account: WinSCP and MobaXterm
+    # default to FTPS and refuse a server that cannot upgrade the session.
+    try:
+        await ftp_accounts.ensure_tls(executor)
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     await executor.ensure_directory(safe_home)
 
     acct = FtpAccount(
@@ -802,6 +812,40 @@ async def update_ftp_passive_range(
     )
     await db.commit()
     return {"passive_range": passive.label, "updated": True}
+
+
+@router.post("/tls")
+async def enable_ftp_tls(
+    request: Request,
+    actor: User = Depends(require_permission("ftp:write")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Enable explicit TLS (FTPS) on pure-ftpd.
+
+    GUI clients such as WinSCP require AUTH TLS by default.  The daemon
+    creates a self-signed certificate when none is present and turns TLS on;
+    plain FTP keeps working as well.
+    """
+    executor = get_node_executor()
+    try:
+        state = await ftp_accounts.ensure_tls(executor)
+    except FtpAccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    await record_audit_event(
+        db,
+        actor=actor,
+        request=request,
+        permission="ftp:write",
+        action="enable_ftp_tls",
+        target_resource="ftp:tls",
+    )
+    await db.commit()
+    return {
+        "tls": True,
+        "changed": bool(state.get("changed")),
+        "cert_created": bool(state.get("cert_created")),
+        "restarted": bool(state.get("restarted")),
+    }
 
 
 @router.put("/security")

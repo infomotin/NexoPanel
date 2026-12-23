@@ -394,6 +394,14 @@ class NodeExecutor(ABC):
             stderr="Reading the FTP configuration requires the privileged daemon",
         )
 
+    async def ensure_ftp_tls(self) -> ExecutionResult:
+        """Enable explicit TLS (FTPS) on pure-ftpd."""
+        return ExecutionResult(
+            returncode=126,
+            stdout="",
+            stderr="Enabling TLS for the FTP daemon requires the privileged daemon",
+        )
+
     async def truncate_container_log(self, path: str) -> ExecutionResult:
         """Empty the log file of a container."""
         return ExecutionResult(
@@ -1145,6 +1153,23 @@ class LocalNodeExecutor(NodeExecutor):
         if self.use_mock:
             return ExecutionResult(returncode=0, stdout="{}", stderr="")
         return await self._send_daemon_request({"op": "ftp_config_state"}, timeout=30)
+
+    async def ensure_ftp_tls(self) -> ExecutionResult:
+        if self.use_mock:
+            return ExecutionResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "tls": True,
+                        "value": 1,
+                        "cert_created": False,
+                        "changed": False,
+                        "restarted": False,
+                    }
+                ),
+                stderr="",
+            )
+        return await self._send_daemon_request({"op": "ensure_ftp_tls"}, timeout=120)
 
     async def truncate_container_log(self, path: str) -> ExecutionResult:
         if self.use_mock:

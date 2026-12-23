@@ -263,6 +263,33 @@ async def read_configuration(executor: NodeExecutor) -> dict[str, Any]:
     return payload
 
 
+async def ensure_tls(executor: NodeExecutor) -> dict[str, Any]:
+    """Enable explicit TLS (FTPS) on pure-ftpd.
+
+    Graphical clients such as WinSCP default to explicit FTPS and give up
+    when the daemon answers ``AUTH TLS`` with "not implemented".  The daemon
+    creates a self-signed certificate when none is in place and writes the
+    ``TLS`` option so both plain FTP and explicit FTPS work.
+    """
+    result = await executor.ensure_ftp_tls()
+    if not result.ok:
+        raise FtpAccountError(
+            result.stderr.strip()
+            or result.stdout.strip()
+            or "TLS for the FTP daemon could not be enabled"
+        )
+    state: dict[str, Any] = {}
+    if result.stdout.strip():
+        try:
+            payload = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            payload = {}
+        if isinstance(payload, dict):
+            state = payload
+    state.setdefault("tls", True)
+    return state
+
+
 def parse_passive_range(value: str) -> PassiveRange | None:
     """The passive range of the host, when the host reports a usable one."""
     raw = (value or "").strip()

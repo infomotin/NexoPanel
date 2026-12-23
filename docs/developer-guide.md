@@ -601,9 +601,10 @@ plain data.
 | `ensure_account()` | creates the Unix account, sets the password, gives it the document root, locks a deactivated account |
 | `remove_account()` | removes the Unix account again |
 | `account_states()` | the state of the accounts of the host: exists, locked, uid, home |
-| `read_configuration()` | the options of pure-ftpd as the host really has them |
+| `read_configuration()` | the options of pure-ftpd as the host really has them (passive range, anonymous access, TLS and certificate) |
 | `apply_configuration()` | writes the options of pure-ftpd and opens the ports in the firewall |
 | `set_port()` | points the port the panel advertises to the daemon |
+| `ensure_tls()` | enables explicit TLS (`TLS 1`), creates the self-signed certificate of pure-ftpd when none is present and restarts the daemon when it changed |
 
 ### The rules of the host
 
@@ -623,6 +624,20 @@ plain data.
   reads `/etc/pure-ftpd/conf/<Option>`; `/etc/pure-ftpd/pure-ftpd.conf` is
   only a reference. The wrapper dies on an unknown option file, so the panel
   never writes a `Port` file.
+* **Explicit TLS is part of a working account.** WinSCP defaults to explicit
+  FTPS and refuses a server that answers `AUTH TLS` with “not implemented”.
+  The daemon writes `/etc/pure-ftpd/conf/TLS` (`1` — plain FTP and explicit
+  FTPS are both accepted), keeps `TLSCipherSuite HIGH`, and creates a
+  self-signed certificate (with the host name and its addresses as subject
+  alternative names) at `/etc/ssl/private/pure-ftpd.pem` when none exists.
+  An existing certificate is never overwritten. The wrapper has no
+  `CertFile` option, so pure-ftpd reads its compiled-in default path. The
+  certificate contains the certificate and the private key, mode `0600`,
+  owned by `root`; clients show the usual self-signed certificate warning
+  once and accept it. The operation is idempotent and only restarts
+  `pure-ftpd` when something changed. It runs when an account is created,
+  when the configuration is written, and through the repair button of the
+  page.
 
 ### The endpoints
 
@@ -639,6 +654,7 @@ plain data.
 | `PUT` | `/ftp/port` | the port the panel advertises — a redirect of the firewall |
 | `PUT` | `/ftp/passive-range` | the passive range of the daemon and the firewall |
 | `PUT` | `/ftp/security` | the anonymous access of the daemon |
+| `POST` | `/ftp/tls` | enables explicit TLS, creates the certificate when needed, restarts pure-ftpd when it changed |
 
 A mutation of the host runs **before** the commit of the row: when the host
 refuses, the API answers `502` and the database keeps the old state.

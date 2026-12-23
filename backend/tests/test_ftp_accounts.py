@@ -33,10 +33,13 @@ class _FakeExecutor:
         self.commands: list[list[str]] = []
         self.written: list[tuple[str, str]] = []
         self.removed: list[str] = []
+        self.tls_calls = 0
         #: The options of pure-ftpd on the host.
         self.config: dict[str, str] = {
             "passive_range": "39000 40000",
             "no_anonymous": "yes",
+            "tls": "",
+            "tls_cert": "no",
         }
 
     async def run_command(self, args: list[str], timeout: int = 120, **kwargs):
@@ -114,6 +117,23 @@ class _FakeExecutor:
         return ExecutionResult(
             returncode=0,
             stdout=json.dumps(self.config),
+            stderr="",
+        )
+
+    async def ensure_ftp_tls(self) -> ExecutionResult:
+        self.tls_calls += 1
+        self.config["tls"] = "1"
+        self.config["tls_cert"] = "yes"
+        return ExecutionResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "tls": True,
+                    "changed": True,
+                    "cert_created": True,
+                    "restarted": True,
+                }
+            ),
             stderr="",
         )
 
@@ -244,6 +264,46 @@ async def test_the_api_reports_an_unknown_state_when_the_host_does_not_answer(
         assert item["host_state"] == "unknown"
 
 
+async def test_tls_is_enabled_for_the_daemon():
+    executor = _FakeExecutor()
+    state = await ftp_accounts.ensure_tls(executor)
+    assert state["tls"] is True
+    assert executor.tls_calls == 1
+    assert executor.config["tls"] == "1"
+    assert executor.config["tls_cert"] == "yes"
+
+
+async def test_tls_failure_is_reported():
+    class _BrokenExecutor(_FakeExecutor):
+        async def ensure_ftp_tls(self) -> ExecutionResult:
+            return ExecutionResult(
+                returncode=1, stdout="", stderr="OpenSSL is not available"
+            )
+
+    with pytest.raises(ftp_accounts.FtpAccountError):
+        await ftp_accounts.ensure_tls(_BrokenExecutor())
+
+
+async def test_the_api_enables_tls_for_gui_clients(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    monkeypatch,
+):
+    executor = _FakeExecutor()
+    monkeypatch.setattr(ftp_module, "get_node_executor", lambda: executor)
+
+    before = await client.get("/api/v1/ftp/overview", headers=admin_headers)
+    assert before.json()["tls"] is False
+
+    enabled = await client.post("/api/v1/ftp/tls", headers=admin_headers)
+    assert enabled.status_code == 200
+    assert enabled.json()["tls"] is True
+    assert executor.tls_calls == 1
+
+    after = await client.get("/api/v1/ftp/overview", headers=admin_headers)
+    assert after.json()["tls"] is True
+
+
 async def test_the_configuration_is_written_and_the_ports_are_opened():
     executor = _FakeExecutor()
     await ftp_accounts.apply_configuration(
@@ -316,7 +376,12 @@ async def test_the_api_reports_the_configuration_of_the_daemon(
             return ExecutionResult(
                 returncode=0,
                 stdout=json.dumps(
-                    {"passive_range": "41000 42000", "no_anonymous": "no"}
+                    {
+                        "passive_range": "41000 42000",
+                        "no_anonymous": "no",
+                        "tls": "1",
+                        "tls_cert": "yes",
+                    }
                 ),
                 stderr="",
             )
@@ -332,6 +397,7 @@ async def test_the_api_reports_the_configuration_of_the_daemon(
     # panel believes it wrote.
     assert body["passive_range"] == "41000-42000"
     assert body["security"]["no_anonymous"] is False
+    assert body["tls"] is True
 
 
 async def test_the_api_creates_the_account_of_the_host(
@@ -355,6 +421,8 @@ async def test_the_api_creates_the_account_of_the_host(
     assert response.status_code == 201
     # The account exists on the host, so a client may log in with it.
     assert "ftp_host_user" in executor.accounts
+    # Explicit TLS is enabled as well, so GUI clients such as WinSCP connect.
+    assert executor.tls_calls >= 1
 
 
 async def test_the_api_repairs_an_account_that_is_missing_on_the_host(

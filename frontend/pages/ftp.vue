@@ -9,18 +9,39 @@
       {{ toast.msg }}
     </div>
 
-    <!-- FTP Address & Security Status Banner -->
+    <!-- FTP Connection Details & Security Status Banner -->
     <div class="np-card p-3 flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-2.5 text-slate-700">
-        <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-        <span>FTP address:</span>
-        <strong class="font-mono text-slate-900 bg-slate-100 px-2 py-0.5 rounded">{{ ftpAddress }}</strong>
-        <button @click="copyText(ftpAddress, 'addr')" class="text-slate-500 hover:text-emerald-600 text-[11px] underline">
+      <div class="flex flex-wrap items-center gap-2 text-slate-700">
+        <span class="w-2 h-2 rounded-full" :class="overview.tls ? 'bg-emerald-500' : 'bg-amber-400'"></span>
+        <span>Host:</span>
+        <strong class="font-mono text-slate-900 bg-slate-100 px-2 py-0.5 rounded">{{ ftpHost }}</strong>
+        <button @click="copyText(ftpHost, 'addr')" class="text-slate-500 hover:text-emerald-600 text-[11px] underline">
           {{ copiedKey === 'addr' ? 'Copied' : 'Copy' }}
         </button>
+        <span class="text-slate-300">|</span>
+        <span>Port:</span>
+        <strong class="font-mono text-slate-900 bg-slate-100 px-2 py-0.5 rounded">{{ overview.port || 21 }}</strong>
+        <span class="text-slate-300">|</span>
+        <span class="text-slate-500">Protocol:</span>
+        <span class="font-medium">FTP / explicit FTPS (TLS)</span>
         <span class="text-slate-400 hidden sm:inline">| Passive Ports: {{ overview.passive_range }}</span>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="!overview.tls"
+          @click="enableTls"
+          class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 cursor-pointer font-medium"
+          title="WinSCP and MobaXterm default to explicit FTPS - enable TLS so they can connect. This generates a self-signed certificate when needed."
+        >
+          ⚠ TLS/FTPS off — enable
+        </button>
+        <span
+          v-else
+          class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
+          title="FTP and explicit FTPS (TLS) are both accepted. Clients may show a self-signed certificate warning."
+        >
+          🔒 FTPS ready
+        </span>
         <span
           v-if="overview.security?.weak_password_accounts?.length"
           @click="showSecurity = true"
@@ -363,7 +384,7 @@
 
 <script setup lang="ts">
 const { apiFetch } = useApi()
-const overview = ref<any>({ items: [], total: 0, port: 21, passive_range: '39000-40000', security: { no_anonymous: true, forbid_root: true, weak_password_accounts: [] } })
+const overview = ref<any>({ items: [], total: 0, port: 21, passive_range: '39000-40000', tls: true, security: { no_anonymous: true, forbid_root: true, weak_password_accounts: [] } })
 const searchQuery = ref('')
 const selectedIds = ref<number[]>([])
 const batchAction = ref('')
@@ -394,10 +415,10 @@ const whitelistOpen = ref(false)
 const whitelistIps = ref<string[]>([])
 const newIp = ref('')
 
-const ftpAddress = computed(() => {
-  const host = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'
-  return `ftp://${host}:${overview.value.port || 21}`
-})
+// The host field of WinSCP and MobaXterm is the bare name, not a URL.
+const ftpHost = computed(() =>
+  typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'
+)
 
 // The accounts the host does not know: a login for them would be refused.
 const missingAccounts = computed(() =>
@@ -559,6 +580,15 @@ async function savePort() {
     notify('FTP port updated')
   } catch (err: any) {
     notify(err.message || 'The FTP port could not be changed', false)
+  }
+  await loadOverview()
+}
+async function enableTls() {
+  try {
+    await apiFetch('/ftp/tls', { method: 'POST' })
+    notify('TLS/FTPS enabled')
+  } catch (err: any) {
+    notify(err.message || 'TLS could not be enabled', false)
   }
   await loadOverview()
 }
