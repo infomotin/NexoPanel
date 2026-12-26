@@ -1,5 +1,83 @@
 <template>
-  <div class="space-y-3 text-xs">
+  <div class="p-6 max-w-2xl mx-auto">
+    <!-- Global Banners -->
+    <div v-if="globalError" class="flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 mb-6">
+      <span class="flex-1 whitespace-pre-line">{{ globalError }}</span>
+      <button class="text-rose-600 hover:text-rose-900" title="Dismiss error" @click="globalError = ''">✕</button>
+    </div>
+    <div v-if="notice" class="flex items-start gap-2 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-800 mb-6">
+      <span class="flex-1">{{ notice }}</span>
+      <button class="text-emerald-600 hover:text-emerald-900" title="Dismiss notice" @click="notice = ''">✕</button>
+    </div>
+
+    <!-- Subdomain Management Section -->
+    <div class="mb-6">
+      <h2 class="text-xl font-semibold mb-4">Add Subdomain</h2>
+      <div class="mb-4">
+        <label class="block text-sm font-medium mb-1" for="subdomain">Subdomain Prefix</label>
+        <input
+          id="subdomain"
+          v-model="subdomainPrefix"
+          @blur="validateSubdomain"
+          class="w-full px-3 py-2 border rounded focus:outline-none focus:border-blue-500"
+          placeholder="e.g., 'sub' for 'sub.example.com'"
+        />
+        <p v-if="subdomainError" class="text-red-500 text-sm mt-1">{{ subdomainError }}</p>
+      </div>
+      <div class="mb-4">
+        <label class="flex items-center">
+          <input
+            type="checkbox"
+            v-model="autoDns"
+            class="mr-2"
+          />
+          <span>Automatically create DNS records</span>
+        </label>
+      </div>
+      <div class="mb-4">
+        <label class="block text-sm font-medium mb-1">SSL Certificate</label>
+        <div class="flex items-center">
+          <span class="mr-3">{{ sslStatus }}</span>
+          <button
+            @click="requestCertificate"
+            :disabled="sslRequesting"
+            class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+          >
+            {{ sslRequesting ? 'Requesting...' : 'Request Certificate' }}
+          </button>
+        </div>
+      </div>
+      <button
+        @click="addSubdomain"
+        :disabled="!isFormValid"
+        class="px-6 py-3 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50"
+      >
+        Add Subdomain
+      </button>
+    </div>
+
+    <!-- Existing Tabs and Content -->
+    <div class="flex items-center gap-6 border-b border-slate-200 bg-white px-4 py-2 text-xs font-medium overflow-x-auto">
+      <button
+        v-for="tab in projectTabs"
+        :key="tab.id"
+        @click="activeProjectTab = tab.id"
+        :class="activeProjectTab === tab.id ? 'text-emerald-600 font-semibold border-b-2 border-emerald-600' : 'text-slate-600 hover:text-slate-900 border-b-2 border-transparent'"
+        class="pb-2 whitespace-nowrap transition-colors"
+      >
+        {{ tab.label }}
+      </button>
+    </div>
+
+    <!-- Rest of the existing content... -->
+  </div>
+</template>
+
+<!-- Keep the existing script and other sections -->
+<script setup lang="ts">
+// Existing script content...
+</script>
+
     <!-- Banners -->
     <div v-if="globalError" class="flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
       <span class="flex-1 whitespace-pre-line">{{ globalError }}</span>
