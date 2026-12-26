@@ -1,9 +1,14 @@
 """Tests for the enriched dashboard summary and the process manager endpoints."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import psutil
 from httpx import AsyncClient
 
+import app.api.v1.system as system_api
+from app.db.models import BackupJob, BackupManifest, SslCertificate
+from app.db.session import get_db
 from app.services.procinfo import parse_ss_listening
 
 
@@ -172,3 +177,221 @@ async def test_process_detail_endpoint(client: AsyncClient, admin_headers: dict[
 
     missing = await client.get("/api/v1/processes/999999", headers=admin_headers)
     assert missing.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Enriched dashboard payload
+# ---------------------------------------------------------------------------
+
+
+async def _with_db(test_app, callback):
+    """Run a callback against the same in-memory database as the API client."""
+    generator = test_app.dependency_overrides[get_db]()
+    session = await generator.__anext__()
+    try:
+        result = await callback(session)
+        await session.commit()
+        return result
+    finally:
+        await generator.aclose()
+
+
+async def test_dashboard_exposes_live_telemetry_breakdown(
+    client: AsyncClient, admin_headers: dict[str, str]
+):
+    res = await client.get("/api/v1/system/dashboard", headers=admin_headers)
+    assert res.status_code == 200
+    data = res.json()
+
+    assert data["generated_at"]
+    assert isinstance(data["alerts"], list)
+    assert "websites" in data
+    assert "ssl" in data
+    assert "backups" in data
+
+    telemetry = data["telemetry"]
+    assert telemetry["cpu_cores"] >= 1
+    assert telemetry["collected_at"]
+    assert {"bytes_sent", "bytes_recv", "packets_sent", "packets_recv", "errors_in", "errors_out"} <= set(
+        telemetry["network"]
+    )
+    assert {"total", "used", "available", "percent"} <= set(telemetry["memory"])
+    assert {"total", "used", "free", "percent"} <= set(telemetry["disk"])
+    assert isinstance(telemetry["disks"], list)
+    for disk in telemetry["disks"]:
+        assert {"device", "mountpoint", "fstype", "total", "used", "free", "percent"} <= set(disk)
+
+
+async def test_dashboard_aggregates_websites_ssl_and_backups(
+    client: AsyncClient, admin_headers: dict[str, str], test_app
+):
+    site = await client.post(
+        "/api/v1/sites",
+        headers=admin_headers,
+        json={"domain": "dash-site.example.com", "runtime_type": "static"},
+    )
+    assert site.status_code == 201
+
+    async def seed(db):
+        now = datetime.now(timezone.utc)
+        db.add_all(
+            [
+                SslCertificate(
+                    domain="soon.example.com",
+                    cert_path="/etc/letsencrypt/live/soon/fullchain.pem",
+                    key_path="/etc/letsencrypt/live/soon/privkey.pem",
+                    status="active",
+                    expires_at=now + timedelta(days=3),
+                ),
+                SslCertificate(
+                    domain="expired.example.com",
+                    cert_path="/etc/letsencrypt/live/expired/fullchain.pem",
+                    key_path="/etc/letsencrypt/live/expired/privkey.pem",
+                    status="expired",
+                    expires_at=now - timedelta(days=2),
+                ),
+                BackupJob(
+                    name="nightly",
+                    target_type="website",
+                    target_identifier="dash-site.example.com",
+                    is_enabled=True,
+                ),
+                BackupManifest(
+                    target_type="website",
+                    target_identifier="dash-site.example.com",
+                    artifact_path="/var/backups/nightly.tar.gz",
+                    checksum_sha256="a" * 64,
+                    status="completed",
+                ),
+            ]
+        )
+
+    await _with_db(test_app, seed)
+
+    res = await client.get("/api/v1/system/dashboard", headers=admin_headers)
+    assert res.status_code == 200
+    data = res.json()
+
+    assert any(site["domain"] == "dash-site.example.com" for site in data["websites"])
+
+    ssl = data["ssl"]
+    assert ssl["total"] == 2
+    assert ssl["active"] == 1
+    assert ssl["expiring_count"] == 2
+    assert ssl["expired_count"] == 1
+    assert {item["domain"] for item in ssl["expiring"]} == {
+        "soon.example.com",
+        "expired.example.com",
+    }
+    ssl_alerts = [alert for alert in data["alerts"] if alert["module"] == "ssl"]
+    assert any(alert["level"] == "critical" for alert in ssl_alerts)
+    assert any(alert["level"] == "warning" for alert in ssl_alerts)
+
+    backups = data["backups"]
+    assert backups["jobs"] == 1
+    assert backups["enabled_jobs"] == 1
+    assert backups["last_status"] == "completed"
+    assert backups["last_target"] == "dash-site.example.com"
+    assert backups["last_created_at"]
+
+
+async def test_dashboard_generates_capacity_alerts(
+    client: AsyncClient, admin_headers: dict[str, str], monkeypatch
+):
+    def pressured_telemetry():
+        return {
+            "hostname": "test-host",
+            "os": "Linux test",
+            "arch": "x86_64",
+            "uptime_seconds": 3600,
+            "cpu_percent": 50.0,
+            "cpu_cores": 2,
+            "load_average": [5.0, 4.0, 3.0],
+            "memory": {"total": 1000, "used": 930, "available": 70, "percent": 93.0},
+            "swap": {"total": 1000, "used": 850, "free": 150, "percent": 85.0},
+            "disk": {"total": 1000, "used": 850, "free": 150, "percent": 85.0},
+            "disks": [
+                {
+                    "device": "/dev/vda1",
+                    "mountpoint": "/",
+                    "fstype": "ext4",
+                    "total": 1000,
+                    "used": 850,
+                    "free": 150,
+                    "percent": 85.0,
+                },
+                {
+                    "device": "/dev/vdb1",
+                    "mountpoint": "/data",
+                    "fstype": "ext4",
+                    "total": 1000,
+                    "used": 920,
+                    "free": 80,
+                    "percent": 92.0,
+                },
+            ],
+            "network": {
+                "bytes_sent": 1,
+                "bytes_recv": 2,
+                "packets_sent": 3,
+                "packets_recv": 4,
+                "errors_in": 0,
+                "errors_out": 0,
+            },
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    monkeypatch.setattr(system_api, "_collect_telemetry", pressured_telemetry)
+    res = await client.get("/api/v1/system/dashboard", headers=admin_headers)
+    assert res.status_code == 200
+    alerts = res.json()["alerts"]
+
+    titles = {(alert["level"], alert["title"]) for alert in alerts}
+    assert ("critical", "Memory usage is critical") in titles
+    assert ("warning", "Root disk is filling up") in titles
+    assert ("critical", "Disk /data is almost full") in titles
+    assert ("critical", "CPU load is saturated") in titles
+    assert ("warning", "Swap usage is high") in titles
+
+
+async def test_dashboard_with_only_dashboard_permission_omits_protected_sections(
+    client: AsyncClient, admin_headers: dict[str, str]
+):
+    role = await client.post(
+        "/api/v1/rbac/roles",
+        headers=admin_headers,
+        json={
+            "name": "Dashboard Viewer",
+            "description": "Only sees the health dashboard",
+            "permissions": ["dashboard:read"],
+        },
+    )
+    assert role.status_code == 201
+    user = await client.post(
+        "/api/v1/rbac/users",
+        headers=admin_headers,
+        json={
+            "username": "dashboardviewer",
+            "email": "dashboardviewer@example.com",
+            "password": "Password123!",
+            "role_id": role.json()["id"],
+        },
+    )
+    assert user.status_code == 201
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"username": "dashboardviewer", "password": "Password123!"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    res = await client.get("/api/v1/system/dashboard", headers=headers)
+    assert res.status_code == 200
+    data = res.json()
+    assert data["counts"] == {}
+    assert data["processes"] == {}
+    assert "websites" not in data
+    assert "ssl" not in data
+    assert "backups" not in data
+    assert "telemetry" in data
+    assert "alerts" in data
+    assert "generated_at" in data

@@ -24,6 +24,7 @@ from app.core.security import decode_token
 from app.db.models import (
     AuditLog,
     BackupJob,
+    BackupManifest,
     CronJob,
     DnsZone,
     FirewallRule,
@@ -84,40 +85,93 @@ class RestartServiceRequest(BaseModel):
     action: str = Field(default="restart", pattern="^(restart|reload|start|stop)$")
 
 
+def _collect_disks() -> list[dict]:
+    """Every mounted filesystem of the host with a real capacity."""
+    disks: list[dict] = []
+    seen: set[str] = set()
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except Exception:
+        partitions = []
+    for partition in partitions:
+        mountpoint = partition.mountpoint
+        if mountpoint in seen:
+            continue
+        try:
+            usage = psutil.disk_usage(mountpoint)
+        except (PermissionError, OSError):
+            continue
+        if usage.total <= 0:
+            continue
+        seen.add(mountpoint)
+        disks.append(
+            {
+                "device": partition.device,
+                "mountpoint": mountpoint,
+                "fstype": partition.fstype,
+                "total": usage.total,
+                "used": usage.used,
+                "free": usage.free,
+                "percent": usage.percent,
+            }
+        )
+    disks.sort(key=lambda item: (item["mountpoint"] != "/", item["mountpoint"]))
+    return disks[:12]
+
+
 def _collect_telemetry() -> dict:
     mem = psutil.virtual_memory()
     swap = psutil.swap_memory()
     disk = psutil.disk_usage("/")
     net = psutil.net_io_counters()
     load_avg = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
+    cpu_cores = psutil.cpu_count(logical=True)
     return {
         "hostname": socket.gethostname(),
         "os": f"{platform.system()} {platform.release()}",
         "arch": platform.machine(),
         "uptime_seconds": int(time.time() - psutil.boot_time()),
         "cpu_percent": psutil.cpu_percent(interval=0.1),
-        "cpu_cores": psutil.cpu_count(logical=True),
+        "cpu_cores": cpu_cores,
         "load_average": [round(x, 2) for x in load_avg],
         "memory": {
             "total": mem.total,
             "used": mem.used,
+            "available": mem.available,
             "percent": mem.percent,
         },
         "swap": {
             "total": swap.total,
             "used": swap.used,
+            "free": swap.free,
             "percent": swap.percent,
         },
         "disk": {
             "total": disk.total,
             "used": disk.used,
+            "free": disk.free,
             "percent": disk.percent,
         },
+        "disks": _collect_disks(),
         "network": {
             "bytes_sent": net.bytes_sent,
             "bytes_recv": net.bytes_recv,
+            "packets_sent": net.packets_sent,
+            "packets_recv": net.packets_recv,
+            "errors_in": net.errin,
+            "errors_out": net.errout,
         },
+        "collected_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Treat a naive database timestamp as UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 @router.get("/telemetry")
@@ -206,11 +260,148 @@ async def get_dashboard_summary(
             ],
         }
 
-    return {
+    telemetry = _collect_telemetry()
+
+    alerts: list[dict[str, str]] = []
+
+    def add_alert(level: str, title: str, detail: str, module: str) -> None:
+        alerts.append({"level": level, "title": title, "detail": detail, "module": module})
+
+    memory_percent = float(telemetry["memory"]["percent"] or 0)
+    if memory_percent >= 90:
+        add_alert("critical", "Memory usage is critical", f"{memory_percent:.0f}% of RAM is in use", "processes")
+    elif memory_percent >= 80:
+        add_alert("warning", "Memory usage is high", f"{memory_percent:.0f}% of RAM is in use", "processes")
+
+    disk_percent = float(telemetry["disk"]["percent"] or 0)
+    if disk_percent >= 90:
+        add_alert("critical", "Root disk is almost full", f"{disk_percent:.0f}% of / is used", "files")
+    elif disk_percent >= 80:
+        add_alert("warning", "Root disk is filling up", f"{disk_percent:.0f}% of / is used", "files")
+
+    # Alert on any additional mounted volume that is close to capacity.
+    for volume in telemetry.get("disks", []):
+        mountpoint = volume.get("mountpoint") or ""
+        if mountpoint == "/":
+            continue
+        usage_percent = float(volume.get("percent") or 0)
+        if usage_percent >= 90:
+            add_alert(
+                "critical",
+                f"Disk {mountpoint} is almost full",
+                f"{usage_percent:.0f}% of {mountpoint} is used",
+                "files",
+            )
+        elif usage_percent >= 80:
+            add_alert(
+                "warning",
+                f"Disk {mountpoint} is filling up",
+                f"{usage_percent:.0f}% of {mountpoint} is used",
+                "files",
+            )
+
+    cores = max(int(telemetry.get("cpu_cores") or 1), 1)
+    load_1m = float((telemetry.get("load_average") or [0])[0])
+    if load_1m > cores * 2:
+        add_alert("critical", "CPU load is saturated", f"1m load {load_1m:.2f} on {cores} cores", "processes")
+    elif load_1m > cores * 1.5:
+        add_alert("warning", "CPU load is high", f"1m load {load_1m:.2f} on {cores} cores", "processes")
+
+    swap_percent = float(telemetry["swap"]["percent"] or 0)
+    if swap_percent >= 80 and telemetry["swap"]["total"]:
+        add_alert("warning", "Swap usage is high", f"{swap_percent:.0f}% of swap is in use", "processes")
+
+    websites_payload: list[dict[str, Any]] = []
+    if allowed("websites:read"):
+        sites = (
+            await db.execute(select(Website).order_by(Website.id.desc()).limit(10))
+        ).scalars().all()
+        websites_payload = [
+            {
+                "id": site.id,
+                "domain": site.primary_domain or site.domain,
+                "runtime_type": site.runtime_type,
+                "runtime_version": site.runtime_version or site.php_version or "",
+                "ssl_enabled": bool(site.ssl_enabled),
+                "ssl_status": site.ssl_status or "none",
+                "status": site.status,
+            }
+            for site in sites
+        ]
+
+    ssl_payload: dict[str, Any] = {}
+    if allowed("ssl:read"):
+        now = datetime.now(timezone.utc)
+        certificates = (await db.execute(select(SslCertificate))).scalars().all()
+        expiring: list[dict[str, Any]] = []
+        active_count = 0
+        expired_count = 0
+        expiring_count = 0
+        for certificate in certificates:
+            expires = _as_utc(certificate.expires_at)
+            days_left = None
+            if expires is not None:
+                days_left = int((expires - now).total_seconds() // 86400)
+            if certificate.status == "active":
+                active_count += 1
+            if certificate.status == "expired" or (days_left is not None and days_left < 0):
+                expired_count += 1
+            if days_left is not None and days_left <= 30:
+                expiring_count += 1
+                expiring.append(
+                    {
+                        "id": certificate.id,
+                        "domain": certificate.domain,
+                        "status": certificate.status,
+                        "expires_at": expires.isoformat() if expires else None,
+                        "days_left": days_left,
+                    }
+                )
+            if days_left is not None and days_left <= 7:
+                level = "critical" if days_left < 0 else "warning"
+                detail = (
+                    f"{certificate.domain} expired {abs(days_left)} day(s) ago"
+                    if days_left < 0
+                    else f"{certificate.domain} expires in {days_left} day(s)"
+                )
+                add_alert(level, "SSL certificate needs attention", detail, "ssl")
+        expiring.sort(key=lambda item: item["days_left"] if item["days_left"] is not None else 999999)
+        ssl_payload = {
+            "total": len(certificates),
+            "active": active_count,
+            "expiring_count": expiring_count,
+            "expired_count": expired_count,
+            "expiring": expiring[:10],
+        }
+
+    backups_payload: dict[str, Any] = {}
+    if allowed("backups:read"):
+        jobs = (await db.execute(select(BackupJob))).scalars().all()
+        latest = (
+            await db.execute(select(BackupManifest).order_by(BackupManifest.id.desc()).limit(1))
+        ).scalar_one_or_none()
+        backups_payload = {
+            "jobs": len(jobs),
+            "enabled_jobs": sum(1 for job in jobs if job.is_enabled),
+            "last_status": latest.status if latest else "",
+            "last_target": latest.target_identifier if latest else "",
+            "last_created_at": latest.created_at.isoformat() if latest and latest.created_at else None,
+        }
+
+    payload: dict[str, Any] = {
         "counts": counts,
         "processes": process_summary,
-        "telemetry": _collect_telemetry(),
+        "telemetry": telemetry,
+        "alerts": alerts,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if allowed("websites:read"):
+        payload["websites"] = websites_payload
+    if allowed("ssl:read"):
+        payload["ssl"] = ssl_payload
+    if allowed("backups:read"):
+        payload["backups"] = backups_payload
+    return payload
 
 
 @router.get("/updates")
