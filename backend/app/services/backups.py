@@ -511,7 +511,44 @@ async def execute_backup_job(db: AsyncSession, job: BackupJob) -> BackupManifest
     db.add(manifest)
     await db.flush()
     await prune_job_manifests(db, job.id, job.retention_count)
+    await _notify_backup_digest(db, job, manifest)
     return manifest
+
+
+async def _notify_backup_digest(
+    db: AsyncSession, job: BackupJob, manifest: BackupManifest
+) -> None:
+    """Email a backup digest when outgoing notifications are enabled.
+
+    Best-effort: a mail failure is logged and never fails the backup itself.
+    """
+    try:
+        from app.services import emailer
+
+        if manifest.status == "completed":
+            subject = f"[NexoPanel] Backup completed: {job.target_type} {job.target_identifier}"
+            size_kb = manifest.size_bytes / 1024
+            body = (
+                f"Backup job '{job.name or job.id}' completed successfully.\n\n"
+                f"Target:  {job.target_type} / {job.target_identifier}\n"
+                f"Archive: {manifest.artifact_path}\n"
+                f"Size:    {size_kb:.1f} KB\n"
+                f"SHA-256: {manifest.checksum_sha256}\n"
+            )
+        else:
+            subject = f"[NexoPanel] Backup FAILED: {job.target_type} {job.target_identifier}"
+            body = (
+                f"Backup job '{job.name or job.id}' failed.\n\n"
+                f"Target: {job.target_type} / {job.target_identifier}\n"
+                f"Error:  {manifest.error_message or 'unknown error'}\n"
+            )
+        ok, detail = await emailer.send_notification_email(db, subject=subject, body=body)
+        if ok:
+            logger.info("Backup digest sent for job %s", job.id)
+        else:
+            logger.info("Backup digest not sent for job %s: %s", job.id, detail)
+    except Exception:  # noqa: BLE001 - notification must not break the backup
+        logger.exception("Unable to send backup digest for job %s", job.id)
 
 
 async def restore_backup_archive(

@@ -991,31 +991,29 @@ async def update_setting(
 async def test_smtp(
     body: TestSmtpRequest,
     _: User = Depends(require_permission("settings:write")),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Test connection and authentication to remote SMTP mail server."""
+    """Test the SMTP relay, and optionally send a real test message.
+
+    When ``test_recipient`` is supplied the panel delivers an end-to-end test
+    email through the configured relay (the same code path notifications use).
+    Otherwise it only verifies the connection, TLS handshake and login.  A
+    masked password from the settings form falls back to the stored secret.
+    """
+    from app.services import emailer
+
     executor = get_node_executor()
     if getattr(executor, "use_mock", False):
         return {"ok": True, "message": f"SMTP connection to {body.smtp_host}:{body.smtp_port} successful (mock)."}
 
-    try:
-        import smtplib
-        import ssl
+    overrides = body.model_dump()
+    recipient = (body.test_recipient or "").strip()
+    if recipient:
+        ok, detail = await emailer.send_test_email(db, to=recipient, overrides=overrides)
+        return {"ok": ok, "message": detail} if ok else {"ok": False, "error": detail}
 
-        if body.smtp_encryption == "ssl":
-            ctx = ssl.create_default_context()
-            server = smtplib.SMTP_SSL(body.smtp_host, body.smtp_port, context=ctx, timeout=10)
-        else:
-            server = smtplib.SMTP(body.smtp_host, body.smtp_port, timeout=10)
-            if body.smtp_encryption == "tls":
-                server.starttls()
-
-        if body.smtp_user and body.smtp_password and body.smtp_password != "********":
-            server.login(body.smtp_user, body.smtp_password)
-
-        server.quit()
-        return {"ok": True, "message": f"Successfully connected to SMTP server at {body.smtp_host}:{body.smtp_port}."}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    ok, detail = await emailer.test_connection(db, overrides=overrides)
+    return {"ok": ok, "message": detail} if ok else {"ok": False, "error": detail}
 
 
 @router.post("/settings/test-s3")
