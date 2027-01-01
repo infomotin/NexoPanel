@@ -836,6 +836,7 @@ const navSections = [
   { key: 'security', label: 'Security & Access', icon: ShieldCheck },
   { key: 'port_ssl', label: 'Port & SSL Binding', icon: Globe },
   { key: 'email', label: 'Email & SMTP', icon: Mail },
+  { key: 'wazi_code', label: 'Wazi-Code', icon: Code },
   { key: 'web_defaults', label: 'Web & PHP Defaults', icon: Server },
   { key: 'storage', label: 'Backups & S3 Cloud', icon: Cloud },
   { key: 'maintenance', label: 'Maintenance & Tools', icon: Activity },
@@ -861,6 +862,7 @@ const sectionTitle = computed(() => {
     case 'web_defaults': return 'Web Server & Runtime Provisioning Defaults'
     case 'storage': return 'Backup Retention & Cloud Storage (S3 / R2)'
     case 'maintenance': return 'Maintenance, Cache Cleaner & Portability'
+    case 'wazi_code': return 'Wazi-Code'
     default: return 'Panel Settings'
   }
 })

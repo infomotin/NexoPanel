@@ -161,6 +161,7 @@ const navItems = [
   { label: 'AI', to: '/ai', icon: BrainCircuit, perm: 'ai:read' },
   { label: 'RBAC & Users', to: '/rbac', icon: Users, perm: 'rbac:read' },
   { label: 'Settings', to: '/settings', icon: Settings, perm: 'settings:read' },
+  { label: 'Wazi-Code', to: '/wazi-code', icon: Code, perm: 'wazi:read' },
 ]
 
 const visibleNav = computed(() =>
